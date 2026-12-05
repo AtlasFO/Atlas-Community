@@ -78,7 +78,9 @@
         "max_tools": {"type": "integer", "minimum": 1,
                       "description": "How many tool schemas one request may carry. Above Atlas's common 128, bounded by the window (one schema per 2,000 tokens); when it holds every tool, an analysis run lists them all from the first turn and the list never changes."},
         "rate_limit_counts_cache_reads": {"type": "boolean",
-                                          "description": "False where the vendor's input-tokens-per-minute limit does not count tokens read from its prompt cache: Atlas's own pacing then leaves them out too."}
+                                          "description": "False where the vendor's input-tokens-per-minute limit does not count tokens read from its prompt cache: Atlas's own pacing then leaves them out too."},
+        "cache_lifetime_seconds": {"type": "integer", "minimum": 60,
+                                   "description": "How long the vendor's prompt-cache entry lives after its last read or write, where the request marks its prefix for caching. Stated, the analyst's conversation keeps its cached prefix warm with a one-token request before the entry ends; unstated, it never does."}
       }
     },
     "reasoning": {

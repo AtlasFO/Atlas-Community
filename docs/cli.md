@@ -85,6 +85,26 @@ topic, e.g. `atlas guide brain`).
 > seeded, so the run stays comparable.
 > The indicators also seed first-hour precautions on the dashboard's Response
 > view, labelled as prior knowledge. See [architecture-case-driven.md](architecture-case-driven.md).
+>
+> **The owner's environment** goes in the `## Environment` table, one row per
+> value, `| Kind | Value | Notes |` with Kind `range` (a CIDR or one address),
+> `domain`, `organisation` or `site`. A listed range covers every address inside
+> it, a dotted domain every name under it; organisation and site rows are context
+> for the model only. What a listed value does follows the **System owner** line:
+> an address in a listed range (or a name under a listed domain) that a finding
+> states as the attacker's is reported as the victim's (*victim*) or the
+> subject's (*suspect*), marked compromised, and on no side (*unknown*: the
+> attacker side is not taken); one typed with no side is the owner's, one stated
+> as the victim's or a third party's stays as stated. In a victim's case, one of
+> the victim's that a finding states as the source of the attacker's activity is
+> marked compromised as well. A listed value is never a
+> block item. A range broader than /8 (IPv6 /32) or across the edge of a
+> private block is not read, and `atlas autofill` names such a row. Single
+> machines go in a `## Systems` table (`| Host | IP | Serial | Role |`), whose IP
+> and Serial columns bind to the host. `atlas autofill` proposes ranges and
+> domains from the system baseline (each adapter's network, a joined machine's
+> domain) once the first run's evidence scan has written it; each is asked for
+> with *no* as the default, and `--yes` adds none.
 
 ---
 
@@ -139,7 +159,9 @@ exports/                                    ← raw tool output (CSV, EVTX expor
 `atlas report` and the dashboard's Report tab show the best-ranked of these
 (the case's main report before host sections and notes, the working copy in
 `reports/` before a snapshot's, the estate report before a single-scope one,
-then the newest). `atlas report --format html|pdf` writes the render next to the report;
+then the newest). `atlas report --format html|pdf` writes the render next to the report,
+unless the report is a snapshot's (`reports/initial_report/`, `reports/rerun_NNNN/`): a
+snapshot is never written to, and the command then asks for `--output`;
 `atlas rerun --assemble-report` writes `reports/<CASE_ID>_report.md` (or
 `.html`, `.pdf`; `--format json` writes `<CASE_ID>_report_projection.json`)
 from the projection.
@@ -281,8 +303,8 @@ Markdown, HTML or PDF for sharing.
 
 ```bash
 atlas report                                   # the main report, pretty-printed in the terminal
-atlas report --format html                     # writes <report>.html next to the report
-atlas report --format pdf                      # writes <report>.pdf next to the report
+atlas report --format html                     # writes <report>.html next to a report in reports/
+atlas report --format pdf                      # writes <report>.pdf next to a report in reports/
 atlas report --format html --output /tmp/r.html
 atlas report --format stix                     # exports/<CASE_ID>.iocs.stix.json and .iocs.csv
 atlas report --format navigator                # exports/<CASE_ID>.navigator.json (ATT&CK Navigator layer)
@@ -292,6 +314,13 @@ atlas report --format navigator                # exports/<CASE_ID>.navigator.jso
 file, as a STIX 2.1 bundle of the located, actionable ones (each with the first time
 the evidence shows it) and a CSV. A value that is only named, and that no tool output
 shows, is never exported. `--output` names a directory for `stix` and `navigator`.
+
+After a rerun the report can sit only in a snapshot folder (`reports/initial_report/` or
+`reports/rerun_NNNN/`, also reached through `reports/latest`). A snapshot is that run's
+record and is never written to: `--format html` or `pdf` without `--output` then stops and
+asks for one, and an `--output` inside a snapshot is refused for every format. Name a
+place outside `reports/`, for example `--output /tmp/r.html`. The terminal view and
+`--format md` (printed, not written) work as before.
 
 PDF renders from the report's own Markdown, so it says what the Markdown says.
 It needs no system libraries, only the `fpdf2` package from `requirements.txt`.
@@ -518,11 +547,12 @@ esac
 
 Exit code `2` covers every way a run stops before it finishes:
 
-- **A requested stop.** For `run`, `train` and `interactive`, the dashboard's Stop or
-  a `kill -TERM` writes the report the findings support, prints `Run stopped on
-  request` and exits with `2`, without a traceback. A stopped `atlas rerun` (the
-  dashboard's *Continue*) records the stop too, but ends with the interrupt. Ctrl+C
-  still raises its interrupt.
+- **A requested stop.** For `run`, `train`, `interactive` and `rerun` (the
+  dashboard's *Continue*), the dashboard's Stop or a `kill -TERM` writes the report
+  the findings support, prints `Run stopped on request` and exits with `2`, without
+  a traceback. The line ends in `; report written` when the stopped command wrote
+  or rewrote a report; a report an earlier run left in `reports/` does not count.
+  Ctrl+C still raises its interrupt.
 - **Evidence left undecided.** Every content class inside the evidence (the event
   logs of an image, its registry hives, a mail store) must end read, partly read or
   left with a checked reason. The finish is held back once for each set of undecided

@@ -206,7 +206,7 @@ def test_probe_and_apply_network_failure_reports_not_success(monkeypatch):
     assert warnings
 
 
-def test_conservative_fallback_window_fits_the_real_system_prompt():
+def test_conservative_fallback_window_fits_the_real_system_prompt(tmp_path):
     """The fallback window must be able to hold Atlas's own playbook.
 
     A window whose send budget is smaller than the assembled system prompt
@@ -215,13 +215,28 @@ def test_conservative_fallback_window_fits_the_real_system_prompt():
     (32k) was below the real ~25k-token prompt and did exactly that.
     """
     import pathlib
+    import shutil
 
     from agent.prompts import build_system_prompt
     from core import model_context as mc
     from core.llm_check import _SEND_FRACTION, estimate_messages_tokens
 
-    prompt = build_system_prompt(pathlib.Path("case-template"),
-                                 interactive=False)
+    # The prompt builder writes into its case folder (the evidence profile,
+    # the injection manifest), so it gets a case made the way a new one is
+    # made: the shipped skeleton copied with dashboard/case_admin's skip
+    # list, under the same folder name. The checkout's skeleton is found
+    # from this file, not from the working directory, and stays as it was
+    # (its brief aside, which the build only reads).
+    template = pathlib.Path(__file__).resolve().parents[2] / "case-template"
+
+    def skeleton() -> dict:
+        return {p: p.stat().st_mtime_ns for p in template.rglob("*") if p.name != "CASE.md"}
+    before = skeleton()
+    case = shutil.copytree(template, tmp_path / "case-template",
+                           ignore=shutil.ignore_patterns(".atlas", "__pycache__", "*.pyc",
+                                                         "brain_injection.json"))
+    prompt = build_system_prompt(case, interactive=False)
+    assert skeleton() == before
     prompt_tokens = estimate_messages_tokens(
         [{"role": "system", "content": prompt}])
     budget = int(mc._CONSERVATIVE_FALLBACK_WINDOW * _SEND_FRACTION)

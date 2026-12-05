@@ -61,6 +61,17 @@ class TestReaders:
         tc.add_file(case, g, mapping={"value": "a", "type": "b"})
         assert ("ip", "203.0.113.9") in _rows(case)
 
+    def test_csv_with_a_short_last_row_still_binds_its_columns(self, case, tmp_path):
+        # Rows that agree on no count of the separator: the header's still splits them.
+        sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        f = _write(tmp_path, "x.csv", "Indicator;Kind;Notes;TLP\n198.51.100.9;ipv4;scanner;amber\n"
+                   f"203.0.113.9;ipv4;relay;green\n{sha};sha256\n")
+        assert list(ir.read_csv(f))[2] == {"value": sha, "type": "sha256", "description": "", "tlp": ""}
+        tc.add_file(case, f)
+        rows = _rows(case)
+        assert rows[("ip", "198.51.100.9")]["tlp"] == "amber"
+        assert rows[("ip", "203.0.113.9")]["claim"]["description"] == "relay" and ("hash", sha) in rows
+
     def test_stix_observables_patterns_and_markings(self, case, tmp_path):
         amber = "marking-definition--55d920b0-5e8b-4f79-9ee9-91f868d9d78a"
         bundle = {"type": "bundle", "objects": [
@@ -231,6 +242,29 @@ class TestRunUse:
         (case / "evidence" / "firewall.log").write_text("x", encoding="utf-8")
         pivots = refresh_pivots(case)["pivots"]
         assert pivots["ip:203.0.113.40"]["origin"] == seeds["ip:203.0.113.40"]
+
+    def test_the_block_says_what_the_seeded_rows_are_to_the_reader(self, case, monkeypatch):
+        monkeypatch.delenv("ATLAS_ESTATE_COUNT", raising=False)
+        tc.add_rows(case, [{"value": "198.51.100.23", "type": "ip", "malicious": True}], source="feed", kind="manual")
+        block = tc.prompt_block(case)
+        assert ("1 active row(s); the values of 1 row(s) are counted across every host's tables, the counts "
+                "arriving as [estate counts]. They are context, not owed searches: read the rows where the "
+                "counts point.\n") in block
+        assert "[ioc pivot]" not in block
+        chat = tc.prompt_block(case, chat=True)
+        assert "1 active row(s).\n" in chat and "[ioc pivot]" not in chat and "[estate counts]" not in chat
+        monkeypatch.setenv("ATLAS_ESTATE_COUNT", "0")
+        assert "1 active row(s); 1 seeded as search obligations in the [ioc pivot] nudge.\n" in tc.prompt_block(case)
+
+    def test_no_seeded_row_means_no_clause_under_the_estate_count(self, case, monkeypatch):
+        # A link-local address is an active row the ledger does not take.
+        monkeypatch.delenv("ATLAS_ESTATE_COUNT", raising=False)
+        tc.add_rows(case, [{"value": "169.254.10.20", "type": "ip"}], source="feed", kind="manual")
+        assert tc.pivot_indicators(case) == {}
+        block = tc.prompt_block(case)
+        assert "1 active row(s).\n" in block and "counted" not in block
+        monkeypatch.setenv("ATLAS_ESTATE_COUNT", "0")
+        assert "1 active row(s); 0 seeded as search obligations in the [ioc pivot] nudge.\n" in tc.prompt_block(case)
 
 
 # ── stage B: the sweep, the gates and the report ─────────────────────────

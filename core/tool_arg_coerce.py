@@ -19,6 +19,8 @@ import re
 from typing import Any
 
 _JSON_LIKE_RE = re.compile(r"^\s*[\[{]")
+# The strings a nullable enum that holds none of them reads as null.
+_NULL_WORDS = ("", "null", "none")
 
 
 def _schema_types(prop: dict[str, Any]) -> set[str]:
@@ -75,11 +77,15 @@ def _enum_spelling(value: str, allowed: list[str]) -> str | None:
 def coerce_value(value: Any, prop: dict[str, Any]) -> Any:
     """Return ``value`` coerced toward ``prop``'s declared JSON-schema type."""
     allowed = _enum_of(prop)
+    types = _schema_types(prop)
     if allowed and isinstance(value, str) and value not in allowed:
         hit = _enum_spelling(value, allowed)
         if hit is not None:
             return hit
-    types = _schema_types(prop)
+        if "null" in types and value.strip().casefold() in _NULL_WORDS:
+            # An enum that allows null, given an empty string or the word
+            # for null: a model writing JSON null as text.
+            return None
     if not types:
         return value
 
@@ -206,8 +212,12 @@ def coerce_tool_arguments(
     # one into the other hands the tool a value it cannot use and the model
     # a misleading error about that value, while the refusal that lists the
     # parameters is the one it corrects at once.
-    required = [k for k in (schema.get("required") or [])
-                if isinstance(k, str) and k in props and k not in args]
+    missing = [k for k in (schema.get("required") or [])
+               if isinstance(k, str) and k in props and k not in args]
+    # A missing parameter that allows null is filled with null below, so it
+    # is no sign of a guessed name: the candidates are the missing ones that
+    # do not allow null, the nullable ones only when no other is missing.
+    required = [k for k in missing if "null" not in _schema_types(props[k])] or missing
     unknown = [k for k in args if k not in props and k != "_malformed_arguments"]
     # A keyword the tool does not take whose name starts with an underscore
     # is an annotation written into the call (a note, a rationale), not an
@@ -229,9 +239,24 @@ def coerce_tool_arguments(
                 or (isinstance(value, float) and "number" in declared)
                 or (isinstance(value, list) and "array" in declared)
                 or (isinstance(value, dict) and "object" in declared))
+        allowed = _enum_of(props[target])
+        if fits and allowed:
+            # An enum takes a renamed value only when it holds it (after the
+            # spelling repair; null when it allows null): any other value is
+            # another argument under a name that shares a word.
+            held = coerce_value(value, props[target])
+            fits = held in allowed or (held is None and "null" in declared)
         if fits:
             args[target] = args.pop(given)
             notes.append(f"{given} renamed to {target} (the parameter this tool takes)")
+    # A required parameter that allows null and was not given is null (after
+    # the rename, which may have given it): the tool's body answers what no
+    # value means, where the validator's "missing argument" names nothing.
+    for key in schema.get("required") or []:
+        if (isinstance(key, str) and key not in args and isinstance(props.get(key), dict)
+                and "null" in _schema_types(props[key])):
+            args[key] = None
+            notes.append(f"{key} not given, sent as null")
     for key, prop in props.items():
         if key not in args or not isinstance(prop, dict):
             continue
@@ -240,7 +265,6 @@ def coerce_tool_arguments(
         if after is before:
             continue
         args[key] = after
-        notes.append(
-            f"{key}: {type(before).__name__}→{type(after).__name__}"
-        )
+        notes.append(f"{key}: {before!r} sent as null" if after is None
+                     else f"{key}: {type(before).__name__}→{type(after).__name__}")
     return args, notes

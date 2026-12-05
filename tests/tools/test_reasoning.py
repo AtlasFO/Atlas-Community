@@ -378,14 +378,15 @@ class TestSynthesizeGate:
         assert r["success"] is True
 
     def test_synthesize_uses_most_recent_dair_call(self, tmp_path):
-        """Older dair_call in non-Report doesn't block if most recent is Report."""
+        """Earlier phases do not block once the log has reached Report (the
+        phases are entered by pushes; a stay names none the log holds)."""
         from tools.reasoning import reason_synthesize
         from core.execution_log import ExecutionLog
         l = ExecutionLog()
         l.configure("TEST", str(tmp_path / "trace.json"))
         l.record_dair_call("Triage", "", False, "", "", "stay", "")
-        l.record_dair_call("Collect", "", False, "", "", "stay", "")
-        l.record_dair_call("Report", "", False, "", "", "stay", "")
+        l.record_dair_call("Triage", "", True, "Collect", "", "push", "")
+        l.record_dair_call("Collect", "", True, "Report", "", "push", "")
         with patch("core.execution_log.log", l), \
              patch("httpx.post", return_value=_http_resp("ok")), \
              patch("tools.reasoning.REASON_URL", "http://localhost:8000"), \
@@ -2855,9 +2856,8 @@ class TestDeterministicFirstCiteCheck:
 
 
 class TestEvaluatorUpgradeText:
-    """ATLAS_EXTERNAL_LOOKUP_FIRST: the evaluation's additional-investigation
-    section travels with it, and a repeated challenge no longer says the
-    tier does not matter."""
+    """The evaluation's additional-investigation section travels with it,
+    and a repeated challenge never says the tier does not matter."""
 
     CONCLUSION = ("VERDICT: CHALLENGED\n5. GAPS - the binary was not scanned.\n"
                   "**6. ADDITIONAL INVESTIGATION** - Scan the extracted copy with the installed rules.\n\n"
@@ -2877,9 +2877,57 @@ class TestEvaluatorUpgradeText:
     def test_a_repeated_challenge_parks_the_inference_with_the_read(self, monkeypatch):
         g = self._evaluate(monkeypatch)["guidance"]
         assert "CONFIRMED is not required" not in g
-        assert "the challenged inference separately at SUSPECTED" in g
+        assert "the challenged inference separately at the tier the evaluation recommends for it" in g
         assert "Scan the extracted copy with the installed rules." in g
 
-    def test_switch_off_keeps_the_old_guidance(self, monkeypatch):
-        monkeypatch.setenv("ATLAS_EXTERNAL_LOOKUP_FIRST", "0")
-        assert "CONFIRMED is not required" in self._evaluate(monkeypatch)["guidance"]
+
+class TestTheAnswersToConfirmAreNoQuestionsOfTheirOwn:
+    """The objective may carry, after its questions, the answered requests
+    whose answer rests below the answer floor
+    (investigation_tasks.weak_answer_block). They are tracked requests: the
+    question splitter cuts them off at their header, whatever the request
+    before them ends with."""
+
+    @staticmethod
+    def _split(text):
+        from tools.reasoning import _split_case_questions
+        return _split_case_questions(text)
+
+    def test_each_objective_shape_keeps_exactly_its_questions(self, tmp_path):
+        from types import SimpleNamespace
+        from agent.cli import _resolve_case_question
+        from agent.prompts import rerun_objective
+        from core.investigation_tasks import DEFAULT_OBJECTIVE, weak_answer_block
+        from tests import _weak_case as wc
+        case = wc.make_case(tmp_path)
+        args = SimpleNamespace(question=None)
+        work = {"evidence": {"added": 2}, "claims_to_review": ["C0009"]}
+        wc.close(case, 0, wc.WEAK, "SUSPECTED")
+        block = weak_answer_block(case)
+        assert block
+        one = _resolve_case_question(args, case)                       # one open request + block
+        assert one.endswith(block) and self._split(one) == [wc.Q_ACC]
+        wc.close(case, 1, wc.ACCOUNT, "CONFIRMED")
+        every = _resolve_case_question(args, case)                     # the list of every request + block
+        assert every.endswith(block) and self._split(every) == [wc.Q_IP, wc.Q_ACC]
+        worked = rerun_objective(case, work)                           # the work sentences + block
+        assert worked.endswith(block) and self._split(worked) == self._split(rerun_objective(None, work))
+        assert self._split(DEFAULT_OBJECTIVE + block) == [DEFAULT_OBJECTIVE]
+        assert self._split(block) == [] and self._split(block.lstrip("\n")) == []
+
+    def test_a_request_without_question_mark_or_period_does_not_take_the_note_with_it(self, tmp_path):
+        from types import SimpleNamespace
+        from agent.cli import _resolve_case_question
+        from core.investigation_tasks import WEAK_HEADER
+        from tests import _weak_case as wc
+        listed = "List the addresses the beacon contacted"
+        case = wc.make_case(tmp_path, (listed, wc.Q_ACC))
+        args = SimpleNamespace(question=None)
+        wc.close(case, 0, "The beacon on CORP-WS01 may have contacted the address 203.0.113.5.", "SUSPECTED")
+        one = _resolve_case_question(args, case)
+        assert WEAK_HEADER in one and self._split(one) == [wc.Q_ACC]
+        wc.close(case, 1, wc.ACCOUNT, "CONFIRMED")
+        every = _resolve_case_question(args, case)
+        assert WEAK_HEADER in every and self._split(every) == [listed, wc.Q_ACC]
+        # a single request with neither, followed by the block
+        assert self._split(listed + every[every.index("\n" + WEAK_HEADER):]) == [listed]

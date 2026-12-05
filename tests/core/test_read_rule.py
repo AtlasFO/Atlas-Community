@@ -18,7 +18,7 @@ IMG = "evidence/images/CORP-WS01.vmdk"
 RAW = "evidence/images/CORP-WS02.raw"
 PCAP = "evidence/net/CORP-FW01.pcap"
 JOB = "20310301T081200_plaso_targeted_4242_0"
-FIXTURE_IDENTITIES = ("CORP-WS01", "CORP-WS02", "CORP-FW01", "CASE-A", "20310301T081200", "4242")
+FIXTURE_IDENTITIES = ("CORP-WS01", "CORP-WS02", "CORP-FW01", "CASE-A", "20310301T081200", "4242", "206848")
 NO_FS = "Cannot determine file system type"
 
 
@@ -92,6 +92,15 @@ def test_a_job_start_counts_by_the_outcome_its_runner_recorded(case, job, read, 
         _job(case, **job)
     reads, fail = _reads_failed(case, [_start(9)])
     assert (reads == [9]) is read and fail is failed
+
+
+def test_a_read_whose_view_changed_under_it_is_neither_a_read_nor_a_failed_read(case):
+    """The executor's guard refused the call with the class view_lost (the
+    daemon stopped, restarted or came up under it): like a job whose view
+    stopped, it says nothing about the image."""
+    failed = _call(11, f"fls {IMG}", "tsk_tsk_fls", False, exit_code=0, stderr="the raw view changed")
+    assert _reads_failed(case, [failed]) == ([], True)
+    assert _reads_failed(case, [dict(failed, failure_class="view_lost")]) == ([], False)
 
 
 def test_a_failed_job_is_a_failed_read_the_image_can_be_blocked_on(case):
@@ -287,6 +296,19 @@ def test_the_recount_writes_only_what_differs_and_keeps_listings_apart(case, mon
     saves = []
     monkeypatch.setattr(cl, "save_ledger", lambda *a, **k: saves.append(a))
     assert cl.rederive_container_coverage(case) == {} and saves == []
+
+
+def test_a_stat_of_one_entry_lists_the_image_and_reads_nothing(case, monkeypatch):
+    """istat describes an entry's metadata: the image is probed and listed
+    by the call, no content of it read, so it is not among the images read."""
+    trace = [_call(30, f"istat -o 63 {RAW} 5", "tsk_tsk_istat", True)]
+    monkeypatch.setattr("core.execution_log.trace_tool_calls", lambda _root: trace)
+    assert cl.rederive_container_coverage(case)["credited"] == [RAW]
+    unit, item = _state(case, RAW)
+    assert unit["status"] == "probed"
+    assert item["listed_by"] == unit["listed_by"] == {"call_id": "30", "tool": "tsk_istat"}
+    assert item.get("read_by") is None and unit.get("read_by") is None
+    assert RAW not in cl.images_read(case, trace)
 
 
 def test_the_recount_demotes_a_credit_no_call_backs_and_clears_its_reads(case, monkeypatch):

@@ -62,7 +62,7 @@ def profile_tabular(path: str, sample_rows: int = 2000) -> dict[str, Any]:
             # The one time-column list of the program (core.table_rows): a
             # Plaso date-and-time pair is read as one moment, a record
             # counter is never a time.
-            from core.table_rows import row_time, time_columns
+            from core.table_rows import epoch_moment, row_time, time_columns
             tcols = time_columns(cols)
             time_idx = tcols[0] if tcols else None
             if tcols:
@@ -86,8 +86,10 @@ def profile_tabular(path: str, sample_rows: int = 2000) -> dict[str, Any]:
                 n += 1
                 if time_idx is not None and time_idx < len(row):
                     # One column compares as written (an ISO export sorts as
-                    # text); a split date and time pair is parsed into one.
+                    # text), a Unix time count as its moment, the one the
+                    # views print; a split date and time pair is parsed into one.
                     val = row_time(row, tcols) if len(tcols) > 1 else (row[time_idx] or "").strip()
+                    val = epoch_moment(val) or val
                     if val:
                         if tmin is None or val < tmin:
                             tmin = val

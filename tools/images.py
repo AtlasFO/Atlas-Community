@@ -27,7 +27,7 @@ import re
 import sys
 import tempfile
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from tools import media_types as MT
 
@@ -37,7 +37,7 @@ from core import DEFAULT_TIMEOUT
 from core import providers as _providers
 from core.paths import REASON_TIMEOUT, missing_program_result
 
-mcp = FastMCP("images")
+mcp = ToolServer("images")
 
 # The case switch this tool declares (tools.tool_capabilities applies it where
 # the line's readers are picked; the tool applies it at each call).

@@ -370,3 +370,30 @@ class TestABindingToAnAccountOrAThingIsNotAPrincipal:
         assert out is None
         # The same row typed into supporting_evidence is the analyst's text, not a session artifact.
         assert pag.check(_ctx("The account jsmith is operated by John Roe", supporting_evidence=row)) is not None
+
+
+class TestCountsThatAreNoScopeOverCaseHosts:
+    """The host-count gate judges a count of the case's machines only: an
+    address octet, a class of device, a peer, a restricted universal, a
+    tally above the case's hosts, an absence or a recommendation is no such
+    count (invented lines, one per class)."""
+
+    @pytest.mark.parametrize("line", [
+        "The lease for 10.0.0.4 via DHCP server was renewed at 2031-02-04 08:00.",
+        "The client 10.0.0.41 host header named intranet.example.com.",
+        "Both the backup server and the mail server logged the restart.",
+        "Both USB devices were attached to CORP-WS01 on 2031-02-04.",
+        "Multiple EXAMPLE systems appear in the asset inventory.",
+        "All four sync clients reported the same folder.",
+        "Multiple host entries were written to the hosts file.",
+        "All EXAMPLE hosts received the policy update.",
+        "jane.doe logged on from 40 workstations during the month.",
+        "Three external hosts (203.0.113.7, 203.0.113.8, 203.0.113.9) received connections.",
+        "Two remote systems answered the probe.",
+        "None of the four hosts shows the scheduled task.",
+        "All hosts must be reimaged before they rejoin the network.",
+        "Up to three hosts may have run the installer.",
+    ])
+    def test_the_line_judges_no_count(self, line):
+        from tools._gates.host_count_grounding import judged_count
+        assert judged_count(line, 5) is None

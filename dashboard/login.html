@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-i18n-page>
 <head>
 <meta charset="utf-8" />
 <title>Atlas · Sign in</title>
@@ -96,8 +96,11 @@
   const forgotLink = document.getElementById('forgot-link');
   let mode = 'login'; // or 'bootstrap'
 
-  function showError(msg) {
+  // A message's language: a keyed text passes the UI language, anything
+  // else (the server's or the browser's) is English.
+  function showError(msg, lang) {
     errorEl.textContent = msg;
+    errorEl.lang = lang || 'en';
     errorEl.classList.add('show');
   }
   function clearError() {
@@ -113,7 +116,10 @@
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.success === false) {
-      throw new Error(data.error || `request failed (${res.status})`);
+      // The server's error text is its own English; the fallback is keyed.
+      const err = new Error(data.error || t('auth.requestFailed', { status: res.status }));
+      err.lang = data.error ? 'en' : AtlasI18n.getLang();
+      throw err;
     }
     return data;
   }
@@ -195,7 +201,7 @@
       const params = new URLSearchParams(window.location.search);
       window.location.href = safeNext(params.get('next'), window.location);
     } catch (e) {
-      showError(e.message);
+      showError(e.message, e.lang);
       submitBtn.disabled = false;
     }
   });

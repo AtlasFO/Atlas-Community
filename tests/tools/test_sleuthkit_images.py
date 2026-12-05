@@ -265,6 +265,64 @@ class TestAMountedFilesystemDirectoryIsReadThroughItsDevice:
         assert "mounted filesystem" in out["error"] and "raw device" in out["error"]
 
 
+class TestAFileOfAMountedFilesystemAndTheNoFilesystemMessage:
+    """A file inside a mounted filesystem given as the image is refused
+    with the two ways to read it; The Sleuth Kit's "possible encryption"
+    is said for what it is, naming an optical volume's filesystem and its
+    mount point."""
+
+    def _case(self, tmp_path):
+        from core.mount_plan import save_mount_plan
+        case = tmp_path / "case"; (case / ".atlas").mkdir(parents=True)
+        fs = case / "mnt" / "disc" / "fs"; fs.mkdir(parents=True)
+        dev = case / "mnt" / "disc" / "ewf" / "ewf1"; dev.parent.mkdir(parents=True)
+        raw = bytearray(2048 * 40)
+        raw[16 * 2048 + 1:16 * 2048 + 6] = b"BEA01"
+        raw[17 * 2048 + 1:17 * 2048 + 6] = b"NSR03"
+        dev.write_bytes(bytes(raw))
+        img = case / "evidence" / "CORP-WS01" / "disc.E01"; img.parent.mkdir(parents=True); img.write_bytes(b"EVF")
+        save_mount_plan(case, {"images": [{"path": str(img), "mount_result": {
+            "success": True, "mount_point": str(fs), "ewf_device": str(dev)}}]})
+        return case, fs, dev, img
+
+    def test_a_file_under_a_mount_is_no_image(self, tmp_path, monkeypatch):
+        from unittest.mock import patch
+        from tools.sleuthkit import tsk_istat
+        import core.paths
+        case, fs, _dev, _img = self._case(tmp_path)
+        f = fs / "Users" / "jane.doe" / "setup.exe"; f.parent.mkdir(parents=True); f.write_bytes(b"MZ" + bytes(64))
+        monkeypatch.setattr(core.paths, "active_case_dir", lambda: str(case))
+        with patch("tools.sleuthkit.run") as run:
+            out = getattr(tsk_istat, "fn", tsk_istat)(str(f), 0)
+        run.assert_not_called()
+        assert out["success"] is False and out["gate"] == "image_format"
+        assert "file inside the mounted filesystem mnt/disc/fs" in out["error"] and "tsk.index_find" in out["error"]
+        # A nested image (a filesystem at its start) is read like any image.
+        from tests.tools.test_ewf import _fat_boot_sector
+        nested = fs / "Users" / "jane.doe" / "card.img"; nested.write_bytes(_fat_boot_sector() + bytes(512))
+        with patch("tools.sleuthkit.run", return_value={"success": True, "stdout": "", "stderr": ""}) as run:
+            ok = getattr(tsk_istat, "fn", tsk_istat)(str(nested), 5)
+        assert run.called and ok.get("gate") != "image_format"
+
+    def test_the_entropy_message_names_the_optical_filesystem_and_its_mount(self, tmp_path, monkeypatch):
+        from unittest.mock import patch
+        from tools.sleuthkit import tsk_fls
+        import core.paths
+        case, _fs, dev, img = self._case(tmp_path)
+        monkeypatch.setattr(core.paths, "active_case_dir", lambda: str(case))
+        failed = {"success": False, "stdout": "", "stderr": "Possible encryption detected (High entropy (7.65))",
+                  "exit_code": 1}
+        with patch("tools.sleuthkit.run", side_effect=lambda *a, **k: dict(failed)), \
+                patch("tools.sleuthkit._single_volume_offset", return_value=(None, [])):
+            out = getattr(tsk_fls, "fn", tsk_fls)(str(dev))
+        assert out["success"] is False
+        assert "found no filesystem it reads" in out["hint"] and "UDF, which The Sleuth Kit does not read" in out["hint"]
+        with patch("tools.sleuthkit.run", side_effect=lambda *a, **k: dict(failed)), \
+                patch("tools.sleuthkit._single_volume_offset", return_value=(None, [])):
+            by_image = getattr(tsk_fls, "fn", tsk_fls)(str(img))
+        assert "mounted read-only at mnt/disc/fs" in by_image["hint"]
+
+
 class TestAnAddressOutsideTheFilesystem:
     """An entry number taken from elsewhere (a timeline built on the original
     volume, another image, another copy) is outside this filesystem's range.
@@ -361,3 +419,105 @@ class TestAnAddressOutsideTheFilesystem:
         img = self._case(tmp_path, monkeypatch)
         out = self._icat(tmp_path, img, {"success": False, "stderr": stderr}, offset_sectors=2048)
         assert "metadata address" not in str(out.get("hint") or "")
+
+
+class TestOpticalMediaThroughTheReaders:
+    """A UDF volume's no-filesystem line points at the contents index that
+    lists it; a raw CD image (2352-byte sectors) is read through the copy of
+    its user data, or refused with what the copy needs."""
+
+    LEAD = "The Sleuth Kit found no filesystem it reads here (it reports possible encryption then)."
+
+    def _disc(self, tmp_path, name, ids):
+        from tests.core.test_artifact_kind_and_obligations import optical_volume
+        p = tmp_path / name
+        p.write_bytes(optical_volume(ids))
+        return str(p)
+
+    def test_the_udf_line_names_the_index_and_the_iso9660_line_stays(self, tmp_path, monkeypatch):
+        import core.paths
+        from tools.sleuthkit import _no_fs_line
+        monkeypatch.setattr(core.paths, "active_case_dir", lambda: None)
+        udf = self._disc(tmp_path, "udf.iso", (b"BEA01", b"NSR03", b"TEA01"))
+        monkeypatch.setenv("ATLAS_IMAGE_HANDLES", "1")
+        line = _no_fs_line(udf, udf)
+        assert line.startswith(self.LEAD + " The volume is UDF, which The Sleuth Kit does not read")
+        assert "the contents index lists it with 7-Zip" in line and "tsk_index_find" in line and "handle" in line
+        monkeypatch.setenv("ATLAS_IMAGE_HANDLES", "0")
+        assert "handle" not in _no_fs_line(udf, udf) and "tsk_index_find" in _no_fs_line(udf, udf)
+        monkeypatch.setenv("ATLAS_CONTENTS_INDEX", "0")
+        assert _no_fs_line(udf, udf) == self.LEAD + " The volume is UDF, which The Sleuth Kit does not read."
+        iso = self._disc(tmp_path, "plain.iso", (b"CD001",))
+        assert _no_fs_line(iso, iso) == self.LEAD + " The volume is ISO 9660."
+
+    def test_the_plain_no_filesystem_message_gets_the_udf_line_only_on_udf(self, tmp_path, monkeypatch):
+        """A UDF volume's zeroed system area draws The Sleuth Kit's plain
+        message, not the entropy one: the index line comes with it there,
+        and nothing is added on any other volume."""
+        from unittest.mock import patch
+        import core.paths
+        from tools.sleuthkit import tsk_fls
+        monkeypatch.setattr(core.paths, "active_case_dir", lambda: None)
+        plain = {"success": False, "stdout": "", "stderr": "Cannot determine file system type", "exit_code": 1}
+        for name, ids, udf in (("udf.iso", (b"BEA01", b"NSR03", b"TEA01"), True), ("plain.iso", (b"CD001",), False)):
+            disc = self._disc(tmp_path, name, ids)
+            with patch("tools.sleuthkit.run", side_effect=lambda *a, **k: dict(plain)), \
+                    patch("tools.sleuthkit._single_volume_offset", return_value=(None, [])):
+                out = getattr(tsk_fls, "fn", tsk_fls)(disc)
+            if udf:
+                assert out["hint"].startswith("The volume is UDF, which The Sleuth Kit does not read; the contents")
+                assert "possible encryption" not in out["hint"]
+            else:
+                assert "hint" not in out
+
+    def test_a_raw_cd_image_is_read_through_its_copy_or_refused_with_what_the_copy_needs(self, tmp_path, monkeypatch):
+        from unittest.mock import patch
+        import core.paths
+        from core import diskguard
+        from tests.core.test_artifact_kind_and_obligations import optical_volume, raw_cd
+        from tools.sleuthkit import _tsk_readable, tsk_fls
+        case = tmp_path / "case"
+        (case / ".atlas").mkdir(parents=True)
+        (case / "evidence").mkdir()
+        disc = case / "evidence" / "CORP-DISC01.bin"
+        disc.write_bytes(raw_cd(optical_volume(), 2))
+        monkeypatch.setattr(core.paths, "active_case_dir", lambda: str(case))
+        seen = []
+
+        def run(cmd, **kw):
+            seen.append(cmd)
+            return {"success": True, "stdout": "r/r 5:\tREADME.TXT", "stderr": "", "exit_code": 0}
+        with patch("tools.sleuthkit.run", side_effect=run):
+            out = getattr(tsk_fls, "fn", tsk_fls)(str(disc))
+        copy = out["image_resolved"]["to"]
+        assert out["image_resolved"]["from"] == str(disc) and copy.endswith("/user-data.iso")
+        assert copy in seen[-1] and str(disc) not in seen[-1]
+        other = case / "evidence" / "CORP-DISC02.bin"
+        other.write_bytes(raw_cd(optical_volume(volume_id=b"CORP_DISC_B"), 1))
+        monkeypatch.setattr(diskguard, "check", lambda path=None: {
+            "ok": True, "path": str(path), "free_bytes": 100 * 2**20, "required_bytes": 2048 * 2**20,
+            "free_mb": 100.0, "required_mb": 2048.0})
+        _img, refusal = _tsk_readable(str(other))
+        # A failed read by the host's fault, not a gate's refusal: the block the text asks for stands on it.
+        assert refusal["success"] is False and refusal["failure_class"] == "disk_floor" and "gate" not in refusal
+        err = refusal["error"]
+        assert err.startswith(f"{other} is a raw CD image") and "2352-byte sectors" in err
+        assert "2048-byte" in err and "mark the image blocked" in err
+
+
+class TestTheWordingsOfAFilesystemThatDidNotOpen:
+    """The Sleuth Kit names the failures of opening a filesystem in its
+    error table; each reader matches the ones it speaks of."""
+
+    def test_no_filesystem_is_three_wordings_and_several_types_is_a_fourth(self):
+        from tools.sleuthkit import _ENCRYPTED_RE, _ENTROPY_RE, _FS_NOT_OPENED_RE, _NO_FS_RE
+        none, signed, entropy = ("Cannot determine file system type", "Encryption detected (LUKS)",
+                                 "Possible encryption detected (High entropy (7.98))")
+        several = "Multiple file system types detected (NTFS or FAT)"
+        assert all(_NO_FS_RE.search(s) and _FS_NOT_OPENED_RE.search(s) for s in (none, signed, entropy))
+        # a filesystem is there: only the reader of unopened volumes takes this one
+        assert _FS_NOT_OPENED_RE.search(several) and not _NO_FS_RE.search(several)
+        assert [bool(_ENCRYPTED_RE.search(s)) for s in (none, signed, entropy)] == [False, True, False]
+        assert [bool(_ENTROPY_RE.search(s)) for s in (none, signed, entropy)] == [False, False, True]
+        for other in ("no encryption key was given", "Invalid magic value", "encryption: none"):
+            assert not _FS_NOT_OPENED_RE.search(other)

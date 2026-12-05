@@ -15,8 +15,13 @@ This module:
 1. **Probe result → session limits.** Default / recommended window is
    GLM-5.2's **1_000_000** tokens. Below **MIN_SENSIBLE_WINDOW** (32_000)
    Atlas still runs, but in compact / disk-first mode.
-2. **Scale every budget from that window** — send chars, per-tool output
-   cap, max tool schemas — both up (1M) and down (small local models).
+2. **Scale every budget from that window** — send chars and the per-tool
+   output cap both up (1M) and down (small local models); the tool-schema
+   tier only down. From 128k up the tier stays 128, the common wire limit
+   (OpenAI's tools per request). A provider profile that declares its own
+   limit (``[request] max_tools``) gets one schema per 2,000 tokens of
+   window, never below the tier and never above the declared limit
+   (``agent/toolbox.hard_tool_cap``).
 3. **Fit the next request** before HTTP: estimate tokens of system +
    conversation + tool schemas; if over the send budget, compress the
    *body* of the conversation while keeping every ``role=system`` message
@@ -137,6 +142,10 @@ def limits_for_window(
     else:
         policy = "rich"
         disk_first = False
+        # The common wire limit, not a share of the window: a provider that
+        # declares a larger limit gets the share in agent/toolbox.hard_tool_cap,
+        # one that declares none keeps 128, since a longer list it may refuse
+        # ends the run on an unadapted 400.
         max_tools = 128
         tool_out = 12_000
         notes = ()

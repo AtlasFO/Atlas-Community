@@ -37,7 +37,7 @@ def test_each_submit_holds_only_its_kinds_fields(kind):
 
 @pytest.mark.parametrize("kind", P.KINDS)
 def test_system_texts_name_their_submit_and_no_artefact(kind):
-    text = P.system_text(kind)
+    text = P.system_text(kind, "incident")
     assert P.submit_name(kind) in text and "basis" in text
     assert (P.USE_READERS in text) == (kind != "synthesis")
     # The method lives in the text; what to read is the model's (no
@@ -81,7 +81,8 @@ def test_a_host_pass_item_text_carries_the_host_its_values_the_map_and_the_reade
     assert spec.core_tools == P.READ_CORE and spec.menu and set(spec.menu) <= set(P.reader_names())
     assert P.item_spec(case, {**item, "origin": "synthesis"}, m, readers="").menu == []
     assert "HOST: CORP-WS01" in spec.user and "file svc_kit.exe" in spec.user
-    assert "THE INCIDENT MAP NOW:" in spec.user and "a.read_x" in spec.user
+    # the fixture's brief names no owner: the map's header is in the neutral frame's words
+    assert "THE CASE MAP NOW:" in spec.user and "a.read_x" in spec.user
     with pytest.raises(ValueError):
         P.item_spec(case, {**item, "origin": "triage"}, m, readers="")
 
@@ -133,6 +134,7 @@ def test_a_synthesis_lists_the_reading_tools_a_proposal_may_name(tmp_path, monke
     from core.work_order import listed
     case = _case(tmp_path)
     _trace(case, monkeypatch)
+    monkeypatch.setattr("tools.tool_capabilities._not_installed", lambda: set())   # availability is not this test's subject
     tools = P.proposal_tools()
     reading = {listed(t) for t, _w in Q.reading_tools()}
     assert "table.table_grep" in tools and "tsk.tsk_index_find" not in tools
@@ -153,7 +155,7 @@ def test_the_plan_view_rule_keeps_views_for_list_parts():
 
 
 def test_a_view_row_item_says_a_found_value_is_a_finding():
-    text = P.system_text("view_row_opened")
+    text = P.system_text("view_row_opened", "incident")
     assert "submitted as a finding" in text and "only when you looked and the evidence holds nothing" in text
 
 
@@ -189,7 +191,8 @@ def test_a_view_item_lists_the_exports_of_its_rows_hosts_and_the_unattributed_on
     assert text.index("estate-logons.csv (3") < text.index("sysmon.csv (1")          # the widest first
     assert "tables with no host attributed (estate-wide or unknown): evidence/firewall/fw.csv" in text
     assert "CELLS ALREADY FILLED: label = open" not in text                        # an open cell is not filled
-    assert "a view narrowed by a label not yet written leaves no row to fill" in P.system_text("view_row_opened")
+    system = P.system_text("view_row_opened", "incident")
+    assert "a view narrowed by a label not yet written leaves no row to fill" in system
 
 
 def test_the_rows_hosts_of_an_entity_view_and_an_event_view(tmp_path):

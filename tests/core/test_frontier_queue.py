@@ -77,6 +77,27 @@ def test_the_sweep_writes_sightings_from_the_tables(tmp_path, monkeypatch):
     assert "CORP-WS02" in next(e for e in m.attacker_entities() if e["value"] == "svc_kit.exe")["hosts"]
 
 
+def test_the_sweeps_call_is_no_model_action_and_stays_its_sightings_basis(tmp_path, monkeypatch):
+    """The sweep's trace entry is the loop's count, not the model's: it
+    takes no DAIR window slot, and its sightings still cite it."""
+    from core import frontier_sweep as S
+    case = _wide(_case(tmp_path))
+    log = _trace(case, monkeypatch)
+    _claim(case, "svc_kit.exe ran on CORP-WS01 at 2031-03-10 14:02:00.", _KIT[:1])
+    (case / "analysis" / "corp-ws02-pslist.csv").write_text("Name,Time\nsvc_kit.exe,2031-03-12 09:00:00\n")
+    monkeypatch.setattr(S, "_tables", lambda c: ["analysis/corp-ws02-pslist.csv"])
+    m = IM.open(case)
+    ent = next(e for e in m.attacker_entities() if e["value"] == "svc_kit.exe")
+    cid = S.sweep(case, log, [ent])["call_id"]
+    entry = next(e for e in log._entries if e.get("call_id") == cid)
+    assert entry["type"] == "tool_call" and entry["source"] == "count"
+    assert cid not in {e.get("call_id") for e in log.recent_actions(0)}
+    with m._read() as con:
+        basis = {r[0] for r in con.execute("SELECT call_id FROM sightings WHERE source = ?",
+                                           ("analysis/corp-ws02-pslist.csv",))}
+    assert basis == {cid}
+
+
 def test_a_fresh_start_seeds_from_the_current_state_and_follows_the_head(tmp_path, monkeypatch):
     from core.claim_graph import supersede
     case = _wide(_case(tmp_path))

@@ -2497,6 +2497,14 @@ def register(mcp) -> None:
   const shareEnableMsg = msgFor('share-enable-msg');
   const sharePasswordMsg = msgFor('share-password-msg');
 
+  // The value testparm reads from the configuration, not the running smbd.
+  function shareEncryptionText(value) {
+    if (value === 'required') return 'required';
+    const rerun = 'run <code>bin/atlas share enable</code> again';
+    if (!value) return `<strong>could not be read</strong>, ${rerun}`;
+    return `<strong>${esc(value)}, not required</strong>, ${rerun}`;
+  }
+
   function renderShareStatus(data) {
     const el = $('share-status');
     const pill = $('share-pill');
@@ -2527,7 +2535,8 @@ def register(mcp) -> None:
     el.innerHTML = `On at <code>\\\\&lt;this host&gt;\\${esc(data.share_name)}</code>, `
       + `serving <code>${esc(data.share_path)}</code> to ${esc(data.share_user)}. `
       + `smbd is ${data.service_active ? 'running' : '<strong>not running</strong>'}; `
-      + `the share password is ${data.password_set ? 'set' : '<strong>not set yet</strong>, set one below'}.`;
+      + `the share password is ${data.password_set ? 'set' : '<strong>not set yet</strong>, set one below'}. `
+      + `Configured encryption: ${shareEncryptionText(data.encryption)}.`;
   }
 
   async function loadShareStatus() {

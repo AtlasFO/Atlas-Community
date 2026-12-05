@@ -79,8 +79,8 @@ def test_the_keys_of_schema_1_never_change():
         "needs_api_key", "disabled", "connection", "auth", "env", "headers", "request", "reasoning", "models"])
     assert tables == {"connection": ["base_url", "default_model", "models_paging"], "auth": ["header", "prefix"],
                       "env": ["api", "api_key", "base_url", "model", "thinking"],
-                      "request": ["max_tools", "rate_limit_counts_cache_reads", "temperature",
-                                  "tool_choice_rejected"],
+                      "request": ["cache_lifetime_seconds", "max_tools", "rate_limit_counts_cache_reads",
+                                  "temperature", "tool_choice_rejected"],
                       "reasoning": ["control", "echo_fields", "levels"]}
     rule = schema["properties"]["models"]["additionalProperties"]
     assert sorted(rule["properties"]) == ["reasoning", "request"]
@@ -409,3 +409,20 @@ def test_a_profile_says_whether_the_rate_limit_counts_cache_reads(tmp_path):
     assert llm.resolve_api_compat("", "m-cached-2", "acme").pace_cache_reads is False
     assert llm.resolve_api_compat("", "claude-x", "anthropic").pace_cache_reads is False
     assert llm.resolve_api_compat("", "claude-x", "anthropic-compat").pace_cache_reads is True
+
+
+def test_only_a_profile_that_states_its_cache_lifetime_carries_one(tmp_path):
+    """The keep-warm's gate: the anthropic profile states its entry's
+    lifetime; a profile that states none (a gateway, the compatible layer,
+    the hub) carries 0, and a model rule can state its own."""
+    from agent import llm
+    _user(tmp_path, "acme.toml", 'schema = 1\nid = "acme"\nlabel = "Acme"\n'
+                                 '[models."m-long*".request]\ncache_lifetime_seconds = 3600\n')
+    catalog = _catalog()
+    assert catalog.profiles["anthropic"].for_model("claude-x").cache_lifetime_seconds == 300
+    assert catalog.profiles["acme"].for_model("m-1").cache_lifetime_seconds == 0
+    assert catalog.profiles["acme"].for_model("m-long-2").cache_lifetime_seconds == 3600
+    assert llm.resolve_api_compat("", "claude-x", "anthropic").cache_lifetime == 300
+    assert llm.resolve_api_compat("", "m-1", "acme").cache_lifetime == 0
+    for other in ("anthropic-compat", "llmhub", "custom"):
+        assert llm.resolve_api_compat("", "claude-x", other).cache_lifetime == 0

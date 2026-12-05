@@ -1,5 +1,9 @@
-"""The shell's network policy and poll loop, checked by running
-dashboard/assets/shell.js under node with a stub DOM (shell_harness.js)."""
+"""The shell's network policy, poll loop and run pill, checked by running
+dashboard/assets/shell.js under node with a stub DOM (shell_harness.js).
+The pill is drawn from the cached list of live runs and the case on screen:
+a case pick redraws it at once from the cache, a change on the stream
+fetches the list and redraws it; the card of live runs shows every value of
+the list as text."""
 import shutil
 import subprocess
 from pathlib import Path

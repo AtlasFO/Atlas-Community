@@ -48,6 +48,17 @@ def model_description(description: str, schema: dict | None) -> tuple[str, dict]
     for name, parts in moved.items():
         if isinstance(props.get(name), dict):
             own = str(props[name].get("description") or "")
+            # A schema text the server parsed from these same lines is
+            # sent once, not ahead of its own copy.
+            # Only a text equal to the moved lines is taken for
+            # that copy. One the server parsed from lines this loop leaves
+            # or moves differently (a ":param name:" line, a NumPy block, a
+            # later paragraph of an "Args:" entry) is sent twice: here it
+            # cannot be told from a text the author set on the field.
+            # Registering the function without its docstring would leave
+            # one parser, at the price of a wrapper as the tool's function.
+            if own.split() == " ".join(parts).split():
+                own = ""
             props[name]["description"] = " ".join(p for p in [own, *parts] if p)
     if props:
         schema["properties"] = props

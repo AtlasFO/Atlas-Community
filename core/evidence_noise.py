@@ -6,6 +6,7 @@ usage banners, and empty progress noise never become curated events.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 # Tool version / usage / copyright banners that appear as L1 of dumps.
 _TOOL_BANNER_RE = re.compile(
@@ -64,6 +65,13 @@ def envelope_rows(text: str) -> list[str] | None:
     is not such an envelope; an empty list for an envelope with no rows or
     one cut short (an excerpt). The envelope is Atlas's writing, never a
     record of the evidence: a reader that cites it reads the rows inside."""
+    items = envelope_items(text)
+    return None if items is None else [t for t, _item in items]
+
+
+def envelope_items(text: str) -> list[tuple[str, Any]] | None:
+    """envelope_rows, each row beside the item it prints (a record or a
+    string), for a reader of a record's own keys."""
     import json
     s = (text or "").lstrip()
     if not s.startswith("{") or '"success"' not in s[:200]:
@@ -80,10 +88,10 @@ def envelope_rows(text: str) -> list[str] | None:
             out = []
             for item in value:
                 if isinstance(item, dict):
-                    out.append("\t".join(str(v) for v in item.values()))
+                    out.append(("\t".join(str(v) for v in item.values()), item))
                 else:
-                    out.append(str(item))
-            return [r for r in out if r.strip()]
+                    out.append((str(item), item))
+            return [(r, item) for r, item in out if r.strip()]
     return []
 
 

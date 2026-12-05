@@ -26,6 +26,13 @@ def _seed(entries):
 
 
 class TestNormalization:
+    def test_a_recorded_line_signs_as_its_argument_list(self):
+        # The trace side reads the recorded line back to the live argv: a
+        # quoted path with a space is one target on both sides.
+        from core.executor import command_line
+        argv = ["strings", "/mnt/e/Root - Mailbox/a.pst"]
+        assert misc._normalize_raw_cmd(argv) == misc._normalize_raw_cmd(command_line(argv))
+
     def test_offsets_and_inodes_collapse(self):
         a = misc._normalize_raw_cmd(["fls", "-o", "63", "img.dd", "128-1"])
         b = misc._normalize_raw_cmd(["fls", "-o", "2048", "img.dd", "999"])

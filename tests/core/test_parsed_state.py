@@ -252,3 +252,19 @@ def test_a_copy_of_another_hosts_log_joins_that_hosts_entry(case):
     ci.register_exports(root, [str(csv)])
     assert _sources(root)[0] == [("CORP-DC01", dc, 1)]
     assert ci.resolve_source(root, "CORP-WS01", str(copy))["image"] == dc_img
+
+
+def test_a_case_file_a_folder_parse_stamped_counts_parsed_with_its_output(case):
+    """A case file outside the images (a collected tree's member) that
+    a folder parser's report names is parsed, with the parse's output, by
+    the same stamp an image entry gets."""
+    root, _eid, _label = case
+    rel = "evidence/corp-ws02-collection/C/Users/jane.doe/AppData/Roaming/Microsoft/Windows/Recent/notes.txt.lnk"
+    (root / rel).parent.mkdir(parents=True)
+    (root / rel).write_bytes(b"L\0\0\0")
+    cid = elog.log.record_tool_call("dotnet LECmd.dll -d evidence/corp-ws02-collection", True, False, 0, 0)
+    elog.log.annotate_tool_call(cid, processed={"output": "analysis/exports/lnk.csv", "filter": "",
+                                                "files": [{"path": rel, "rows": None}]})
+    state = ci.read_state_by_class(root, [], files={"t1": {"shortcuts": [rel]}})["t1"]["shortcuts"]
+    assert state["total"] == 1 and state["parsed"] == 1 and state["outputs"] == ["analysis/exports/lnk.csv"]
+    assert state["read"] == 0 and state["partial"] == 0

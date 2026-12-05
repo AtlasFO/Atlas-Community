@@ -12,11 +12,11 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core.state_files import BRAIN_CONSULTED
 
-mcp = FastMCP("brain")
+mcp = ToolServer("brain")
 
 _CONSULT_STATE = f"analysis/{BRAIN_CONSULTED}"
 _DEFAULT_LIMIT = 3

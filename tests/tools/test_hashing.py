@@ -609,3 +609,113 @@ class TestHashDirectoryCacheAndBatches:
         monkeypatch.setattr(h, "_INLINE_ROWS", 3)
         r = hash_directory(str(d))
         assert len(r["identical_groups"]) == 20 and r["identical_groups_omitted"] == 2
+
+
+def test_the_suite_hashes_into_a_cache_of_its_own():
+    """conftest names the session's cache file before tools.hashing is
+    imported; the developer's cache is never the one written."""
+    import tempfile
+    import tools.hashing as h
+    tmp = os.path.realpath(tempfile.gettempdir()) + os.sep
+    assert os.path.realpath(h._HASH_CACHE_PATH).startswith(tmp)
+    assert not os.path.realpath(h._HASH_CACHE_PATH).startswith(os.path.realpath(os.path.expanduser("~/.cache")))
+
+
+class TestIntakeSeededCache:
+    """The evidence catalog's intake read seeds the cache; verify_evidence_hash
+    and hash_file then serve it without a read. Invented files only."""
+
+    @pytest.fixture(autouse=True)
+    def isolate_cache(self, tmp_path, monkeypatch):
+        import tools.hashing as h
+        monkeypatch.setattr(h, "_HASH_CACHE_PATH", str(tmp_path / "cache" / "hash_cache.json"))
+        monkeypatch.setattr(h, "_HASH_CACHE", None)
+        monkeypatch.setattr(h, "_ewf_acquisition", lambda *a, **k: {})
+        yield
+        monkeypatch.setattr(h, "_HASH_CACHE", None)
+
+    @staticmethod
+    def _case(tmp_path):
+        ev = tmp_path / "case" / "evidence"
+        ev.mkdir(parents=True)
+        img = ev / "CORP-WS01.E01"
+        img.write_bytes(b"\x11" * 4096)
+        os.utime(img, (1_000_000_000, 1_000_000_000))
+        return (tmp_path / "case").resolve(), str(img.resolve())
+
+    def test_after_a_scan_the_preflight_reads_nothing(self, tmp_path):
+        import tools.hashing as h
+        from core.evidence_catalog import scan_evidence
+        case, img = self._case(tmp_path)
+        scan_evidence(case)
+        saves, reads = [], []
+        real_save, real_read = h._save_hash_cache, h.file_digests
+        with patch.object(h, "_save_hash_cache", side_effect=lambda c: (saves.append(1), real_save(c))), \
+                patch.object(h, "file_digests", side_effect=lambda *a, **k: (reads.append(1), real_read(*a, **k))[1]):
+            r = verify_evidence_hash(img)
+        assert (r["success"], r["cache_hit"], r["full_hash"]) == (True, True, True)
+        assert r["md5"] == hashlib.md5(b"\x11" * 4096).hexdigest()
+        assert "hashed_at" not in r and "hashed_at" not in hash_file(img)
+        assert saves == [] and reads == []
+        with open(img, "wb") as f:                      # rewritten: another stat, another key
+            f.write(b"\x12" * 4096)
+        assert verify_evidence_hash(img)["cache_hit"] is False
+
+    def test_a_seeded_full_digest_over_the_cap_is_served_full(self, tmp_path, monkeypatch):
+        import core.paths
+        import tools.hashing as h
+        monkeypatch.setattr(core.paths, "FULL_HASH_MAX_GB", 1)
+        seeded, plain = tmp_path / "CORP-WS02.dd", tmp_path / "CORP-WS03.dd"
+        for p in (seeded, plain):
+            with open(p, "wb") as f:
+                f.truncate(1024 ** 3 + 4096)
+        st = os.stat(seeded)
+        h.seed_hash_cache([(h._cache_key(st, str(seeded)), {
+            "success": True, "size_bytes": st.st_size, "md5": "a" * 32, "sha1": "b" * 40,
+            "sha256": "c" * 64, "hashed_at": "2031-03-04T05:06:07Z"})])
+        r = verify_evidence_hash(str(seeded))
+        assert (r["full_hash"], r["cache_hit"], r["md5"]) == (True, True, "a" * 32)
+        assert verify_evidence_hash(str(seeded), expected_md5="A" * 32)["md5_match"] is True
+        assert verify_evidence_hash(str(seeded), expected_md5="d" * 32)["integrity_verified"] is False
+        assert verify_evidence_hash(str(plain))["full_hash"] is False
+
+    def test_a_seed_keeps_what_another_process_saved_and_a_failed_save_keeps_the_old_file(self, tmp_path):
+        import json
+        import tools.hashing as h
+        h._load_hash_cache()                                   # this process loaded an empty cache
+        os.makedirs(os.path.dirname(h._HASH_CACHE_PATH), exist_ok=True)
+        with open(h._HASH_CACHE_PATH, "w") as f:               # another process saved since
+            json.dump({"other|key": {"success": True, "sha256": "e" * 64}}, f)
+        h.seed_hash_cache([("seed|key", {"success": True, "sha256": "f" * 64})])
+        with open(h._HASH_CACHE_PATH) as f:
+            on_disk = json.load(f)
+        assert set(on_disk) == {"other|key", "seed|key"}
+        with patch.object(h.json, "dump", side_effect=OSError("disk full")):
+            h._save_hash_cache({"x": {}})
+        with open(h._HASH_CACHE_PATH) as f:
+            assert json.load(f) == on_disk
+        assert [n for n in os.listdir(os.path.dirname(h._HASH_CACHE_PATH)) if n.endswith(".tmp")] == []
+
+    def test_a_process_loaded_before_the_seed_serves_it_and_its_save_keeps_it(self, tmp_path):
+        import json
+        import tools.hashing as h
+        case, img = self._case(tmp_path)
+        other = tmp_path / "CORP-WS04.dd"
+        other.write_bytes(b"\x44" * 4096)
+        h._load_hash_cache()                    # a worker loaded the cache before the intake seed
+        seed = (h._cache_key(os.stat(img), img), {
+            "success": True, "size_bytes": 4096, "md5": "a" * 32, "sha1": "b" * 40, "sha256": "c" * 64})
+        os.makedirs(os.path.dirname(h._HASH_CACHE_PATH), exist_ok=True)
+        with open(h._HASH_CACHE_PATH, "w") as f:  # the intake process saved its seed since
+            json.dump(dict([seed]), f)
+        reads = []
+        real = h.file_digests
+        with patch.object(h, "file_digests", side_effect=lambda *a, **k: (reads.append(a[0]), real(*a, **k))[1]):
+            r = hash_file(img)
+            assert (r["cache_hit"], r["md5"]) == (True, "a" * 32)
+            assert reads == []
+            h._HASH_CACHE.pop(seed[0])          # the worker's copy predates the seed again
+            hash_file(str(other))               # a miss: read and saved
+        with open(h._HASH_CACHE_PATH) as f:
+            on_disk = json.load(f)
+        assert seed[0] in on_disk and h._cache_key(os.stat(other), str(other)) in on_disk

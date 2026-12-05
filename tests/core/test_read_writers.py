@@ -366,3 +366,95 @@ def test_a_container_refused_for_good_is_a_failed_read(case):
     before = len(log._entries)
     middleware._trace_success_baseline("tsk_tsk_fls", 0.1, before, result=refused, args={"image": vhd})
     assert cl._failed_attempt(log._entries[-1])
+
+
+# ── the block a reader's refusal asks for stands on that refusal ──────────
+
+def _cd_case(tmp_path, monkeypatch):
+    """A case whose one image is a raw CD image, its copy refused by the
+    disk-space floor."""
+    from core import diskguard
+    from core.execution_log import ExecutionLog
+    from tests.core.test_artifact_kind_and_obligations import optical_volume, raw_cd
+    d = tmp_path / "CASE-C"
+    for sub in ("evidence/images", ".atlas", "analysis"):
+        (d / sub).mkdir(parents=True)
+    rel = "evidence/images/CORP-DISC01.bin"
+    (d / rel).write_bytes(raw_cd(optical_volume(), 2))
+    (d / ".atlas" / "evidence_inventory.json").write_text(json.dumps({"complete": True, "summary": {}}),
+                                                         encoding="utf-8")
+    cl.build_coverage_ledger(d)
+    log = ExecutionLog()
+    log.configure("CASE-C", str(d / "analysis" / "CASE-C_trace.json"), save_session=False)
+    monkeypatch.setattr("core.execution_log.log", log)
+    monkeypatch.chdir(d)
+    monkeypatch.setattr("core.paths.active_case_dir", lambda: str(d))
+    monkeypatch.setattr(diskguard, "check", lambda path=None: {
+        "ok": True, "path": str(path), "free_bytes": 100 * 2**20, "required_bytes": 2048 * 2**20,
+        "free_mb": 100.0, "required_mb": 2048.0})
+    return d, log, rel
+
+
+@pytest.mark.parametrize("tool", ["tsk_tsk_mmls", "tsk_tsk_fls", "tsk_tsk_fsstat"])
+def test_the_block_a_cd_copy_refusal_asks_for_is_accepted_whichever_tool_carried_it(tmp_path, monkeypatch, tool):
+    """The refusal ends in "mark the image blocked": a refusal recorded as a
+    gate's would have the block refused and the model sent back to the read
+    that refuses, in a circle. A partition-table tool carries it as well as
+    a read does: the reader refused the image before any table was read."""
+    from core import middleware
+    from tools import sleuthkit
+    d, log, rel = _cd_case(tmp_path, monkeypatch)
+    _img, refusal = sleuthkit._tsk_readable(str(d / rel))
+    assert "mark the image blocked" in refusal["error"]
+    assert refusal["failure_class"] == "disk_floor" and "gate" not in refusal
+    middleware._trace_success_baseline(tool, 0.1, len(log._entries), result=refusal, args={"image": str(d / rel)})
+    entry = log._entries[-1]
+    assert cl._failed_attempt(entry) and not cl.failed_read_attempt(entry)     # the host's fault: no word on the image
+    said = cl.mark_unit_blocked(d, rel, reason="raw CD image: no room for its 2048-byte copy")
+    assert said.get("success") is True, said
+    # The recount's rule for a block that stands: no read, a failed attempt.
+    assert cl._reads_and_failures(cl._read_attempts(d, list(log._entries)), [rel]) == ([], True)
+
+
+def test_a_table_tool_failure_of_its_own_and_a_gate_still_carry_no_block(tmp_path, monkeypatch):
+    from core import middleware
+    from core import raw_views as rv
+    d, log, rel = _cd_case(tmp_path, monkeypatch)
+    image = str(d / rel)
+    for result in ({"success": False, "error": "mmls: no partition table found"},
+                   {"success": False, "error": rv.read_refusal(image, f"{rv.START_FAILED}: busy"), "image": image,
+                    **rv.refusal_stamp(f"{rv.START_FAILED}: busy")}):
+        middleware._trace_success_baseline("tsk_tsk_mmls", 0.1, len(log._entries), result=result,
+                                           args={"image": image})
+    said = cl.mark_unit_blocked(d, rel, reason="the image does not open: nothing reads it")
+    assert said.get("success") is False and "no tool call in the trace is a failed attempt" in said["error"]
+
+
+def test_a_refusal_is_stamped_by_its_cause():
+    from core import raw_views as rv
+    assert rv.refusal_stamp(rv.NO_HOST_VIEWS) == rv.refusal_stamp(f"{rv.START_FAILED}: busy") == {
+        "gate": "image_format"}
+    assert rv.CD_NO_ROOM.startswith(rv.CD_COPY_FAILED)
+    assert rv.refusal_stamp(f"{rv.CD_NO_ROOM} 59 MB, the case volume has 300 MB free") == {
+        "failure_class": "disk_floor"}
+    assert rv.refusal_stamp(f"{rv.CD_COPY_FAILED}: writing it failed (Input/output error)") == {}
+    assert rv.refusal_stamp("it is a VHD of type 4 (differencing)") == {"failure_class": "unsupported_format"}
+
+
+def test_a_start_record_keeps_a_spaced_argument_whole(case):
+    from core.executor import command_words
+    d, log = case
+    spaced = d / "evidence/images/CORP WS03 (copy).raw"
+    spaced.write_bytes(b"\0" * (2 << 20))
+    from tools import jobs
+    fake = MagicMock()
+    fake.pid = os.getpid()
+    params = {"evidence_path": str(spaced), "storage_file": str(d / "analysis" / "t2.plaso"),
+              "artifact_filters": "WindowsEventLogs", "timezone": "UTC"}
+    with _as_tool("plaso_plaso_create_targeted"), patch("tools.jobs.subprocess.Popen", return_value=fake):
+        r = jobs._start_job("plaso_targeted", params)
+    entry = log.index().by_call_id[r["_atlas_call_id"]]
+    prefix = f"[background job {r['job_id']}] "
+    meta = json.loads((d / "analysis" / "jobs" / r["job_id"] / "meta.json").read_text(encoding="utf-8"))
+    assert entry["cmd"].startswith(prefix) and str(spaced) in meta["argv"]
+    assert command_words(entry["cmd"][len(prefix):]) == meta["argv"]

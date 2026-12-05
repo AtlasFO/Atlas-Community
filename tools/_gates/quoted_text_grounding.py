@@ -19,9 +19,33 @@ _SOURCE_LIKE_RE = re.compile(r"[/\\=\[]|--|\s-[A-Za-z]|\d{1,2}:\d{2}")
 _WS_RE = re.compile(r"\s+")
 
 
-def _norm(text: str) -> str:
-    text = text.replace('\\"', '"').replace("\\\\", "\\").replace("\\n", " ")
+def _fold(text: str) -> str:
     return _WS_RE.sub(" ", text).strip().casefold()
+
+
+def _missing(quotes: list[str], hay: str) -> list[str]:
+    """The quotes the tool text ``hay`` does not hold, in their order. A
+    quote is held in one of its forms (core.json_text.forms: as written or
+    escaped as the text stores it) in the text as stored; else, decoded
+    once or twice, in the text decoded (both decoded before folding, so a
+    case fold never makes an escape); else with every space removed: a
+    dumper that wraps its output at a fixed width breaks a line inside a
+    token, so the tool output carries a space the source never had. The
+    characters must still occur in order."""
+    from core.json_text import forms, safe_unescape, unescape
+    plain = _fold(hay)
+    needles = {q: [f for f in dict.fromkeys(_fold(f) for f in forms(q)) if f] for q in quotes}
+    missing = [q for q in quotes if not any(f in plain for f in needles[q])]
+    if not missing:
+        return []
+    decoded = _fold(unescape(hay))
+    for q in missing:
+        needles[q] += [f for f in (_fold(unescape(q)), _fold(unescape(safe_unescape(q)))) if f]
+    missing = [q for q in missing if not any(f in decoded for f in needles[q])]
+    if not missing:
+        return []
+    squashed = decoded.replace(" ", "")
+    return [q for q in missing if not any(f.replace(" ", "") in squashed for f in needles[q])]
 
 
 def quoted_source_text(description: str) -> list[str]:
@@ -61,26 +85,16 @@ def _forensic_text(ctx, *, include_files: bool) -> str:
             continue
         cited = e.get("call_id") in wanted
         blobs.extend(_tool_entry_text_blobs(e, include_files=include_files and cited))
-    return _norm("\n".join(blobs))
+    return "\n".join(blobs)
 
 
 def check(ctx) -> Optional[dict]:
     quotes = quoted_source_text(ctx.description)
     if not quotes:
         return None
-    hay = _forensic_text(ctx, include_files=False)
-    missing = [q for q in quotes if _norm(q) not in hay]
+    missing = _missing(quotes, _forensic_text(ctx, include_files=False))
     if missing:
-        hay = _forensic_text(ctx, include_files=True)   # rows kept on disk
-        missing = [q for q in missing if _norm(q) not in hay]
-    if missing:
-        # A dumper that wraps its output at a fixed width breaks a line
-        # inside a token, so the tool output carries a space the source
-        # never had and a quotation copied correctly from the source fails
-        # the comparison above. The characters must still occur in order;
-        # only the whitespace between them is forgiven.
-        squashed = hay.replace(" ", "")
-        missing = [q for q in missing if _norm(q).replace(" ", "") not in squashed]
+        missing = _missing(missing, _forensic_text(ctx, include_files=True))   # rows kept on disk
     if not missing:
         return None
     shown = "; ".join(f"\u00ab{q[:80]}\u00bb" for q in missing[:3])

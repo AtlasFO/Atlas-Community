@@ -155,6 +155,20 @@ def test_deterministic_resilient_projection(tmp_path: Path):
     assert "F-001" in r["markdown"] or "Key Findings" in r["markdown"]
 
 
+def test_the_summary_stub_states_the_span_of_findings_dated_by_day():
+    """Beliefs that state a day and no clock still give the summary its span."""
+    from core.report_projection import deterministic_section_generator
+
+    claims = [
+        {"id": "C0001", "confidence": "LIKELY", "host": "CORP-WS01",
+         "statement": "A scheduled task Updater was created on 2031-03-04."},
+        {"id": "C0002", "confidence": "LIKELY", "host": "CORP-WS01",
+         "statement": "Data was staged in C:\\Temp\\out.7z on 2031-03-06."},
+    ]
+    text = deterministic_section_generator({"section_id": "exec_summary", "claims": claims}, {})
+    assert "The investigation covered CORP-WS01 over 2031-03-04 → 2031-03-06 and established 2 " in text
+
+
 def test_host_filter_excludes_other_host_claims(tmp_path: Path):
     case = _case(tmp_path)
     plane_a_scan(case, persist=True)

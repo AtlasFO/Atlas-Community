@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-i18n-page>
 <head>
 <meta charset="utf-8" />
 <title>Atlas · Coverage</title>
@@ -77,7 +77,7 @@
 </head>
 <body>
 <div class="page" id="app">
-  <div class="state-loading">Loading</div>
+  <div class="state-loading" lang="en">Loading</div>
 </div>
 
 <script src="assets/shell.js"></script>
@@ -207,13 +207,15 @@ function hostLine(items) {
     esc(t('cov.host.left', { n: sum.left })),
   ];
   if (sum.parsed) bits.push(esc(t('cov.host.parsed', { n: sum.parsed })));
-  // Depth per host: the classes of each cost tier decided out of those held.
-  // An item with no class of its own stands as one cheap class (its tier).
+  // Depth per host: of the classes of each cost tier, those that carry
+  // depth (read, or left on a checked fact: the row's own verdict, set by
+  // the server). An item with no class of its own stands as one cheap
+  // class (its tier).
   const tiers = { cheap: [0, 0], medium: [0, 0], hard: [0, 0] };
   for (const it of items) for (const c of (it.classes || []).length ? it.classes : [it]) {
     if (!tiers[c.tier]) continue;
     tiers[c.tier][1] += 1;
-    if (c.state !== 'open' && c.state !== 'parsed') tiers[c.tier][0] += 1;
+    if (c.reached) tiers[c.tier][0] += 1;
   }
   const TIER_KEY = { cheap: 'cov.tier.cheap', medium: 'cov.tier.medium', hard: 'cov.tier.hard' };
   const depth = Object.keys(tiers).filter(k => tiers[k][1])
@@ -301,7 +303,7 @@ async function load() {
     if (AtlasShell.isTransient(e)) return;   // keep the page; the next poll retries
     State.lastHtml = null; State.payload = '';
     $app().innerHTML = `<div class="hero"><h1 class="page-title">${esc(t('cov.title'))}</h1></div>
-      <div class="state-error">${esc(t('cov.loadError'))}\n${esc(e.message)}</div>`;
+      <div class="state-error">${esc(t('cov.loadError'))}\n<span lang="en">${esc(e.message)}</span></div>`;
     return;
   }
   if (AtlasShell.activeCase() !== cd) return;   // case switched mid-flight
@@ -322,7 +324,7 @@ AtlasShell.init({
         <div class="state-empty">${esc(t('cov.selectCase'))}</div>`;
       return;
     }
-    $app().innerHTML = '<div class="state-loading">Loading</div>';
+    $app().innerHTML = `<div class="state-loading">${esc(t('cov.loading'))}</div>`;
     // The ledger moves when the run reads or leaves something; the extracted
     // outputs are recomputed from the trace, so poll at the IoCs page's rate.
     State.stopPoll = AtlasShell.poll(load, 10000);

@@ -97,7 +97,7 @@ def apply(log, job: dict[str, Any]) -> dict[str, Any]:
                               for v, per in counts.items()},
                "call_hits": hits_by_call}
     cid = log.record_tool_call("<py>:frontier_sweep", True, False, 0, 0,
-                               stdout_excerpt=json.dumps(summary, default=str)[:20000])
+                               stdout_excerpt=json.dumps(summary, default=str)[:20000], source="count")
     from core.evidence_links import host_of_path
     rows: list[dict[str, Any]] = []
     for value, per in counts.items():

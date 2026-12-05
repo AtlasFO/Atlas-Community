@@ -11,10 +11,12 @@ a queue of stateless calls unchanged.
 
 Per evidence item the order gets one due item naming its classes to read
 now (and the ones nobody decided), and one proposed item for those to read
-later; each closes when its classes are credited or left. A left decision
-passes the leave checks (core.evidence_leave) or the class stays to be
-read. Read and partial come from the evidence (credit_dispositions), never
-from a closed item.
+later; each closes when its classes are credited or left. A later source of
+reads for the item (a reopened class, a coverage hit, a second decision
+round) gets an item of its own: an open item's classes are never replaced.
+A left decision passes the leave checks (core.evidence_leave) or the class
+stays to be read. Read and partial come from the evidence
+(credit_dispositions), never from a closed item.
 """
 from __future__ import annotations
 
@@ -194,26 +196,28 @@ def _work_item(log, case_dir, item: dict[str, Any], classes: list[dict[str, Any]
                task_ids: list[str] | None = None, after: str = "") -> dict:
     """The item's triage work item carrying ``classes`` (none: the item
     itself). It stands apart from any other read of the same image (its own
-    fingerprint key), and a closed one is never reused: a new one carries
-    the next count. ``after`` marks an item ranked after every other one."""
+    fingerprint key). An open one that carries exactly these classes is
+    returned, the task ids joining it. One that carries other classes keeps
+    them, its why and its task ids (a later source of reads for the item, a
+    reopen, a coverage hit or a second decision round, never takes an open
+    item's classes), and a closed one is never reused: the next count's
+    item carries these. ``after`` marks an item ranked after every other
+    one."""
+    from core.work_order import fingerprint
     target = {"host": item.get("host") or "", "path": item["path"]}
-    ref = {"kind": "evidence", "item": item["id"], "classes": [c["id"] for c in classes],
-           **({"after": after} if after else {})}
-    n = 0
-    while True:
-        entry = log.add_work_item("triage", list(task_ids or []), "", target, why, status=status, source_ref=ref,
-                                  extra_key=_EVIDENCE_KEY.format(item=item["id"], status=after or status, n=n))
-        if entry.get("status") in ("due", "proposed"):
-            if entry.get("source_ref") != ref:
-                from core.execution_log import _touched
-                with log._lock:
-                    entry["source_ref"] = ref
-                    entry["why"] = why[:400]
-                    _touched(entry)
-                    log._index_version += 1
-                    log._flush()
-            return entry
-        n += 1
+    ids = [c["id"] for c in classes]
+    ref = {"kind": "evidence", "item": item["id"], "classes": ids, **({"after": after} if after else {})}
+    with log._lock:                                    # the look and the add are one step
+        held = {e.get("fingerprint"): e for e in log.work_items() if e.get("status") != "moot"}
+        n = 0
+        while True:
+            key = _EVIDENCE_KEY.format(item=item["id"], status=after or status, n=n)
+            e = held.get(fingerprint("triage", "", target, why, key))
+            if e is None or (e.get("status") in ("due", "proposed")
+                             and set((e.get("source_ref") or {}).get("classes") or []) == set(ids)):
+                return log.add_work_item("triage", list(task_ids or []), "", target, why, status=status,
+                                         source_ref=ref, extra_key=key)
+            n += 1
 
 
 def _units_of(entry: dict[str, Any]) -> list[dict[str, Any]]:

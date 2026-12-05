@@ -43,13 +43,21 @@ NTFS = ["$MFT", "$Extend/$UsnJrnl:$J", "$Extend/$UsnJrnl:$Max", "Windows/Prefetc
         f"{PROFILE}/Local/Google/Chrome/User Data/Default/Login Data",
         f"{PROFILE}/Local/Google/Chrome/User Data/Default/Web Data",
         "ProgramData/Microsoft/Search/Data/Applications/Windows/Windows.edb",
+        "ProgramData/Microsoft/Search/Data/Applications/Windows/Windows.db",
+        f"{PROFILE}/Local/Microsoft/Windows/Explorer/thumbcache_256.db", "Users/jane.doe/Pictures/Thumbs.db",
         f"{PROFILE}/Local/Microsoft/Windows/WebCache/WebCacheV01.dat",
         "Windows/INF/setupapi.dev.log", "Windows/setupapi.log", "Windows/System32/config/AppEvent.Evt",
         "Users/jane.doe/Documents/Outlook/mail.pst", f"{PROFILE}/Local/Microsoft/Outlook/mail.ost",
         "Users/jane.doe/Desktop/capture.pcap", "Users/jane.doe/Desktop/capture.pcapng",
-        "Users/jane.doe/Desktop/capture.cap"]
+        "Users/jane.doe/Desktop/capture.cap",
+        "ProgramData/Microsoft/Windows Defender/Quarantine/Entries/{80001234-0000-0000-ABCD-0123456789AB}"]
+# The change journal as public collectors write its copy: under the bare
+# stream name in a tree named for the drive, and with the colons of the drive
+# and of the stream percent-escaped.
+COLLECTED = ["C/$Extend/$J", "uploads/auto/C%3A/$Extend/$UsnJrnl%3A$J"]
+USN = ("ez.mftecmd_usn", "misc.usnparser_parse")
 TOOLS = {"ez.mftecmd", "ez.mftecmd_usn", "ez.lecmd", "ez.pecmd", "ez.sbecmd", "ez.sqlecmd", "strings.strings_grep",
-         "tsk.tsk_istat", "tsk.indxparse"}
+         "tsk.tsk_istat", "tsk.indxparse", "misc.usnparser_parse", "ez.rbcmd", "af.af_usn_gaps"}
 
 
 @pytest.fixture
@@ -82,7 +90,9 @@ def _read(root, tool, image, **kw):
     return Q.check_reads(str(root), {"host": "", "source": image, "tool": tool, **kw}, TOOLS)
 
 
-@pytest.mark.parametrize("tool, names", [("ez.mftecmd", "$MFT"), ("ez.mftecmd_usn", "$UsnJrnl:$J"),
+@pytest.mark.parametrize("tool, names", [("ez.mftecmd", "$MFT"), ("ez.mftecmd_usn", "$UsnJrnl:$J, $J, $UsnJrnl%3A$J"),
+                                         ("misc.usnparser_parse", "$UsnJrnl:$J, $J, $UsnJrnl%3A$J"),
+                                         ("ez.rbcmd", "$I??????, $I??????.*"),
                                          ("ez.lecmd", "*.lnk"), ("ez.sbecmd", "UsrClass.dat"),
                                          ("ez.sqlecmd", "*.sqlite, *.sqlite3, History, Cookies, Login Data, Web Data")])
 def test_a_reader_whose_input_the_complete_listing_lacks_is_no_read(case, tool, names):
@@ -109,6 +119,58 @@ def test_a_reader_of_one_file_the_listing_holds_reads_that_file(case, tool, inne
     _index(case, DISK, NTFS, volumes=(2048,))
     reads, why = _read(case, tool, DISK)
     assert why == "" and [(r["target"]["path"], r["target"]["inner_path"]) for r in reads] == [(DISK, inner)]
+
+
+@pytest.mark.parametrize("tool", USN)
+@pytest.mark.parametrize("copy", COLLECTED)
+def test_a_collected_copy_of_the_journal_is_the_readers_input(case, tool, copy):
+    """An image of a collection holds the journal under the name its
+    collector wrote, not under the stream's: the read names that file, and
+    the reader of the journal's table has its producer's input and stands."""
+    _index(case, DISK, ["C/$MFT", copy])
+    reads, why = _read(case, tool, DISK)
+    assert why == "" and [(r["target"]["path"], r["target"]["inner_path"]) for r in reads] == [(DISK, copy)]
+    reads, why = _read(case, "af.af_usn_gaps", DISK)
+    assert why == "" and reads and not reads[0]["target"].get("inner_path")
+
+
+@pytest.mark.parametrize("tool", USN)
+def test_a_volumes_own_journal_beside_a_collected_copy_stands_as_named(case, tool):
+    """Two files are the reader's input (the journal of the volume that
+    holds the collection, and the collected one): a bare inner path would
+    read one and close the item over the other, so the read stands, never
+    refused; a director entry naming the image alone is asked which file,
+    never told the image holds none."""
+    _index(case, DISK, ["$MFT", "$Extend/$UsnJrnl:$J", "C/$Extend/$J"])
+    reads, why = _read(case, tool, DISK)
+    assert why == "" and reads[0]["target"]["path"] == DISK and not reads[0]["target"].get("inner_path")
+    refused: list[str] = []
+    assert W.parse_director_entries({"directives": {"priority_tools": [f"{tool} {DISK}"]}}, str(case), refused) == []
+    assert len(refused) == 1 and "name it in the entry" in refused[0] and "complete listing" not in refused[0]
+
+
+def test_a_text_tool_is_sent_to_the_journals_reader_on_a_collected_copy_as_on_the_stream(case, monkeypatch):
+    """The copy is the journal's format by its declared name: a text tool
+    over it gets the refusal the stream's own name gets, and the stream
+    beside it that no reader takes gets none."""
+    from tools import tool_capabilities as T
+    monkeypatch.setattr(T, "_not_installed", lambda: set())
+    _index(case, DISK, ["$Extend/$UsnJrnl:$J", "C/$Extend/$J", "C/$Extend/$Max"])
+    live, copy, beside = (T.generic_text_refusal("strings.grep", f"{DISK}::{p}", pattern="jane")
+                          for p in ("$Extend/$UsnJrnl:$J", "C/$Extend/$J", "C/$Extend/$Max"))
+    assert "ez.mftecmd_usn" in live and copy == live.replace("$UsnJrnl:$J", "$J") and beside == ""
+
+
+def test_a_one_character_wildcard_in_a_declared_name_is_read_from_the_listing(case):
+    """"?" in a declared name is one character in the listing query, as in
+    the name route: one such file is named, several stand as named."""
+    one, two = "$Recycle.Bin/S-1-5-21-1/$IAB12CD.docx", "$Recycle.Bin/S-1-5-21-1/$IAB12CE"
+    _index(case, DISK, ["$MFT", one])
+    reads, why = _read(case, "ez.rbcmd", DISK)
+    assert why == "" and [(r["target"]["path"], r["target"]["inner_path"]) for r in reads] == [(DISK, one)]
+    _index(case, USB, ["$MFT", one, two])
+    reads, why = _read(case, "ez.rbcmd", USB)
+    assert why == "" and reads[0]["target"]["path"] == USB and not reads[0]["target"].get("inner_path")
 
 
 def test_the_same_file_on_two_volumes_leaves_the_read_as_named(case):
@@ -151,6 +213,16 @@ def test_case_insensitive_and_ads_names_match(case):
     assert ci.input_entries(case, DISK, ["$UsnJrnl"]) == []
 
 
+def test_the_listing_query_reads_a_declared_pattern_as_the_name_route_does(case):
+    """"?" is exactly one character and "*" any run; "_" and "%" in a name
+    are themselves, never the query's own wildcards."""
+    _index(case, DISK, ["$IAB12CD", "$IAB12CDE", "$IAB12", "$IAB12CD.docx", "a_b.txt", "axb.txt", "50%.txt", "500.txt"])
+    found = lambda *names: sorted(p for _v, p, _d in ci.input_entries(case, DISK, names))  # noqa: E731
+    assert found("$I??????") == ["$IAB12CD"]
+    assert found("$I??????.*") == ["$IAB12CD.docx"]
+    assert found("a_b.txt") == ["a_b.txt"] and found("50%.txt") == ["50%.txt"]
+
+
 def test_a_director_entry_naming_the_whole_image_follows_the_same_rule(case):
     _index(case, USB, FAT)
     _index(case, DISK, NTFS)
@@ -174,19 +246,25 @@ def test_the_directors_structured_work_item_is_refused_with_the_reason(case, mon
         f"ez.mftecmd  {USB} (it reads $MFT; no file of that name is listed in the complete listing of {USB})"]
 
 
-def test_every_declared_input_name_matches_a_file_of_its_format():
+def test_every_declared_input_name_matches_a_file_of_its_format(case):
     """A declaration that names no file of its format would refuse every
     read of that reader, and a name no file carries resolves nothing in
-    the class route: every declared name matches a file of an NTFS-like
-    listing (one fixture file per name)."""
+    the class route: every declared name matches a file of a live-volume
+    listing or a collector's copy of it (one fixture file per name), and
+    the listing query the absence rule asks finds the same files as the
+    name route's shell match."""
     from tools.tool_capabilities import registered_tool_schemas
     declared = {e[0]: (e[3] or {}).get("input_names") for e in registered_tool_schemas()
                 if len(e) > 3 and isinstance(e[3], dict) and e[3].get("input_names")}
     assert declared, "no reader declares input_names"
     import fnmatch
+    listing = NTFS + COLLECTED
+    _index(case, DISK, listing)
     for tool, names in declared.items():
         for n in names:
-            assert any(fnmatch.fnmatch(p.rsplit("/", 1)[-1].casefold(), n.casefold()) for p in NTFS), (tool, n)
+            by_name = sorted(p for p in listing if fnmatch.fnmatch(p.rsplit("/", 1)[-1].casefold(), n.casefold()))
+            assert by_name, (tool, n)
+            assert sorted(p for _v, p, _d in ci.input_entries(case, DISK, [n])) == by_name, (tool, n)
 
 
 def test_the_rule_holds_no_file_name_of_its_own():

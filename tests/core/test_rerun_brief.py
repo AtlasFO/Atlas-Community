@@ -112,3 +112,23 @@ def test_build_rerun_brief_summarizes_large_added(tmp_path: Path):
     assert "200 files" in text
     assert len(text) < 50_000
     assert text.count("`evidence/tree/") < 80
+
+
+def test_the_task_line_of_a_weak_answer_carries_its_note(tmp_path: Path):
+    """An answered request whose answer rests below the answer floor says
+    so on its line of the brief; every other line is as it was."""
+    from tests import _weak_case as wc
+    case = wc.make_case(tmp_path)
+    (case / "evidence").mkdir()
+    r = plane_a_scan(case, persist=True)
+    wc.close(case, 1, wc.ACCOUNT, "CONFIRMED")
+    strong = wc.close(case, 0, "The beacon on CORP-WS01 connected to 203.0.113.5.", "LIKELY")
+    lines = build_rerun_brief(case, r)["text"].splitlines()
+    assert f"- **task-0001** [answered]: {wc.Q_IP}" in lines and f"- **task-0002** [answered]: {wc.Q_ACC}" in lines
+    from core.claim_graph import supersede
+    weak = wc.belief(case, wc.WEAK, "SUSPECTED")
+    assert supersede(case, strong, weak)["success"]
+    lines = build_rerun_brief(case, r)["text"].splitlines()
+    assert (f"- **task-0001** [answered]: {wc.Q_IP} "
+            f"[answered below LIKELY, to confirm or correct: p1 203.0.113.5 by {weak} (SUSPECTED)]") in lines
+    assert f"- **task-0002** [answered]: {wc.Q_ACC}" in lines

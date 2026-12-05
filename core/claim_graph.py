@@ -226,6 +226,14 @@ def save_graph(case_dir: str | os.PathLike, graph: dict[str, Any]) -> Path:
     tmp.write_text(payload, encoding="utf-8")
     os.replace(tmp, path)
     try:
+        # The frame follows the beliefs: every write lands here, so here a
+        # belief that establishes an incident under a neutral brief is
+        # noted (core.indicators.note_evidence_frame). Never fails a write.
+        from core.indicators import note_evidence_frame
+        note_evidence_frame(case_dir, graph)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         from core.investigation_orchestrator import mark_state_dirty
         mark_state_dirty(case_dir, reason="claim_graph_save")
     except Exception:
@@ -533,11 +541,17 @@ _ANCHOR_RES = tuple(rx for _kind, rx in _ANCHOR_SPECS)
 
 
 def statement_anchor_kinds(statement: str) -> set[tuple[str, str]]:
-    """``{(kind, value)}`` — the hard identifiers a statement rests on."""
+    """``{(kind, value)}`` — the hard identifiers a statement rests on. A
+    value written as an import hash (core.entities.imphash_labelled) is
+    none: every file built on one import list shares it, so it names no
+    one file or event."""
+    from core.entities import imphash_labelled
     text = str(statement or "")
     out: set[tuple[str, str]] = set()
     for kind, rx in _ANCHOR_SPECS:
         for m in rx.finditer(text):
+            if kind == "digest" and imphash_labelled(text, m.start()):
+                continue
             value = m.group(0).lower()
             if kind == "principal":
                 # A statement quoted out of JSON carries doubled separators.
@@ -577,8 +591,108 @@ def anchors_agree(a: set[tuple[str, str]], b: set[tuple[str, str]]) -> bool:
     return len(kinds) >= 2 or kinds <= _STRICT_ANCHOR_KINDS
 
 
+def claim_hosts(node: dict[str, Any], known=None) -> set[str]:
+    """The hosts a claim is about by what was read, casefolded: its own
+    host and the one host of each cited call that read one host's evidence
+    (``call_hosts``, tools._gates.citation_support.call_read_hosts). A host
+    only the text names, and a call that read several hosts, add nothing;
+    with ``known`` (the case's labels) a stamp that is no longer a label is
+    dropped."""
+    out = set()
+    own = _norm_text(str(node.get("host") or ""))
+    if own:
+        out.add(own)
+    keep = None if known is None else {_norm_text(str(h)) for h in known if h}
+    for labels in (node.get("call_hosts") or {}).values():
+        names = {_norm_text(str(h)) for h in (labels if isinstance(labels, list) else []) if h}
+        if keep is not None:
+            names &= keep
+        if len(names) == 1:
+            out |= names
+    return out
+
+
+def belief_hosts(node: dict[str, Any], graph: dict[str, Any] | None, known=None, _seen=None) -> set[str]:
+    """The hosts a belief is about, casefolded: its claim_hosts and those of
+    the current beliefs it rests on (a conclusion's bases, the claims a
+    conflict sets against each other), followed through a conclusion that
+    rests on a conclusion. A basis that is withdrawn or superseded adds
+    nothing. A set, never one host: a conclusion drawn from two hosts is
+    about both, whichever one it was filed under. A claim's counted hosts
+    (``counted_hosts``: the hosts tools._gates.host_count_grounding sighted
+    for a sentence that counts machines) are hosts it is about too."""
+    out = claim_hosts(node, known) | _counted_hosts(node, known)
+    nodes = (graph or {}).get("nodes") or {}
+    seen = _seen if _seen is not None else {str(node.get("id") or "")}
+    refs = [*(node.get("basis_ids") or []), *(node.get("conflicting_claim_ids") or []),
+            node.get("promoted_from_claim_id")]
+    for ref in (str(r) for r in refs if r):
+        if ref in seen:
+            continue
+        seen.add(ref)
+        base = nodes.get(ref)
+        if isinstance(base, dict) and base.get("status") in CURRENT_BELIEF_STATUSES | {"needs_review"}:
+            out |= belief_hosts(base, graph, known, seen)
+    return out
+
+
+def _counted_hosts(node: dict[str, Any], known=None) -> set[str]:
+    names = {_norm_text(str(h)) for h in (node.get("counted_hosts") or []) if h}
+    return names & {_norm_text(str(h)) for h in known if h} if known is not None else names
+
+
+def sighted_hosts(node: dict[str, Any], known=None) -> set[str]:
+    """The hosts a belief's reads sight, casefolded: the single-host read
+    stamps (claim_hosts without the own host, which counts only through a
+    stamp) and its counted hosts."""
+    return claim_hosts({"call_hosts": node.get("call_hosts")}, known) | _counted_hosts(node, known)
+
+
+def _merge_counted_hosts(node: dict[str, Any], counted) -> None:
+    if counted:
+        node["counted_hosts"] = sorted({*(node.get("counted_hosts") or []), *counted})
+
+
+def _hosts_meet(a: dict[str, Any], b: dict[str, Any], known=None) -> bool:
+    """Whether two claims can be one finding by host. An own host stands
+    for its claim: two own hosts are the same host, and a claim with none
+    meets a claim with one when it read that host (claim_hosts) or no one
+    host. Two claims with no own host meet on the hosts they read, a claim
+    that read no one host meeting any. An own-host claim stands for its host
+    and the stamps its statement names (_named_stamps: one host's log that
+    recorded it, the cited-hosts line's description route); a stamp its
+    statement does not name never bridges it to another host's claim."""
+    own_a, own_b = _norm_text(str(a.get("host") or "")), _norm_text(str(b.get("host") or ""))
+    if own_a and own_b:
+        return own_a == own_b
+    ha, hb = claim_hosts(a, known), claim_hosts(b, known)
+    if own_a or own_b:
+        own, side, bare = (own_a, a, hb) if own_a else (own_b, b, ha)
+        return not bare or bool(bare & ({own} | _named_stamps(side, known)))
+    return not ha or not hb or bool(ha & hb)
+
+
+def _named_stamps(node: dict[str, Any], known=None) -> set[str]:
+    """The hosts of a claim's single-host stamps that its statement names,
+    casefolded (core.forensic_citation.host_mentioned over ``known``, the
+    test citation_support.claim_terms names a host by); none without
+    ``known``."""
+    if not known:
+        return set()
+    from core.forensic_citation import host_mentioned
+    text = str(node.get("statement") or "")
+    named = {_norm_text(str(h)) for h in known if h and host_mentioned(str(h), text)}
+    return claim_hosts({"call_hosts": node.get("call_hosts")}, known) & named if named else set()
+
+
+def _merge_call_hosts(node: dict[str, Any], call_hosts) -> None:
+    if call_hosts:
+        node["call_hosts"] = {**(node.get("call_hosts") or {}),
+                              **{str(k): list(v) for k, v in call_hosts.items()}}
+
+
 def find_claim_by_anchors(
-    graph: dict[str, Any], statement: str, host: str = "",
+    graph: dict[str, Any], statement: str, host: str = "", *, call_hosts=None, known=None,
 ) -> Optional[dict[str, Any]]:
     """An active claim on the same host sharing at least two hard anchors.
 
@@ -586,16 +700,17 @@ def find_claim_by_anchors(
     with one more sentence would become a second node and the report
     would render one event twice. Anchors are identifiers, not words, so
     a paraphrase does not fool this and two different events do not
-    collide on it.
+    collide on it. Host by _hosts_meet, the incoming claim's read hosts
+    from ``call_hosts``.
     """
     mine = statement_anchor_kinds(statement)
     if len(mine) < 2:
         return None
-    host_n = _norm_text(host)
+    incoming = {"host": host, "statement": statement, "call_hosts": call_hosts or {}}
     for n in graph.get("nodes", {}).values():
         if n.get("kind") != "claim" or n.get("status") in ("superseded", "withdrawn"):
             continue
-        if host_n and _norm_text(n.get("host", "")) not in ("", host_n):
+        if not _hosts_meet(incoming, n, known):
             continue
         if anchors_agree(mine, statement_anchor_kinds(n.get("statement", ""))):
             return n
@@ -603,7 +718,7 @@ def find_claim_by_anchors(
 
 
 def _twins_to_fold(graph: dict[str, Any], survivor: dict[str, Any],
-                   incoming: str) -> list[dict[str, Any]]:
+                   incoming: str, known=None) -> list[dict[str, Any]]:
     """The other current claims a twin finding shows to be the survivor's
     finding (ATLAS_TWIN_FOLD, default on). A finding that agrees on anchors
     with several current claims of one host joins only the first; the
@@ -614,14 +729,13 @@ def _twins_to_fold(graph: dict[str, Any], survivor: dict[str, Any],
     if not env_flag("ATLAS_TWIN_FOLD", True):
         return []
     mine = statement_anchor_kinds(incoming) | statement_anchor_kinds(str(survivor.get("statement") or ""))
-    host_n = _norm_text(survivor.get("host", ""))
     rank = _TIER_RANK.get(str(survivor.get("confidence") or ""), -1)
     out = []
     for n in graph.get("nodes", {}).values():
         if not isinstance(n, dict) or n is survivor or n.get("id") == survivor.get("id") \
                 or n.get("kind") != "claim" or n.get("status") in ("superseded", "withdrawn"):
             continue
-        if host_n and _norm_text(n.get("host", "")) not in ("", host_n):
+        if not _hosts_meet(survivor, n, known):
             continue
         if n.get("refines") == survivor.get("id") or n.get("id") == survivor.get("refines"):
             continue                # a refinement is kept apart by design
@@ -634,7 +748,9 @@ def _twins_to_fold(graph: dict[str, Any], survivor: dict[str, Any],
 
 def _carry_twin(survivor: dict[str, Any], twin: dict[str, Any]) -> None:
     """The survivor takes a folded twin's citations as a merged twin's: its
-    evidence, its input calls and its finding calls."""
+    evidence, its input calls, their read hosts and its finding calls."""
+    _merge_call_hosts(survivor, twin.get("call_hosts"))
+    _merge_counted_hosts(survivor, twin.get("counted_hosts"))
     prior = [e for e in (survivor.get("evidence") or []) if isinstance(e, dict)]
     survivor["evidence"] = prior + [e for e in (twin.get("evidence") or [])
                                     if isinstance(e, dict) and e not in prior]
@@ -777,6 +893,11 @@ def upsert_claim_from_finding(
     located_call_ids: list[int] | None = None,
     analyst_call_ids: list[int] | None = None,
     citation_status: str = "",
+    citation: dict[str, Any] | None = None,
+    call_hosts: dict[str, list[str]] | None = None,
+    techniques: list[str] | None = None,
+    evaluate_call_id: int = 0,
+    counted_hosts: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create or update a ``claim`` node mirrored from a trace finding.
 
@@ -784,6 +905,17 @@ def upsert_claim_from_finding(
     current claim says the same thing: a re-record that repairs a
     citation must leave the earlier claim behind to be superseded, not fold
     into it, or the report gate keeps reading the earlier finding's calls.
+    ``call_hosts`` (``{call id: [case labels]}``, the hosts each cited call
+    read) is set on a new node, replaces the map of the same finding's node
+    when given and stays when None, and joins a merged twin's.
+    ``counted_hosts`` (the hosts the host-count gate sighted) follows the
+    same rule: None leaves the node's list, an empty list removes it.
+    ``techniques`` (the finding's validated ATT&CK ids) is kept on the node
+    as ``validated_techniques`` by the same rule, so what reads a claim's
+    techniques later needs no trace.
+    ``evaluate_call_id`` is the evaluation that found a CONFIRMED finding
+    SUPPORTED (the caller passes it only at that tier): kept on a node
+    whose tier ends at CONFIRMED (_stamp_evaluation).
 
     Returns ``{success, claim_id, created|updated, path}``.
     """
@@ -811,7 +943,9 @@ def upsert_claim_from_finding(
             existing = find_claim_by_statement(graph, statement, host)
         merged_twin = False
         if existing is None and not fresh:
-            existing = find_claim_by_anchors(graph, statement, host)
+            from core.forensic_citation import known_case_hosts
+            existing = find_claim_by_anchors(graph, statement, host, call_hosts=call_hosts,
+                                             known=known_case_hosts(case_dir))
             merged_twin = existing is not None
         # A statement and its tier travel together. A weaker twin that names
         # something the claim does not is a refinement, not the same
@@ -849,7 +983,24 @@ def upsert_claim_from_finding(
                 existing["merged_finding_call_ids"] = twins
             existing["statement"] = statement
             existing["confidence"] = tier
-            existing["host"] = str(host or "")[:128]
+            # A merged twin names the claim's host only when it has none.
+            if not (merged_twin and str(existing.get("host") or "").strip()):
+                existing["host"] = str(host or "")[:128]
+            if merged_twin:
+                _merge_call_hosts(existing, call_hosts)
+            elif call_hosts:
+                existing["call_hosts"] = {str(k): list(v) for k, v in call_hosts.items()}
+            elif call_hosts is not None:
+                existing.pop("call_hosts", None)
+            if merged_twin:
+                _merge_counted_hosts(existing, counted_hosts)
+            elif counted_hosts:
+                existing["counted_hosts"] = sorted(set(counted_hosts))
+            elif counted_hosts is not None:
+                existing.pop("counted_hosts", None)
+            if techniques is not None:
+                existing["validated_techniques"] = sorted(
+                    {*(existing.get("validated_techniques") or [] if merged_twin else []), *techniques})
             existing["scope"] = scope_v
             existing["evidence"] = evidence
             existing["updated_at"] = now
@@ -878,15 +1029,22 @@ def upsert_claim_from_finding(
                 merge_indicator_rows(existing, indicators)
             if indicators_dropped:
                 merge_dropped_rows(existing, indicators_dropped)
-            _set_citation_fields(existing, located_call_ids, analyst_call_ids, citation_status)
+            _set_citation_fields(existing, located_call_ids, analyst_call_ids, citation_status, citation)
+            _stamp_evaluation(existing, evaluate_call_id)
             graph["nodes"][cid] = existing
-            folded = _twins_to_fold(graph, existing, incoming_statement) if merged_twin else []
+            folded = []
+            if merged_twin:
+                from core.forensic_citation import known_case_hosts
+                folded = _twins_to_fold(graph, existing, incoming_statement, known_case_hosts(case_dir))
             for twin in folded:
                 _carry_twin(existing, twin)
             path = save_graph(case_dir, graph)
             for twin in folded:
-                supersede(case_dir, str(twin["id"]), cid,
-                          reason=f"the same finding as {cid}: they share the identifiers of one event")
+                # The store lock is held here: the plan is not built under it.
+                # record_finding syncs it after this returns, and every
+                # advisory and report reader syncs it before it reads.
+                _supersede(case_dir, str(twin["id"]), cid,
+                           reason=f"the same finding as {cid}: they share the identifiers of one event")
             finding_id = None
             try:
                 from core.finding_index import f_id_for, sync_after_graph_write
@@ -941,7 +1099,12 @@ def upsert_claim_from_finding(
             merge_indicator_rows(node, indicators)
         if indicators_dropped:
             merge_dropped_rows(node, indicators_dropped)
-        _set_citation_fields(node, located_call_ids, analyst_call_ids, citation_status)
+        _set_citation_fields(node, located_call_ids, analyst_call_ids, citation_status, citation)
+        _stamp_evaluation(node, evaluate_call_id)
+        _merge_call_hosts(node, call_hosts)
+        _merge_counted_hosts(node, counted_hosts)
+        if techniques is not None:
+            node["validated_techniques"] = sorted(set(techniques))
         if refines_id:
             node["refines"] = refines_id
             graph.setdefault("edges", []).append(
@@ -967,34 +1130,56 @@ def upsert_claim_from_finding(
         return out
 
 
+def _stamp_evaluation(node: dict[str, Any], evaluate_call_id: int) -> None:
+    """The call id of the evaluation that found a CONFIRMED claim
+    SUPPORTED, kept on the node: the trace that holds the verdict moves to
+    the run history at a fresh start, the claim stays. A node whose tier
+    ends below CONFIRMED carries none; a CONFIRMED one keeps the stamp it
+    has when the record brings none (a weaker twin folded into it)."""
+    if str(node.get("confidence") or "").upper() != "CONFIRMED":
+        node.pop("evaluate_call_id", None)
+    elif evaluate_call_id:
+        node["evaluate_call_id"] = int(evaluate_call_id)
+
+
 def _set_citation_fields(node: dict[str, Any], located_call_ids, analyst_call_ids,
-                         citation_status: str) -> None:
+                         citation_status: str, citation: dict[str, Any] | None = None) -> None:
     """The lineage-by-wiring fields of a claim node: the calls Atlas located,
     the calls the analyst cited, and the citation status (a status, never a
-    tier). Only what the caller knows is written."""
+    tier). Only what the caller knows is written. ``citation`` is what the
+    status came with (tools._gates.citation_support.citation_result): its
+    ``detail`` (the clause the report prints, 400 characters) and its
+    ``records`` (which rows of which call it rests on, at most eight),
+    written together with the status so no reader computes them again; an
+    empty one clears the field."""
     if located_call_ids is not None:
         node["located_call_ids"] = [int(c) for c in located_call_ids if c]
     if analyst_call_ids is not None:
         node["analyst_call_ids"] = [int(c) for c in analyst_call_ids if c]
     if citation_status:
         node["citation_status"] = str(citation_status)
+    if citation is not None:
+        for key, value in (("citation_detail", str(citation.get("detail") or "")[:400]),
+                           ("citation_records", [dict(r) for r in (citation.get("records") or [])[:8]
+                                                 if isinstance(r, dict)])):
+            if value:
+                node[key] = value
+            else:
+                node.pop(key, None)
 
 
 def set_citation_status(case_dir: str | os.PathLike, node_id: str, status: str,
-                        located_call_ids: list[int] | None = None, *, detail: str = "") -> bool:
-    """Write a node's citation status, located ids and the status's detail
-    back (the pre-report check computes them over the whole trace); False
-    when the node is gone."""
+                        located_call_ids: list[int] | None = None, *, detail: str = "",
+                        records: list[dict] | None = None) -> bool:
+    """Write a node's citation status, located ids, the status's detail and
+    its records back (the pre-report check computes them over the whole
+    trace); False when the node is gone."""
     with _LOCK:
         graph = load_graph(case_dir)
         node = get_node(graph, node_id)
         if not node:
             return False
-        _set_citation_fields(node, located_call_ids, None, status)
-        if detail:
-            node["citation_detail"] = str(detail)[:400]
-        else:
-            node.pop("citation_detail", None)
+        _set_citation_fields(node, located_call_ids, None, status, {"detail": detail, "records": records})
         node["updated_at"] = _utcnow()
         save_graph(case_dir, graph)
     return True
@@ -1018,6 +1203,11 @@ def mirror_finding_fail_open(
     located_call_ids: list[int] | None = None,
     analyst_call_ids: list[int] | None = None,
     citation_status: str = "",
+    citation: dict[str, Any] | None = None,
+    call_hosts: dict[str, list[str]] | None = None,
+    techniques: list[str] | None = None,
+    evaluate_call_id: int = 0,
+    counted_hosts: list[str] | None = None,
 ) -> Optional[dict[str, Any]]:
     """Best-effort claim mirror. Never raises.
 
@@ -1058,6 +1248,11 @@ def mirror_finding_fail_open(
             located_call_ids=located_call_ids,
             analyst_call_ids=analyst_call_ids,
             citation_status=citation_status,
+            citation=citation,
+            call_hosts=call_hosts,
+            techniques=techniques,
+            evaluate_call_id=evaluate_call_id,
+            counted_hosts=counted_hosts,
         )
     except Exception as e:
         return {"skipped": True, "reason": f"{type(e).__name__}: {e}"[:200]}
@@ -1188,11 +1383,16 @@ def lint_report_against_graph(
     case_dir: str | os.PathLike | None,
     *,
     output_path: str = "",
+    projected: bool = False,
 ) -> list[str]:
     """Advisory grounding checks against Current Investigation State.
 
     Empty list when no graph / no case_dir. Advisory — one revision cycle
     via write_final_report; never a deadlock.
+
+    ``projected``: the text is the projection of the recorded state, its
+    response plan listed by code. The host-against-estate rule is for prose
+    a writer can change and is not applied to it.
     """
     if not case_dir:
         return []
@@ -1212,6 +1412,7 @@ def lint_report_against_graph(
     }
     report_scope = scope_info.get("scope") or "case"
     report_host = (scope_info.get("host") or "").strip().lower()
+    in_scope = report_membership(graph, report_scope, report_host, case_dir)
 
     # Negative compromise wording (cheap to enforce early)
     if _NEGATIVE_COMPROMISE_RE.search(text):
@@ -1248,7 +1449,7 @@ def lint_report_against_graph(
     if conclusions:
         ungrounded = []
         for n in conclusions:
-            if not node_in_report_scope(n, report_scope, report_host):
+            if not in_scope(n):
                 continue
             if _node_reflected_in_text(n, text, text_l):
                 continue
@@ -1266,7 +1467,7 @@ def lint_report_against_graph(
     strong_claims = [
         n for n in claims
         if (n.get("confidence") or "").upper() in ("CONFIRMED", "LIKELY")
-        and node_in_report_scope(n, report_scope, report_host)
+        and in_scope(n)
     ]
     if strong_claims:
         ungrounded_c = []
@@ -1286,7 +1487,7 @@ def lint_report_against_graph(
     needs = [
         n for n in (graph.get("nodes") or {}).values()
         if n.get("status") == "needs_review"
-        and node_in_report_scope(n, report_scope, report_host)
+        and in_scope(n)
     ]
     if needs:
         mentioned = 0
@@ -1303,11 +1504,12 @@ def lint_report_against_graph(
                     + ", ".join(n.get("id", "") for n in needs[:8])
                 )
 
-    # host report must not lean on estate-scoped beliefs in recs
-    if report_scope == "host":
+    # host report must not lean on estate-scoped beliefs in recs: the
+    # estate beliefs of its own slice (one about other hosts is not its)
+    if report_scope == "host" and not projected:
         estate_nodes = [
             n for n in (conclusions + claims)
-            if (n.get("scope") or "host") == "estate"
+            if (n.get("scope") or "host") == "estate" and in_scope(n)
         ]
         if estate_nodes and _ESTATE_REC_RE.search(text):
             # Soft: estate beliefs + estate-language in a host report
@@ -1433,21 +1635,49 @@ def same_host(a: str, b: str) -> bool:
 
 def node_in_report_scope(
     node: dict, report_scope: str, report_host: str,
+    graph: dict | None = None, known=None,
 ) -> bool:
     """Whether a belief belongs in this deliverable.
 
-    Decided by the host and scope the belief was recorded with — never by
-    what its statement says. A belief with no host recorded cannot be kept
-    out of a host report on a guess, so it stays in.
+    Decided by the hosts the belief is about as recorded (belief_hosts:
+    its own host, the one host of a cited read, the hosts of the beliefs
+    it rests on, read from ``graph``; without a graph its own host alone),
+    never by what its statement says. A host report holds every belief one
+    of whose hosts is its host, so a conclusion drawn from two hosts is in
+    both reports. A belief with no host recorded cannot be kept out of a
+    host report on a guess, so it stays in; an estate-scoped one with no
+    host is the case report's.
     """
     if (report_scope or "case").lower() != "host":
         return True
-    if (node.get("scope") or "host").lower() == "estate":
-        return False
-    node_host = (node.get("host") or "").strip()
-    if report_host and node_host and not same_host(node_host, report_host):
-        return False
-    return True
+    hosts = belief_hosts(node, graph, known)
+    if not hosts or not report_host:
+        return (node.get("scope") or "host").lower() != "estate"
+    return any(same_host(h, report_host) for h in hosts)
+
+
+def report_membership(graph: dict | None, report_scope: str, report_host: str, case_dir=None):
+    """node_in_report_scope for one deliverable as a function of the node:
+    the case's host labels are read once and each belief's answer is kept
+    by its id, so a section that asks about every node reads no file per
+    node."""
+    known = None
+    if case_dir and (report_scope or "case").lower() == "host":
+        try:
+            from core.forensic_citation import known_case_hosts
+            known = known_case_hosts(case_dir) or None
+        except Exception:  # noqa: BLE001 - no table: every stamp counts
+            known = None
+    kept: dict[str, bool] = {}
+
+    def include(node: dict) -> bool:
+        nid = str(node.get("id") or "")
+        if not nid:
+            return node_in_report_scope(node, report_scope, report_host, graph, known)
+        if nid not in kept:
+            kept[nid] = node_in_report_scope(node, report_scope, report_host, graph, known)
+        return kept[nid]
+    return include
 
 
 def _looks_like_case_root(path: "os.PathLike | str") -> bool:
@@ -1789,11 +2019,16 @@ def promote_conclusion(
                 "error": f"claim {claim_id} status is {claim.get('status')}",
             }
         # Release lock before add_node (it re-acquires)
+    tier = confidence or claim.get("confidence", "LIKELY")
+    # A CONFIRMED conclusion of a CONFIRMED claim carries the claim's
+    # evaluation (core.indicators.evidence_frame_qualifies reads it).
+    carried = (claim.get("evaluate_call_id")
+               if {str(tier).upper(), str(claim.get("confidence") or "").upper()} == {"CONFIRMED"} else None)
     return add_node(
         case_dir,
         kind="conclusion",
         statement=statement or claim["statement"],
-        confidence=confidence or claim.get("confidence", "LIKELY"),
+        confidence=tier,
         host=claim.get("host", ""),
         scope=claim.get("scope", "host"),
         evidence=claim.get("evidence"),
@@ -1802,7 +2037,7 @@ def promote_conclusion(
         temporal_qualifier=claim.get("temporal_qualifier"),
         parent_ids=[claim_id],
         edge_type="derived_from",
-        extra={"promoted_from_claim_id": claim_id},
+        extra={"promoted_from_claim_id": claim_id, "evaluate_call_id": carried},
         case_id=case_id,
     )
 
@@ -1847,6 +2082,75 @@ def _same_recommendation(fp_a: str, fp_b: str, *, threshold: float = 0.75) -> bo
     return len(a & b) / len(a | b) >= threshold
 
 
+def _step_hosts(known: list[str], have, offered,
+                bases: list[dict[str, Any]], objects: list[str]) -> list[str]:
+    """The hosts a response step is offered for, by one rule when its row is
+    created and when a later call folds into it: the hosts the row has, the
+    hosts the call names, each basis's own host and each object that is a
+    host by type (a typed host row of a basis, or a case label as written)
+    and one of the case's hosts: an operand of the step, never a match in
+    its text. These are stored and shown as the step's hosts. The hosts its
+    bases are about by what was read or what a conclusion rests on are not
+    stored: the catalog reads them from the current bases at every listing
+    (core.recommendations.build_catalog, ``basis_hosts``), so a basis
+    withdrawn later takes them away, and a done step is not reopened by a
+    read of another host's log. A name stays as it was first given; one
+    machine is listed once (same_host)."""
+    names: list[str] = []
+
+    def add(name) -> None:
+        name = str(name or "").strip()
+        if not name:
+            return
+        if not any(n.casefold() == name.casefold() or same_host(n, name) for n in names):
+            names.append(name)
+    for h in [*(have or []), *(offered or [])]:
+        add(h)
+    for b in bases:
+        add(b.get("host"))
+    for o in _host_operands(known, bases, objects):
+        add(o)
+    return sorted(names)
+
+
+def _host_operands(known: list[str], bases: list[dict[str, Any]], objects: list[str]) -> list[str]:
+    """The objects of a step that are hosts: a host by type (a typed host
+    row of a basis, or a case label as written) and one of the case's hosts.
+    A step with such operands acts on them, whatever host its bases were
+    filed under."""
+    typed = {_norm_text(str(r.get("value") or "")) for b in bases for r in (b.get("indicators") or [])
+             if isinstance(r, dict) and r.get("type") == "host"} | {_norm_text(k) for k in known}
+    return [str(o) for o in objects
+            if _norm_text(str(o)) in typed and any(same_host(k, str(o)) for k in known)]
+
+
+def _plan_row_restated(nodes: dict[str, Any], phase: str, fingerprint: str, objects: list[str],
+                       hosts: list[str], language: str) -> str:
+    """The id of the standing response-plan row (open or done) a recorded
+    step restates, else "": the same phase, wording that is mostly the
+    row's verb, its text, or its verb with the call's own objects (scope
+    aside), and every object and host of the call already on the row. The
+    row is not extended: its objects, hosts and bases come from the findings
+    (core.recommendations.sync_class_plan). A call with an object or a host
+    the row lacks is a step of its own."""
+    fp = _scopeless(fingerprint)
+    for nid, n in nodes.items():
+        if (not isinstance(n, dict) or n.get("kind") != "recommendation" or not n.get("plan_act")
+                or n.get("folded_into") or n.get("status") in ("superseded", "withdrawn")
+                or (n.get("response_state") or "open") not in ("open", "done") or n.get("phase") != phase):
+            continue
+        verb = str(n.get("verb") or "")
+        texts = [t for t in (verb, str(n.get("statement") or ""), action_text(verb, objects, language) if verb else "") if t]
+        if not any(_same_recommendation(fp, _scopeless(recommendation_fingerprint(phase, "*", t))) for t in texts):
+            continue
+        have = {str(v).casefold() for v in n.get("indicators") or []}
+        row_hosts = [str(h) for h in n.get("hosts") or []]
+        if all(str(o).casefold() in have for o in objects) and all(
+                any(h.casefold() == r.casefold() or same_host(h, r) for r in row_hosts) for h in hosts):
+            return nid
+    return ""
+
+
 def add_recommendation(
     case_dir: str | os.PathLike,
     *,
@@ -1880,6 +2184,13 @@ def add_recommendation(
     object that arrives after closure is new evidence and opens a new row,
     a mandatory one for a mandatory step.
 
+    The row's ``hosts`` are _step_hosts at creation and at every fold into
+    an open row, so a step a second host's finding folds into is that
+    host's too (its report lists it). A done host-scoped row offered a host
+    it does not name (by the call or a new basis's own host) is not
+    extended: the step on that host opens a new row, as other evidence
+    after closure does.
+
     The refusal stance is the finding's: a recommendation names the claims
     or conclusions it derives from, and an estate-wide one must rest on
     evidence that reaches beyond one host — the same rule the report lint
@@ -1894,7 +2205,10 @@ def add_recommendation(
     scope = (scope or "host").strip().lower()
     urgency = (urgency or "soon").strip().lower()
     source = (source or "recorded").strip().lower()
-    action = " ".join((action or "").split())[:300]
+    # Stored whole: a typed caller's text is bounded by its object count
+    # (action_text), and a sentence cut by characters loses the values
+    # after the cut from the page.
+    action = " ".join((action or "").split())
     if not action:
         return {"success": False, "error": "action required"}
     for value, allowed, name in ((phase, RECOMMENDATION_PHASES, "phase"),
@@ -1910,6 +2224,11 @@ def add_recommendation(
         graph = load_graph(case_dir)
         nodes = graph.get("nodes") or {}
         bases: list[dict[str, Any]] = []
+        try:
+            from core.forensic_citation import known_case_hosts
+            known = list(known_case_hosts(case_dir) or [])
+        except Exception:  # noqa: BLE001 - no table: names stay as recorded
+            known = []
         if source not in ("prior_knowledge", "gap"):
             if not basis_ids:
                 return {"success": False,
@@ -1936,8 +2255,11 @@ def add_recommendation(
                                      "evidence beyond one host: cite an estate-scoped "
                                      "belief or beliefs on at least two hosts, or "
                                      "record it with scope=host"}
+        # A free sentence's verb is the sentence as stored (an open row's text
+        # is rebuilt from it); it folds on its first 300 characters, the
+        # text rows recorded under the former cut carry.
         verb = fingerprint_action or action
-        fingerprint = recommendation_fingerprint(phase, scope, verb)
+        fingerprint = recommendation_fingerprint(phase, scope, fingerprint_action or action[:300])
         objects = sorted(set(str(i).strip() for i in (indicators or []) if str(i).strip()))
         if source == "recorded" and phase in _BLOCKING_PHASES:
             marked = _marked_values(action, objects)
@@ -1978,6 +2300,7 @@ def add_recommendation(
                             "error": " ".join(parts)}
                 # The same step again: kept without the values.
                 action = _without_values(action, offending)
+                verb = fingerprint_action or action
                 objects = [o for o in objects if o not in offending]
                 if not objects and not action:
                     return {"success": False,
@@ -1997,6 +2320,12 @@ def add_recommendation(
                 removed_marked = []
         else:
             removed_marked = []
+        if source == "recorded":
+            planned = _plan_row_restated(nodes, phase, fingerprint, objects,
+                                         _step_hosts(known, (), hosts, bases, objects), language)
+            if planned:
+                return {"success": True, "duplicate": True, "node_id": planned, "extended": False,
+                        "note": f"already in the response plan as {planned}, which the findings keep current"}
         for nid, n in nodes.items():
             if n.get("kind") != "recommendation" or n.get("status") in ("superseded", "withdrawn"):
                 continue
@@ -2016,6 +2345,10 @@ def add_recommendation(
             have = set(n.get("indicators") or [])
             fresh = [o for o in objects if o not in have]
             new_basis = [b for b in basis_ids if b not in (n.get("basis_ids") or [])]
+            row_hosts = list(n.get("hosts") or ([n["host"]] if n.get("host") else []))
+            named = _step_hosts(known, row_hosts, hosts, bases, objects)
+            new_hosts = [h for h in named
+                         if not any(h.casefold() == r.casefold() or same_host(h, r) for r in row_hosts)]
             if state == "dismissed" and not mandatory:
                 continue   # a dismissed row does not block a restatement
             if state == "done":
@@ -2023,9 +2356,28 @@ def add_recommendation(
                 # indication folds into it; a basis with nothing already on
                 # the row, or a new object, is new evidence after closure
                 # and opens a new row (a mandatory one for a mandatory step).
-                if fresh or (new_basis and not (objects and not fresh)):
+                # A host-scoped step done on one host is not done on another.
+                # A step with host operands acts on those hosts (a new one is
+                # a fresh object), not on the host its basis was filed under.
+                if fresh or (new_basis and not (objects and not fresh)) or (
+                        new_hosts and (n.get("response_scope") or "host") == "host"
+                        and not _host_operands(known, bases, objects)):
                     continue
             changed = False
+            if state == "open" and named != row_hosts:
+                n["hosts"] = named
+                n["host"] = named[0] if len(named) == 1 else ""
+                changed = True
+            old_text = str(n.get("verb") or "")
+            if (state == "open" and not fingerprint_action and old_text
+                    and old_text == n.get("statement") and len(action) > len(old_text)
+                    and action.startswith(old_text)):
+                # An open free sentence stored shorter (under the former
+                # 300-character cut) takes the whole sentence restated, so its
+                # tail's values reach the page. A strict prefix only; a row
+                # whose text was since rebuilt from its objects keeps its verb.
+                n["verb"] = n["statement"] = action
+                changed = True
             if mandatory and not n.get("mandatory"):
                 n["mandatory"] = True
                 changed = True
@@ -2059,11 +2411,9 @@ def add_recommendation(
     if bases:
         confidence = max((str(b.get("confidence") or "UNCONFIRMED").upper() for b in bases),
                          key=lambda tier: _TIER_RANK.get(tier, 0))
-        host_set = {str(b.get("host") or "").strip() for b in bases} - {""}
     else:
         confidence = "SUSPECTED"
-        host_set = set()
-    host_list = sorted(set(str(h).strip() for h in (hosts or []) if str(h).strip()) | host_set)
+    host_list = _step_hosts(known, (), hosts, bases, objects)
     result = add_node(
         case_dir,
         kind="recommendation",
@@ -2188,7 +2538,10 @@ def _unsighted_values(case_dir, action: str, objects: list[str], skip: set[str] 
         written = next((o for o in objects if o.casefold() == value.casefold()), value)
         if written in skip or written in out:
             continue
-        if lookup is not None and assets and lookup(assets, value, kind):
+        hit = lookup(assets, value, kind) if lookup is not None and assets else None
+        # A value the brief lists is grounded by the owner's word; a name or
+        # address an Environment row only covers is not: no evidence shows it.
+        if hit and hit.get("type") not in ("net", "domain_member"):
             continue
         try:
             seen = sightings(kind, value, [], case_dir=case_dir, limit=1)
@@ -2217,6 +2570,30 @@ def _without_values(action: str, values: list[str]) -> str:
 MIN_STATE_NOTE = 10
 
 
+# The actor of a state the response plan set itself (core.recommendations
+# .sync_class_plan): a row it dismissed because no current finding warrants
+# it, which it alone opens again. Reserved: no caller of
+# set_recommendation_state may name it, so a person's or the model's
+# dismissal is never taken for the plan's.
+PLAN_ACTOR = "response plan"
+
+
+def new_plan_row(graph: dict[str, Any]) -> dict[str, Any]:
+    """An empty open derived recommendation added to ``graph``, not saved:
+    the plan's sync fills it and writes its edits in one save."""
+    now = _utcnow()
+    nid = _next_id(graph, "recommendation")
+    node = {
+        "id": nid, "kind": "recommendation", "status": "new", "statement": "", "confidence": "SUSPECTED",
+        "scope": "host", "host": "", "evidence": [], "reasoning": "", "gaps": [], "temporal_qualifier": None,
+        "source_finding_call_id": None, "input_call_ids": [], "created_at": now, "updated_at": now,
+        "source": "derived", "basis_ids": [], "hosts": [], "indicators": [],
+        "response_state": "open", "state_changed_at": None, "state_changed_by": "",
+    }
+    graph["nodes"][nid] = node
+    return node
+
+
 def set_recommendation_state(
     case_dir: str | os.PathLike,
     node_id: str,
@@ -2224,13 +2601,20 @@ def set_recommendation_state(
     *,
     actor: str = "",
     note: str = "",
+    run: str = "",
 ) -> dict[str, Any]:
     """Mark a recommendation open, done or dismissed — the responder's
     bookkeeping, separate from the belief status the graph keeps. A
     mandatory escalation is never dismissed; it is closed as done with a
-    note, which the report shows."""
+    note, which the report shows.
+    ``run``: set only by the run's own two writers, never from a request:
+    "source" (the report-time pass, on what the step's source says) or
+    "model" (the model's own close). A person's change stores "", whatever
+    the account is called (core.recommendations._run_close)."""
     state = (state or "").strip().lower()
     note = " ".join(str(note or "").split())[:400]
+    if " ".join(str(actor or "").split()).casefold() == PLAN_ACTOR:
+        return {"success": False, "error": f"{PLAN_ACTOR!r} is the plan's own actor: name who changes the state"}
     if state not in RECOMMENDATION_STATES:
         return {"success": False,
                 "error": f"invalid state: {state!r} (one of {', '.join(RECOMMENDATION_STATES)})"}
@@ -2248,20 +2632,32 @@ def set_recommendation_state(
                 return {"success": False, "gate": "mandatory_escalation",
                         "error": "closing a mandatory escalation needs a note of at least "
                                  f"{MIN_STATE_NOTE} characters saying what was done"}
-        now = _utcnow()
-        node["response_state"] = state
-        node["state_changed_at"] = now
-        node["state_changed_by"] = str(actor or "")[:128]
-        node["state_note"] = note if state != "open" else ""
-        node["updated_at"] = now
+        apply_response_state(node, state, actor=actor, note=note, run=run)
         save_graph(case_dir, graph)
     return {"success": True, "node_id": node_id, "response_state": state}
+
+
+def apply_response_state(node: dict[str, Any], state: str, *, actor: str, note: str = "", run: str = "") -> None:
+    """Write a state change onto a recommendation node, not saved: the one
+    set of fields set_recommendation_state stores, for a writer that saves
+    the node with another edit in the same hold."""
+    now = _utcnow()
+    node["response_state"] = state
+    node["state_changed_at"] = now
+    node["state_changed_by"] = str(actor or "")[:128]
+    node["state_by_run"] = str(run or "")[:16]
+    node["state_note"] = note if state != "open" else ""
+    node["updated_at"] = now
 
 
 # A withdrawal must say why: the reason is the only record of what the
 # run stopped asserting and on what grounds. Shorter than this is a label,
 # not an explanation.
 MIN_WITHDRAW_REASON = 20
+# The bound a withdrawal's reason is kept at, on a withdrawn node and in the
+# result of a refused finding's withdrawal (tools.claim_tools._withdraw_refused)
+# and its reader (core.work_order._refusal_withdrawal).
+WITHDRAW_REASON_CHARS = 1000
 
 
 def mark_window_noted(case_dir: str | os.PathLike, claim_id: str, mark: int = 0) -> None:
@@ -2277,12 +2673,190 @@ def mark_window_noted(case_dir: str | os.PathLike, claim_id: str, mark: int = 0)
         save_graph(case_dir, graph)
 
 
+def mark_supersede_declined(case_dir: str | os.PathLike, claim_id: str, old_id: str) -> None:
+    """Mark a claim recorded to replace ``old_id`` whose replacement was not
+    applied (its words do not restate that finding), so the pair can be
+    named while both stand."""
+    with _LOCK:
+        graph = load_graph(case_dir)
+        node = get_node(graph, claim_id)
+        if node is None or not old_id or old_id == claim_id:
+            return
+        node["supersedes_declined"] = str(old_id)
+        save_graph(case_dir, graph)
+
+
+def withdraw_exit(old_id: str, refuter: str) -> str:
+    """The one exit every model-read text names for a belief another one
+    shows wrong (the same-object row note, the map's label conflict note,
+    the standing contradictions warning, the weak-answer note): a
+    withdrawal whose reason names the refuter. supersede with a new_id
+    means revised: it hands the older's typed indicators, question links
+    and dependants to the newer, so a refuted side would pass to the belief
+    that refutes it."""
+    return (f'claim.supersede(old_id="{old_id}", reason="shown wrong by {refuter}: <what it shows>") '
+            f"(withdrawn; nothing it carried passes to {refuter})")
+
+
+def review_outcome() -> str:
+    """How a re-read belief marked needs_review is closed, in every text that
+    asks for it (the rerun objective, the rerun brief's goal and next steps,
+    the investigation plan's revisit step): a belief the evidence now shows
+    wrong is withdrawn (withdraw_exit); new_id only for a corrected version,
+    since it hands the older's sides to the belief it names."""
+    return ("claim.revalidate, citing the calls that re-read its evidence, when it still holds; when the "
+            "evidence shows it wrong, " + withdraw_exit("<its id>", "<the call or belief that shows it>")
+            + ", with no new_id; claim.supersede with new_id only when a new belief states a corrected "
+              "version of it")
+
+
+# The settling exits of a finding under review that a re-read does not show
+# as it stands, split as tools._gates.citation_support.shows_items splits a
+# read: the report gate's review issue and claim.revalidate's refusals name
+# them from here, and supersedes_target applies a replacement only on the
+# revised side. A re-record carries the old finding's typed indicators and
+# question links (_supersede), so a refuted finding is never replaced by the
+# belief that refutes it.
+
+def rerecord_call(claim_id: str, host: str = "") -> str:
+    """The one call that records a finding under review again in its place,
+    its host named so the record is not refused for a host guessed from a
+    path."""
+    return f"misc.record_finding(supersedes={claim_id}" + (f", host={host}" if host else "") + ")"
+
+
+def revised_exit(claim_id: str, host: str = "") -> str:
+    """The way of a read that shows the finding's own identifiers with a
+    detail changed."""
+    return (f"record what it shows with {rerecord_call(claim_id, host)}, which replaces the "
+            "finding and keeps its indicators and question links")
+
+
+def refuted_exit(claim_id: str, read: str) -> str:
+    """The way of a read that shows the finding wrong; ``read`` names the
+    refuting call ("call 12")."""
+    return (f"withdraw it with {withdraw_exit(claim_id, read)}, then record what the read shows, "
+            "when it is a finding, without supersedes=")
+
+
+def review_exits(claim_id: str, host: str = "", read: str = "call <the read>") -> str:
+    """Both ways, with the test that splits them, for a text that cannot
+    tell which one a read will take."""
+    return ("When the read shows the identifiers the finding names (its file, path, hash, "
+            "address) with a detail changed (a time, a count, a state), "
+            + revised_exit(claim_id, host) + ". When none of them is in the read, or other values "
+            "stand in their place, the read shows it wrong: " + refuted_exit(claim_id, read) + ".")
+
+
+def mark_beside_shown(case_dir: str | os.PathLike, shown: dict[str, dict[str, int]]) -> None:
+    """Stamp the older beliefs a same-object note quoted: ``shown`` maps a
+    node id to {object key: tier rank of the belief it was shown beside}
+    (core.same_object). A higher rank replaces a lower one."""
+    if not shown:
+        return
+    with _LOCK:
+        graph = load_graph(case_dir)
+        changed = False
+        for nid, objs in shown.items():
+            node = get_node(graph, nid)
+            if node is None:
+                continue
+            stamp = dict(node.get("beside_shown") or {})
+            for obj, rank in objs.items():
+                if int(rank) > int(stamp.get(obj) or 0):
+                    stamp[obj] = int(rank)
+                    changed = True
+            node["beside_shown"] = stamp
+        if changed:
+            save_graph(case_dir, graph)
+
+
+# Typed rows a withdrawal names (its result, the report's Withdrawn findings
+# line); the rest are counted, never listed.
+_LEFT_SHOWN = 5
+
+
+def rows_leaving(node: dict[str, Any]) -> tuple[list[dict[str, str]], int]:
+    """The typed indicator rows a withdrawn belief takes out of the report
+    with it, as (type, value, side), the first _LEFT_SHOWN and the count of
+    the rest."""
+    rows = [{"type": str(r.get("type")), "value": str(r.get("value")), "side": str(r.get("side") or "")}
+            for r in node.get("indicators") or [] if isinstance(r, dict) and r.get("type") and r.get("value")]
+    return rows[:_LEFT_SHOWN], max(0, len(rows) - _LEFT_SHOWN)
+
+
+def withdrawn_findings(graph: dict[str, Any], include=None, fids: dict | None = None) -> list[dict[str, Any]]:
+    """The withdrawn claims and conclusions (a belief the run stopped
+    asserting, one shown wrong among them), for the report's Withdrawn
+    findings list: id, finding id, statement, reason and the typed rows that
+    left with it. ``include`` filters by node (report scope). ``fids``: the
+    finding index's node id to F-id (a node carries no number of its own),
+    so the list names a withdrawn finding by the number the report's
+    references to it print."""
+    out: list[dict[str, Any]] = []
+    for nid, n in sorted((graph.get("nodes") or {}).items()):
+        if not isinstance(n, dict) or n.get("status") != "withdrawn" \
+                or n.get("kind") not in ("claim", "conclusion") or (include is not None and not include(n)):
+            continue
+        rows, more = rows_leaving(n)
+        out.append({"id": nid, "finding_id": str((fids or {}).get(nid) or n.get("finding_id") or ""),
+                    "statement": str(n.get("statement") or ""), "reason": str(n.get("withdraw_reason") or ""),
+                    "rows": rows, "more": more})
+    return out
+
+
+def withdrawn_finding_lines(graph: dict[str, Any], language: str = "en", include=None,
+                            fids: dict | None = None) -> list[str]:
+    """The report's Withdrawn findings lines, one renderer for both report
+    paths. Statement and reason are analyst words, quoted (shown_name), so
+    neither starts a report line of its own."""
+    from core.coverage_ledger import shown_name
+    from core.report_i18n import t
+    lines = []
+    for w in withdrawn_findings(graph, include, fids):
+        head = f"**{w['finding_id']}** (`{w['id']}`)" if w["finding_id"] else f"**{w['id']}**"
+        line = (f"- {head}: {shown_name(' '.join(w['statement'].split()), limit=300)}; "
+                f"{t('withdrawn_word', language)}: {shown_name(' '.join(w['reason'].split()), limit=400)}")
+        if w["rows"]:
+            line += f"; {t('withdrawn_rows', language)}: " + ", ".join(
+                f"{r['type']} {shown_name(r['value'], limit=120)}" + (f" ({r['side']})" if r["side"] else "")
+                for r in w["rows"])
+            if w["more"]:
+                line += ", " + t("withdrawn_more", language).format(n=w["more"])
+        lines.append(line)
+    return lines
+
+
 def supersede(
     case_dir: str | os.PathLike,
     old_id: str,
     new_id: str = "",
     *,
     reason: str = "",
+    named_only: bool = False,
+) -> dict[str, Any]:
+    """_supersede, then the response plan built again from the beliefs
+    that stand (core.recommendations.sync_class_plan): a class step rests on
+    what the run asserts now, not on what a retired belief said. The plan
+    never fails a supersession."""
+    out = _supersede(case_dir, old_id, new_id, reason=reason, named_only=named_only)
+    if out.get("success"):
+        try:
+            from core.case_config import get_report_language
+            from core.recommendations import sync_class_plan
+            sync_class_plan(case_dir, get_report_language(case_dir))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def _supersede(
+    case_dir: str | os.PathLike,
+    old_id: str,
+    new_id: str = "",
+    *,
+    reason: str = "",
+    named_only: bool = False,
 ) -> dict[str, Any]:
     """Mark old node superseded by new after reconciliation. Never deletes.
 
@@ -2290,6 +2864,13 @@ def supersede(
     a belief the run can no longer support and has nothing to replace it
     with. It leaves the current beliefs, so no gate or report counts it, and
     stays on the graph with the reason, which is required.
+
+    ``named_only``: a replacement in other words a review point's key
+    admitted (tools._gates.supersedes_target.wording_key) carries a typed
+    row only when the successor's statement names its value (presence, a
+    negated clause included: the value is still its subject); any other
+    row goes to the successor's ``indicators_dropped`` as not carried, so
+    the indicator file lists it as not exported until it is typed again.
     """
     with _LOCK:
         graph = load_graph(case_dir)
@@ -2301,6 +2882,12 @@ def supersede(
                     "error": (f"{old_id} is a recommendation: it is closed with "
                               "update_recommendation (done, with a note for a mandatory "
                               "escalation), never superseded or withdrawn")}
+        if old.get("status") == "superseded" and new_id and new_id != old_id \
+                and str(old.get("superseded_by") or "") == new_id:
+            # The state asked for holds (a record replaced it already):
+            # a refusal here is one a model answers by asking again.
+            return {"success": True, "old_id": old_id, "new_id": new_id, "already": True,
+                    "note": f"{old_id} is already superseded by {new_id}; nothing changed"}
         if old.get("status") in ("superseded", "withdrawn"):
             return {
                 "success": False,
@@ -2318,17 +2905,50 @@ def supersede(
                 }
             old["status"] = "withdrawn"
             old["updated_at"] = now
-            old["withdraw_reason"] = reason.strip()[:1000]
+            old["withdraw_reason"] = reason.strip()[:WITHDRAW_REASON_CHARS]
             graph["nodes"][old_id] = old
             from core.conclusion_door import basis_changed
             basis_changed(graph, old_id)
             path = save_graph(case_dir, graph)
-            return {
+            out = {
                 "success": True,
                 "old_id": old_id,
                 "withdrawn": True,
                 "path": str(path),
             }
+            # What leaves with it, named at once: a wrong withdrawal of a
+            # sharper version is otherwise silent until close-out.
+            rows, more = rows_leaving(old)
+            lone, reopened = [], False
+            try:
+                from core.investigation_tasks import answers_resting_only_on, repair_unsupported_answers
+                lone = answers_resting_only_on(case_dir, old_id)
+                # Its questions are open from now on, not only from close-out:
+                # a question shown answered by a withdrawn belief gets no more
+                # work, and a model reopening it by hand meets the part gates.
+                repair_unsupported_answers(case_dir, claim_id=old_id)
+                reopened = True
+            except Exception:  # noqa: BLE001 - the task store must never fail a withdrawal
+                pass
+            if rows:
+                out["rows_withdrawn"] = rows
+                if more:
+                    out["rows_withdrawn_more"] = more
+            if lone:
+                out["answers_lost"] = lone
+            if rows or lone:
+                out["note"] = (
+                    (f"{old_id}'s typed indicators left the report with it: "
+                     + "; ".join(f"{r['type']} {r['value']}" + (f" ({r['side']})" if r["side"] else "")
+                                 for r in rows)
+                     + (f"; +{more} more" if more else "")
+                     + ". A row the evidence still holds is typed again (claim.add_indicators) on the "
+                       "belief that states it, with the side that belief gives it; a row this withdrawal "
+                       "refutes is typed again on no belief. " if rows else "")
+                    + (f"Questions {old_id} alone answered "
+                       + ("are reopened" if reopened else "reopen at close-out") + f": {', '.join(lone)}."
+                       if lone else "")).strip()
+            return out
         new = get_node(graph, new_id)
         if not new:
             return {"success": False, "error": f"unknown new_id: {new_id}"}
@@ -2338,8 +2958,17 @@ def supersede(
         if carried and new.get("kind") in ("claim", "conclusion"):
             have = {(r.get("type"), str(r.get("value") or "").lower())
                     for r in (new.get("indicators") or []) if isinstance(r, dict)}
-            merge_indicator_rows(new, [dict(r, carried_from=old_id) for r in carried
-                                       if (r.get("type"), str(r.get("value") or "").lower()) not in have])
+            rows = [dict(r, carried_from=old_id) for r in carried
+                    if (r.get("type"), str(r.get("value") or "").lower()) not in have]
+            if named_only:
+                from core.indicators import _found
+                said = str(new.get("statement") or "")
+                kept = [r for r in rows if r.get("value") and _found(str(r.get("type") or ""), str(r["value"]), said)]
+                merge_dropped_rows(new, [{"type": r.get("type"), "value": r.get("value"), "refusal": "not_carried",
+                                          "reason": "not carried: the re-record no longer names it",
+                                          "carried_from": old_id} for r in rows if r not in kept])
+                rows = kept
+            merge_indicator_rows(new, rows)
         # So do the rows it was refused, unless the successor carries the
         # value they stood for (merge_dropped_rows resolves those).
         refused = [d for d in (old.get("indicators_dropped") or []) if isinstance(d, dict)]
@@ -2375,9 +3004,12 @@ def supersede(
         path = save_graph(case_dir, graph)
         # A question the old belief answered is answered by its successor:
         # the task keeps its answer instead of being reopened at close-out.
+        # A part that waited for this record and refused it is named with
+        # the refusal: the step that asked for the record promised the link.
+        not_answered: list[str] = []
         try:
             from core.investigation_tasks import carry_links_on_supersede
-            carry_links_on_supersede(case_dir, old_id, new_id)
+            carry_links_on_supersede(case_dir, old_id, new_id, refused=not_answered)
         except Exception:  # noqa: BLE001 - the task store must never fail a supersession
             pass
         return {
@@ -2385,6 +3017,7 @@ def supersede(
             "old_id": old_id,
             "new_id": new_id,
             "path": str(path),
+            **({"task_parts_not_answered": not_answered} if not_answered else {}),
         }
 
 
@@ -2413,8 +3046,11 @@ def revalidate(
     A node that went under review only through this belief (a conclusion,
     a recommendation, a claim resting on an observation: it carries the
     bases it was marked for in ``invalidated_via``) returns with it once
-    every belief it derives from is current again. A node questioned in
-    its own right carries no such stamp and needs its own re-validation.
+    every belief it derives from is current again, unless one of its bases
+    was withdrawn or reworded under the words it keeps
+    (core.conclusion_door.basis_moved): that conclusion is recorded again.
+    A node questioned in its own right carries no such stamp and needs its
+    own re-validation.
     A task that was reopened because of these beliefs is answered again
     once every belief it rests on is current.
     """
@@ -2467,6 +3103,7 @@ def revalidate(
         graph["nodes"][node_id] = node
         nodes = graph.get("nodes") or {}
         edges = graph.get("edges") or []
+        from core.conclusion_door import basis_moved
         also: list[str] = []
         queue = [node_id]
         while queue:
@@ -2477,6 +3114,12 @@ def revalidate(
                 tgt = nodes.get(edge.get("to"))
                 if (not tgt or tgt.get("status") != "needs_review"
                         or not tgt.get("invalidated_via")):
+                    continue
+                # A conclusion one of whose bases was withdrawn, or reworded
+                # under the words it keeps, does not return with the bases
+                # that stand: it would rest on what the graph no longer
+                # says. It stays under review until it is recorded again.
+                if basis_moved(tgt, nodes)[0]:
                     continue
                 # A superseded or withdrawn base keeps its edge by design
                 # and holds nothing under review.
@@ -2512,7 +3155,16 @@ def resolve_conflict(
     winning_claim_id: str,
     reason: str = "",
 ) -> dict[str, Any]:
-    """Mark conflict resolved; supersede losing claims; keep winner active."""
+    """Mark conflict resolved; withdraw the losing claims; keep winner active.
+
+    A loser is shown wrong by the winner, so it is withdrawn with a reason
+    naming the winner and the conflict, never superseded by it: supersede
+    with a successor hands the older's typed rows, question links and
+    dependants on (revision meaning), and a refuted side would pass to the
+    belief that refutes it. The conflict node keeps ``winning_claim_id``.
+    Ceiling: a conflict about one fact (a time) no longer moves the loser's
+    question link or recommendation to the winner; the question reopens with
+    the withdrawal and the recommendation is held for review."""
     with _LOCK:
         graph = load_graph(case_dir)
         conflict = get_node(graph, conflict_id)
@@ -2522,7 +3174,10 @@ def resolve_conflict(
         if winning_claim_id not in ids:
             return {
                 "success": False,
-                "error": f"winning_claim_id {winning_claim_id} not in conflict",
+                # A model names the belief it holds now (a member's successor,
+                # the record that decided it); the members are what it may name.
+                "error": (f"winning_claim_id {winning_claim_id} not in conflict {conflict_id}: name the one of "
+                          f"{' or '.join(map(str, ids))} the evidence bears out"),
             }
         now = _utcnow()
         conflict["status"] = "superseded"  # closed conflict finding
@@ -2543,8 +3198,8 @@ def resolve_conflict(
     results = []
     for lid in losers:
         results.append(supersede(
-            case_dir, lid, winning_claim_id,
-            reason=reason or f"resolved via {conflict_id}",
+            case_dir, lid, "",
+            reason=f"shown wrong by {winning_claim_id} ({conflict_id}): {reason or 'resolved'}",
         ))
     return {
         "success": True,

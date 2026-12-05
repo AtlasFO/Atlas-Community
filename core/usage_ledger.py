@@ -2,7 +2,7 @@
 
 Written by the transport at the point where the client already adds a
 request to its totals, so every role and every rung of the starvation
-ladder is one row. The row's case, run, command and user come from a
+ladder is one row. The row's case, folder, run, command and user come from a
 process context that the agent factory sets and exports to the
 environment, so a child process (the brain learner) inherits it; a
 dashboard request that calls a model on its own sets the context around
@@ -33,7 +33,10 @@ from typing import Any, Iterator, Optional
 ENV_DB = "ATLAS_USAGE_DB"
 ENV_CONTEXT = "ATLAS_USAGE_CONTEXT"
 DEFAULT_DB = "~/.config/atlas/usage.db"
-FIELDS = ("case_id", "run_id", "command", "started_by")
+# case_dir is the real path of the case folder the row was recorded in: copies
+# of one brief share its Case ID, and two copies started in the same second
+# share a run id, so only the folder tells their rows apart.
+FIELDS = ("case_id", "run_id", "command", "started_by", "case_dir")
 # "lost": a request whose stream the provider or the connection cut before
 # a reply arrived (no tokens, never priced); counted apart from the calls.
 # "refused": the provider declined the request (a safety classifier, a
@@ -73,10 +76,12 @@ CREATE TABLE IF NOT EXISTS settled_runs (
 """
 _INSERT = ("INSERT INTO llm_usage (ts, case_id, run_id, command, started_by, "
            "role, provider, model, input_tokens, output_tokens, cached_tokens, "
-           "reasoning_tokens, usage_reported, status, cache_write_tokens) "
-           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-# Columns added after ledgers were created: (name, definition).
-_ADDED = (("cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),)
+           "reasoning_tokens, usage_reported, status, cache_write_tokens, case_dir) "
+           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+# Columns added after ledgers were created: (name, definition). A row from
+# before case_dir reads '' there until usage_import names its folder.
+_ADDED = (("cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+          ("case_dir", "TEXT NOT NULL DEFAULT ''"))
 
 _ctx: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
     "atlas_usage_context", default=None)
@@ -203,6 +208,18 @@ def reset() -> None:
     os.environ.pop(ENV_CONTEXT, None)
 
 
+def case_fields(case_dir: Any) -> dict:
+    """The context fields that name a case folder: the brief's Case ID and
+    the folder's real path. Every writer and the dashboard's reader take
+    them from here, so a relative or symlinked path names one folder. A
+    folder renamed or moved after its runs no longer matches their rows."""
+    if not case_dir:
+        return {"case_id": "", "case_dir": ""}
+    from core.paths import detect_case_id
+    real = os.path.realpath(os.path.expanduser(str(case_dir)))
+    return {"case_id": detect_case_id(real) or os.path.basename(real), "case_dir": real}
+
+
 def record(*, role: str, provider: str, model: str, input_tokens: int,
            output_tokens: int, cached_tokens: int = 0, reasoning_tokens: int = 0,
            usage_reported: bool = True, status: str = "ok",
@@ -222,7 +239,8 @@ def record(*, role: str, provider: str, model: str, input_tokens: int,
                 str(model or ""), int(input_tokens or 0), int(output_tokens or 0),
                 int(cached_tokens or 0), int(reasoning_tokens or 0),
                 1 if usage_reported else 0,
-                status if status in STATUSES else "ok", int(cache_write_tokens or 0)))
+                status if status in STATUSES else "ok", int(cache_write_tokens or 0),
+                ctx.get("case_dir", "")))
         finally:
             conn.close()
         return True
@@ -284,10 +302,13 @@ def daily_rows(since: str, long_over: Optional[dict] = None) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def totals(case_id: str, run_id: str = "") -> dict:
+def totals(case_id: str, run_id: str = "", case_dir: Optional[str] = None) -> dict:
     """Input, output and cached tokens and the number of calls the ledger
-    holds for a case, or for one run of it (the case/run index answers it).
-    A missing ledger reads as zeros."""
+    holds for a case, or for one run of it; with ``case_dir`` only the rows
+    recorded in that folder (case_dir as case_fields gives it). The filter
+    is case_id = ? AND case_dir = ? [AND run_id = ?], so the case/run index
+    answers it; a folder whose brief changed its Case ID counts only the
+    rows under the current one. A missing ledger reads as zeros."""
     out = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "calls": 0, "lost": 0}
     conn = _open_reader()
     if conn is None:
@@ -296,6 +317,9 @@ def totals(case_id: str, run_id: str = "") -> dict:
            "SUM(output_tokens), SUM(cached_tokens), SUM(CASE WHEN status = 'lost' THEN 1 ELSE 0 END) "
            "FROM llm_usage WHERE case_id = ?")
     args: list = [case_id]
+    if case_dir is not None:
+        sql += " AND case_dir = ?"
+        args.append(case_dir)
     if run_id:
         sql += " AND run_id = ?"
         args.append(run_id)
@@ -331,10 +355,11 @@ def run_keys() -> set[tuple[str, str]]:
     return {(r["case_id"], r["run_id"]) for r in rows}
 
 
-def import_run(case_id: str, run_id: str, rows: list[dict]) -> bool:
-    """Add a past run's calls unless the ledger already knows the run: it has
-    rows for it (recorded as it ran) or settled it before. True when added;
-    the run is settled either way it was added, even with no calls."""
+def import_run(case_id: str, run_id: str, rows: list[dict], case_dir: str = "") -> bool:
+    """Add a past run's calls, under the folder ``case_dir`` ('' when no
+    single folder holds the run), unless the ledger already knows the run: it
+    has rows for it (recorded as it ran) or settled it before. True when
+    added; the run is settled either way it was added, even with no calls."""
     conn = _connect()
     try:
         with _immediate(conn):
@@ -352,12 +377,40 @@ def import_run(case_id: str, run_id: str, rows: list[dict]) -> bool:
                 int(r.get("cached_tokens") or 0), int(r.get("reasoning_tokens") or 0),
                 1 if r.get("usage_reported", True) else 0,
                 r.get("status") if r.get("status") in STATUSES else "ok",
-                int(r.get("cache_write_tokens") or 0))
+                int(r.get("cache_write_tokens") or 0), case_dir)
                 for r in rows])
             conn.execute("INSERT INTO settled_runs (case_id, run_id, how, row_count, ts) "
                          "VALUES (?, ?, 'imported', ?, ?)",
                          (case_id, run_id, len(rows), _now()))
         return True
+    finally:
+        conn.close()
+
+
+def attribute(owners: dict[tuple[str, str], str]) -> int:
+    """Name the folder on the rows that name none (recorded before rows named
+    one): ``owners`` maps a (case id, run id) to the one folder that holds
+    its transcript. Returns the rows named; nothing is written when no
+    unnamed row has an owner.
+
+    No write transaction spans the work: record() waits at most _TIMEOUT
+    for the write lock and then drops its row, and the scan below reads the
+    whole table. The scan is a plain read (WAL: it blocks no writer), and
+    each run is named in its own autocommit UPDATE through idx_usage_case,
+    so a writer waits for one run's rows at most. Safe without a lock: only
+    this rewrites case_dir, record() and import_run() only insert, and the
+    ``case_dir = ''`` guard makes a repeat or a concurrent call a no-op.
+    Limit: one run's rows are named in one statement."""
+    if not owners:
+        return 0
+    conn = _connect()
+    try:
+        todo = [(owners[(c, r)], c, r) for c, r in conn.execute(
+            "SELECT DISTINCT case_id, run_id FROM llm_usage WHERE case_dir = ''").fetchall()
+            if (c, r) in owners]
+        return sum(int(conn.execute(
+            "UPDATE llm_usage SET case_dir = ? WHERE case_id = ? AND run_id = ? "
+            "AND case_dir = ''", key).rowcount) for key in todo)
     finally:
         conn.close()
 

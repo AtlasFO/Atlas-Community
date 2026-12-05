@@ -39,7 +39,7 @@ import os
 import re
 import struct
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 HIVES = ("SYSTEM", "SOFTWARE", "SAM", "SECURITY")
 BATCH = Path(__file__).resolve().parents[1] / "share" / ".common" / "atlas_baseline.reb"
@@ -101,9 +101,213 @@ def _hives(config_dir: Path) -> dict[str, str]:
     return {h: str(config_dir / names[h.casefold()]) for h in HIVES if h.casefold() in names}
 
 
-def find_installations(case_dir: str | os.PathLike) -> list[dict[str, Any]]:
-    """Every Windows installation under a live mount or a collected tree."""
+def _plan_images(root: Path) -> list[dict[str, Any]]:
+    """The plan's disk images (contents_index._disk_images) with the plan's
+    path form (``path``, what host_for_image resolves), case-relative
+    (``rel``, what the contents index lists) and the plan's stem."""
+    from core import contents_index as ci
+    out = []
+    for img in ci._disk_images(root):
+        path = str(img["path"])
+        out.append({"path": path, "rel": ci._rel(root, path), "real": os.path.realpath(path),
+                    "stem": str(img.get("stem") or Path(path).stem), "entry": img})
+    return out
+
+
+def _mounted_volume_keys(root: Path, volumes: list[dict[str, Any]]) -> dict[str, Optional[int]]:
+    """{real image path: the volume its live filesystem mount holds, None when
+    the mount's volume is unknown (the whole image then counts as mounted)}."""
+    out: dict[str, Optional[int]] = {}
+    try:
+        from core.mount_plan import live_mounted_volume, load_mount_plan
+        plan = {os.path.realpath(str(i.get("path") or "")): i
+                for i in load_mount_plan(root).get("images") or [] if isinstance(i, dict)}
+    except Exception:  # noqa: BLE001
+        plan, live_mounted_volume = {}, None
+    for vol in volumes:
+        if not vol.get("mount_point") or not vol.get("path"):
+            continue
+        real = os.path.realpath(str(vol["path"]))
+        at = None
+        try:
+            at = live_mounted_volume(root, plan[real]) if live_mounted_volume and real in plan else None
+        except Exception:  # noqa: BLE001
+            at = None
+        out[real] = None if at is None else int(at)
+    return out
+
+
+# A hive's transaction logs sit beside it under its base name (the platform's
+# convention); RECmd replays them only when they are there (read_hive).
+_LOG_SUFFIXES = (".LOG1", ".LOG2")
+# The trace stamp of the index source's copies and reads: Atlas's own intake
+# reads, which the read rule credits to no one (core.coverage_ledger.
+# _read_attempts, core.artifact_value._trace_calls), so an image only the
+# baseline read keeps "no file inside it was read" and its class states.
+INTAKE = "baseline"
+
+
+# Why an image or a mounted filesystem holds nothing for this pass to read:
+# no gap, the block and the status line say so apart from a failed intake.
+NO_WINDOWS = "no Windows/System32/config folder with a SYSTEM hive"
+
+
+def _standing(above: Iterable[tuple[str, ...]]) -> set[tuple[str, ...]]:
+    """Which Windows folders of one image are installations of its machine,
+    by the folders above them on their volume (``above`` over every volume
+    of the image; returned casefolded): the one at a volume's root, the one
+    of a Windows.old tree there (the platform's name for the installation
+    an upgrade replaced), and, on an image with neither on any volume, the
+    ones under one folder (a collection that keeps the volume's files under
+    a folder of its own). The depth is the image's, not a volume's: an
+    image with an installation of its own is that machine, so a hive set
+    under a folder of its data volume (a migration or backup copy), like
+    one any deeper or beside the installation (a user, backup or triage
+    folder), is a file set the analyst reads: its computer name and
+    addresses may be another machine's and are never bound to this image's
+    label."""
+    low = {tuple(x.casefold() for x in a) for a in above}
+
+    def base(a: tuple[str, ...]) -> tuple[str, ...]:
+        return a[:-1] if a[-1:] == ("windows.old",) else a
+    depth = 0 if any(not base(a) for a in low) else 1
+    return {a for a in low if len(base(a)) <= depth}
+
+
+def _listed_config_parts(root: Path, image: str) -> dict[int, list[list[str]]]:
+    """``{volume: [path parts of a SYSTEM hive in Windows/System32/config]}``
+    the contents index lists for the image (case-relative). Allocated
+    entries only: what a deleted hive's address holds now is no reading of
+    this machine, and a mounted filesystem shows no deleted file either."""
+    from core.contents_index import entries_matching
+    found: dict[int, list[list[str]]] = {}
+    for r in entries_matching(root, image, "*system32/config/system"):
+        parts = str(r["path"]).replace("\\", "/").strip("/").split("/")
+        if r["is_dir"] or r.get("deleted") or len(parts) < 4 or parts[-3].casefold() != "system32" \
+                or parts[-4].casefold() not in ("windows", "winnt"):
+            continue
+        found.setdefault(int(r["volume"] or 0), []).append(parts)
+    return found
+
+
+def _index_config_dirs(root: Path, image: str) -> list[tuple[int, str, bool]]:
+    """``(volume, config folder, previous)`` for every installation
+    (_standing, over all the image's volumes) the contents index lists a
+    SYSTEM hive of (_listed_config_parts); a Windows.old tree is a previous
+    installation."""
+    found = _listed_config_parts(root, image)
+    ok = _standing(tuple(p[:-4]) for rows in found.values() for p in rows)
+    return sorted({(volume, "/".join(p[:-1]), any(x.casefold() == "windows.old" for x in p))
+                   for volume, rows in found.items() for p in rows if tuple(x.casefold() for x in p[:-4]) in ok})
+
+
+def _index_hives(root: Path, image: str, volume: int, folder: str, target_dir: str,
+                 copy: bool) -> tuple[dict[str, str], str]:
+    """``({hive: copy path}, why not)`` for one config folder of a listed
+    image. A registered copy of a hive (core.contents_index.reusable_copy)
+    stands when each of its listed transaction logs is a registered copy in
+    the same folder under the hive copy's name; otherwise, with ``copy``, the
+    hive and its logs are copied anew into ``target_dir`` (extract_entry).
+    The SYSTEM hive's failed copy is the reason; another hive's is skipped.
+    Allocated entries only (_index_config_dirs)."""
+    from core import contents_index as ci
+    depth = folder.count("/") + 1
+    rows = {Path(r["path"]).name.casefold(): r for r in ci.entries_matching(root, image, folder + "/*")
+            if int(r["volume"] or 0) == volume and not r["is_dir"] and not r.get("deleted")
+            and str(r["path"]).strip("/").count("/") == depth}
+    hives: dict[str, str] = {}
+    why = ""
+    for h in HIVES:
+        hive = rows.get(h.casefold())
+        if not hive:
+            continue
+        logs = [r for r in (rows.get((h + s).casefold()) for s in _LOG_SUFFIXES) if r]
+        have = ci.reusable_copy(root, hive["entry_id"], hive["size"])
+        if have:
+            base = Path(have["copy_path"])
+            kept = [ci.reusable_copy(root, r["entry_id"], r["size"]) for r in logs]
+            if all(k and Path(k["copy_path"]).parent == base.parent
+                   and Path(k["copy_path"]).name.casefold() == (base.name + Path(r["path"]).suffix).casefold()
+                   for k, r in zip(kept, logs)):
+                hives[h] = str(root / base)
+                continue
+        if not copy:
+            continue
+        res = ci.extract_entry(root, image, hive, target=os.path.join(target_dir, h), intake=INTAKE)
+        if not res.get("success"):
+            if h == "SYSTEM":
+                why = f"the copy of {folder}/{h} failed: {res.get('error')}"
+            continue
+        for r in logs:
+            dest = os.path.join(target_dir, h + Path(r["path"]).suffix.upper())
+            if not ci.extract_entry(root, image, r, target=dest, intake=INTAKE).get("success"):
+                try:
+                    os.remove(dest)     # a log of an earlier copy is not this hive's
+                except OSError:
+                    pass
+        hives[h] = os.path.join(target_dir, h)
+    return hives, why
+
+
+def _index_installations(root: Path, done: dict[str, Optional[int]], *, copy: bool, progress: Any,
+                         reasons: dict[str, str]) -> list[dict[str, Any]]:
+    """The installations of every image the contents index lists, read
+    through its raw form, whose volume no live mount holds (``done``):
+    their hives as registered copies (_index_hives). The image's reason is
+    put in ``reasons`` when none is taken."""
+    from core import contents_index as ci
+    listed = {i["image"]: i for i in ci.listed_images(root)}
+    unlisted = dict(ci.failed_images(root))
+    out: list[dict[str, Any]] = []
+    for img in _plan_images(root):
+        rel = img["rel"]
+        if img["real"] in done and done[img["real"]] is None:
+            continue
+        if rel not in listed:
+            reasons.setdefault(rel, "not listed in the contents index"
+                               + (f" ({unlisted[rel]})" if rel in unlisted else ""))
+            continue
+        dirs = [d for d in _index_config_dirs(root, rel) if done.get(img["real"], -1) != d[0]]
+        if not dirs:
+            if img["real"] not in done:
+                reasons.setdefault(rel, NO_WINDOWS + " in its listing")
+            continue
+        multi = len({d[0] for d in dirs}) > 1
+        if copy and progress is not None:
+            try:
+                progress(f"recording the system baseline: copying the hives of {rel}")
+            except Exception:  # noqa: BLE001 - a status line is never worth a baseline
+                pass
+        stems: set[str] = set()
+        for volume, folder, previous in dirs:
+            stem = img["stem"] + (f"@{volume}" if multi else "") + ("-previous" if previous else "")
+            while stem in stems:
+                stem += "-2"
+            stems.add(stem)
+            sub = (f"@{volume}/" if multi else "") + folder
+            target_dir = ci.copy_target(root, {"image": rel, "path": sub})
+            hives, why = _index_hives(root, rel, volume, folder, target_dir, copy)
+            if "SYSTEM" not in hives:
+                reasons.setdefault(rel, why or f"{folder}/SYSTEM is not copied out of the image yet")
+                continue
+            inst_root = "/".join(folder.split("/")[:-3]) or "/"        # above Windows/System32/config
+            out.append({"stem": stem, "image": img["path"], "config_dir": str(Path(hives["SYSTEM"]).parent),
+                        "hives": hives, "previous": previous, "source": "index", "volume": volume,
+                        "root": ci.handle_for(rel, volume, inst_root, multi)})
+    return out
+
+
+def find_installations(case_dir: str | os.PathLike, *, copy: bool = False, progress: Any = None,
+                       reasons: Optional[dict[str, str]] = None) -> list[dict[str, Any]]:
+    """Every Windows installation under a live mount, a collected tree, or
+    an image the contents index lists (read through its raw form, no
+    mount): one per (image, volume, config folder), the mount first. An
+    image's installations come from the index only for the volumes no live
+    mount holds. ``copy`` copies the listed images' hives out first
+    (run_baseline); without it only registered copies count. ``reasons``
+    collects why an image gives none."""
     root = Path(case_dir).resolve()
+    reasons = {} if reasons is None else reasons
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     try:
@@ -111,13 +315,33 @@ def find_installations(case_dir: str | os.PathLike) -> list[dict[str, Any]]:
         volumes = mounted_volumes(root)
     except Exception:  # noqa: BLE001
         volumes = []
+    # The installations stand by the image's depth (_standing): every mounted
+    # volume of the image and the index's listing of its other volumes.
+    mounted = []
     for vol in volumes:
         mp = vol.get("mount_point")
-        if not mp:
-            continue
-        for cfg, previous in _find_config_dirs(Path(mp), max_depth=3):
+        if mp:
+            found = _find_config_dirs(Path(mp), max_depth=3)
+            mounted.append((vol, Path(mp), found, {str(cfg): cfg.parent.parent.parent.relative_to(Path(mp)).parts
+                                                   for cfg, _prev in found}))
+    image_above: dict[str, list[tuple[str, ...]]] = {}
+    for vol, mp, _found, above in mounted:
+        img = str(vol.get("path") or mp)
+        if img not in image_above:
+            listed: dict[int, list[list[str]]] = {}
+            if vol.get("path"):
+                try:
+                    from core.contents_index import _rel
+                    listed = _listed_config_parts(root, _rel(root, str(vol["path"])))
+                except Exception:  # noqa: BLE001 - no listing: the mounted volumes decide
+                    listed = {}
+            image_above[img] = [tuple(p[:-4]) for rows in listed.values() for p in rows]
+        image_above[img] += above.values()
+    for vol, mp, found, above in mounted:
+        standing = _standing(image_above[str(vol.get("path") or mp)])
+        for cfg, previous in found:
             key = str(cfg)
-            if key in seen:
+            if key in seen or tuple(x.casefold() for x in above[key]) not in standing:
                 continue
             seen.add(key)
             stem = str(vol.get("stem") or Path(mp).parent.name)
@@ -136,13 +360,34 @@ def find_installations(case_dir: str | os.PathLike) -> list[dict[str, Any]]:
                 out.append({"stem": rel + ("-previous" if previous else ""), "image": "",
                             "config_dir": key, "hives": _hives(cfg), "previous": previous,
                             "source": "tree", "root": str(cfg.parent.parent.parent)})
+    try:
+        stems = {i["stem"] for i in out}
+        for inst in _index_installations(root, _mounted_volume_keys(root, volumes), copy=copy,
+                                         progress=progress, reasons=reasons):
+            while inst["stem"] in stems:      # another volume of a mounted image
+                inst["stem"] += f"@{inst['volume']}"
+            stems.add(inst["stem"])
+            out.append(inst)
+    except Exception as e:  # noqa: BLE001 - the other sources stand without it
+        reasons.setdefault("", f"the contents index could not be read: {e!r}"[:200])
+    for vol in volumes:
+        if vol.get("mount_point") and vol.get("path") and not any(
+                i["source"] == "mount" and os.path.realpath(i["image"]) == os.path.realpath(vol["path"]) for i in out):
+            reasons.setdefault(_rel_case(root, vol["path"]), NO_WINDOWS + " on its mounted filesystem")
     return out
+
+
+def _rel_case(root: Path, path: str) -> str:
+    try:
+        return Path(path).resolve().relative_to(root).as_posix()
+    except (ValueError, OSError):
+        return str(path)
 
 
 # ── reading hives ────────────────────────────────────────────────────────
 
 def _run_recmd(case_dir: Path, hive: str, out_dir: Path, csv_name: str, *, nl: bool) -> dict[str, Any]:
-    from core.executor import run_dotnet
+    from core.executor import command_line, run_dotnet
     from tools.eztools import EZ, _resolve_ez_dll
     dll = _resolve_ez_dll(f"{EZ}/RECmd/RECmd.dll")
     args = ["-f", hive, "--bn", str(BATCH), "--csv", str(out_dir), "--csvf", csv_name]
@@ -150,7 +395,7 @@ def _run_recmd(case_dir: Path, hive: str, out_dir: Path, csv_name: str, *, nl: b
         args.append("--nl")
     res = run_dotnet(dll, args, timeout=300, output_dir=str(out_dir))
     res = dict(res or {})
-    res["cmd"] = "RECmd " + " ".join(args)
+    res["cmd"] = "RECmd " + command_line(args)
     return res
 
 
@@ -179,24 +424,39 @@ def _record_call(case_dir: Path, cmd: str, res: dict[str, Any], csv_path: Path) 
         return None
 
 
-def read_hive(case_dir: str | os.PathLike, hive: str, out_dir: str | os.PathLike, csv_name: str) -> dict[str, Any]:
+def _stamp(res: dict[str, Any], intake: str) -> None:
+    if intake and res.get("_atlas_call_id"):
+        try:
+            from core.execution_log import log
+            log.annotate_tool_call(int(res["_atlas_call_id"]), intake=intake)
+        except Exception:  # noqa: BLE001 - an unconfigured log records nothing
+            pass
+
+
+def read_hive(case_dir: str | os.PathLike, hive: str, out_dir: str | os.PathLike, csv_name: str,
+              *, intake: str = "") -> dict[str, Any]:
     """RECmd over one hive with the baseline batch. A dirty hive whose logs
     are missing is refused by RECmd; the read is repeated with ``--nl`` and
-    the state says the values may be stale."""
+    the state says the values may be stale. ``intake`` stamps both reads'
+    trace entries (INTAKE)."""
     root, out = Path(case_dir).resolve(), Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     csv_path = out / csv_name
     res = _run_recmd(root, hive, out, csv_name, nl=False)
+    _stamp(res, intake)
     console = str(res.get("stdout") or "") + "\n" + str(res.get("stderr") or "")
     state = {"dirty": bool(re.search(r"(?i)\bdirty\b", console)),
              "logs_replayed": bool(re.search(r"(?i)replay", console)) and not re.search(r"(?i)not exist|missing", console),
              "nl_used": False, "console": [l.strip() for l in console.splitlines() if _DIRTY_RE.search(l)][:8]}
     if not csv_path.is_file() and re.search(r"(?i)dirty|transaction log", console):
         res = _run_recmd(root, hive, out, csv_name, nl=True)
+        _stamp(res, intake)
         console = str(res.get("stdout") or "") + "\n" + str(res.get("stderr") or "")
         state.update({"dirty": True, "logs_replayed": False, "nl_used": True,
                       "console": state["console"] + [l.strip() for l in console.splitlines() if _DIRTY_RE.search(l)][:4]})
     cid = _record_call(root, res.get("cmd") or "RECmd", res, csv_path)
+    if intake and cid and not res.get("_atlas_call_id"):
+        _stamp({"_atlas_call_id": cid}, intake)
     rows: list[dict[str, str]] = []
     if csv_path.is_file():
         with open(csv_path, encoding="utf-8-sig", newline="") as fh:
@@ -469,7 +729,7 @@ def _profile_from_rows(inst: dict[str, Any], read: dict[str, dict[str, Any]]) ->
     stale = [h for h, st in hive_state.items() if st.get("dirty") and not st.get("logs_replayed")]
     return {
         "schema_version": "1.0", "installation": inst["stem"], "root": inst["root"], "previous": inst["previous"],
-        "source": inst["source"], "image": inst["image"], "control_set": cs,
+        "source": inst["source"], "image": inst["image"], "volume": inst.get("volume"), "control_set": cs,
         "hives": inst["hives"], "calls": {h: read[h].get("call_id") for h in read},
         "os": os_part, "time": time_part, "identity": identity,
         "accounts": accounts, "profiles": profiles,
@@ -619,20 +879,72 @@ def _hive_stamp(inst: dict[str, Any]) -> dict[str, float]:
     return out
 
 
-def run_baseline(case_dir: str | os.PathLike) -> dict[str, Any]:
+STATUS = ".atlas/baseline_status.json"
+
+
+def _save_status(root: Path, reasons: dict[str, str], summary: dict[str, Any],
+                 installs: list[dict[str, Any]]) -> None:
+    """Why each image or installation gave no profile, for the readers that
+    print it (status_line, prompt_block, the catalog's basis): not under
+    analysis/baseline, whose every json is read as a profile."""
+    by_stem = {i["stem"]: i for i in installs}
+    images = dict(reasons)
+    insts = {}
+    for s in summary["skipped"]:
+        if s.get("why") == "already profiled":
+            continue
+        inst = by_stem.get(s["installation"]) or {}
+        rel = _rel_case(root, inst["image"]) if inst.get("image") else ""
+        insts[s["installation"]] = {"image": rel, "why": s["why"]}
+        if rel:
+            images.setdefault(rel, s["why"])
+    for e in summary["errors"]:
+        stem = e.split(":", 1)[0]
+        inst = by_stem.get(stem) or {}
+        if inst:
+            rel = _rel_case(root, inst["image"]) if inst.get("image") else ""
+            insts[stem] = {"image": rel, "why": f"the read failed: {e[len(stem) + 1:].strip()}"}
+            if rel:
+                images.setdefault(rel, insts[stem]["why"])
+        else:
+            images.setdefault("", e)
+    try:
+        path = root / STATUS
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"images": images, "installations": insts}, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_status(case_dir: str | os.PathLike) -> dict[str, Any]:
+    """The last baseline pass's reasons (_save_status); {} before any."""
+    try:
+        data = json.loads((Path(case_dir) / STATUS).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def run_baseline(case_dir: str | os.PathLike, progress: Any = None) -> dict[str, Any]:
     """Take the baseline of every installation not profiled yet (or whose
-    hives changed). Never raises; the result lists what was taken and why
-    an installation was not."""
+    hives changed); a listed image's hives are copied out first
+    (find_installations ``copy``). Never raises; the result lists what was
+    taken and why an installation was not, and the reasons are stored
+    (STATUS) for the readers that print them."""
     root = Path(case_dir).resolve()
     out_root = root / OUT_DIR
     summary: dict[str, Any] = {"taken": [], "skipped": [], "errors": []}
-    try:
-        installs = find_installations(root)
-    except Exception as e:  # noqa: BLE001
-        summary["errors"].append(f"installation scan failed: {e!r}"[:200])
-        return summary
+    reasons: dict[str, str] = {}
+    installs: list[dict[str, Any]] = []
     if not BATCH.is_file():
         summary["errors"].append(f"batch file missing: {BATCH}")
+        _save_status(root, {"": f"the baseline batch file is missing ({BATCH.name})"}, summary, installs)
+        return summary
+    try:
+        installs = find_installations(root, copy=True, progress=progress, reasons=reasons)
+    except Exception as e:  # noqa: BLE001
+        summary["errors"].append(f"installation scan failed: {e!r}"[:200])
+        _save_status(root, {"": f"the installation scan failed: {e!r}"[:200]}, summary, installs)
         return summary
     for inst in installs:
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", inst["stem"])[:80]
@@ -652,7 +964,8 @@ def run_baseline(case_dir: str | os.PathLike) -> dict[str, Any]:
             summary["skipped"].append({"installation": inst["stem"], "why": "SYSTEM or SOFTWARE hive absent"})
             continue
         try:
-            read = {h: read_hive(root, p, out_root / stem, f"{h}.csv") for h, p in inst["hives"].items()}
+            intake = INTAKE if inst["source"] == "index" else ""
+            read = {h: read_hive(root, p, out_root / stem, f"{h}.csv", intake=intake) for h, p in inst["hives"].items()}
             if not (read.get("SYSTEM", {}).get("rows") or read.get("SOFTWARE", {}).get("rows")):
                 why = "; ".join(f"{h}: {' '.join(r['state'].get('console') or [])[:120] or 'no rows read'}"
                                 for h, r in read.items() if not r.get("rows"))
@@ -670,6 +983,8 @@ def run_baseline(case_dir: str | os.PathLike) -> dict[str, Any]:
                                      "observations": len(profile["observations"]), "confidence": profile["confidence"]})
         except Exception as e:  # noqa: BLE001
             summary["errors"].append(f"{inst['stem']}: {e!r}"[:300])
+    summary["not_taken"] = dict(reasons)
+    _save_status(root, reasons, summary, installs)
     return summary
 
 
@@ -709,11 +1024,29 @@ def _rel(case_root: Path, prof: dict[str, Any]) -> str:
         return str(prof["_path"])
 
 
-def status_line(case_dir: str | os.PathLike, mount_point: str = "", stem: str = "") -> str:
-    """For the MOUNTED VOLUMES block: where the baseline is, or why not. The
+def _reason(root: Path, image: str = "", stem: str = "") -> str:
+    """The stored reason (STATUS) an image or installation gave no profile."""
+    st = load_status(root)
+    images, insts = st.get("images") or {}, st.get("installations") or {}
+    rel = _rel_case(root, image) if image else ""
+    if rel and images.get(rel):
+        return str(images[rel])
+    if stem and (insts.get(stem) or {}).get("why"):
+        return str(insts[stem]["why"])
+    if stem:
+        hit = next((str(w) for r, w in images.items() if r and Path(r).stem == stem), "")
+        if hit:
+            return hit
+    return str(images.get("") or "")
+
+
+def status_line(case_dir: str | os.PathLike, mount_point: str = "", stem: str = "", image: str = "") -> str:
+    """For the MOUNTED VOLUMES block: where the baseline is, or why not (the
+    stored reason of the last pass). The
     stem is matched whole (disk1 is not disk10) and the mount point at a
     path boundary; the current installation is named first, a previous one
-    (Windows.old) apart."""
+    (Windows.old) apart; ``image`` (the plan's path) also matches a profile
+    taken through the contents index."""
     root = Path(case_dir).resolve()
 
     def under(prof: dict[str, Any]) -> bool:
@@ -723,12 +1056,15 @@ def status_line(case_dir: str | os.PathLike, mount_point: str = "", stem: str = 
             return True
         if mount_point:
             r, mp = Path(str(prof.get("root") or "")), Path(mount_point)
-            return r == mp or mp in r.parents
-        return False
+            if r == mp or mp in r.parents:
+                return True
+        return bool(image and prof.get("image")
+                    and os.path.realpath(str(prof["image"])) == os.path.realpath(image))
 
     hits = [p for p in profiles(root) if under(p)]
     if not hits:
-        return "baseline: not taken (no Windows installation found or hives unreadable)"
+        why = _reason(root, image, stem)
+        return f"baseline: not taken ({why or 'the baseline pass has not run on it'})"
     current = [p for p in hits if not p.get("previous")]
     previous = [p for p in hits if p.get("previous")]
     line = "baseline: " + (_rel(root, current[0]) if current else "none for the current installation")
@@ -784,46 +1120,220 @@ def _stale_text(prof: dict[str, Any], de: bool) -> str:
             "Werte können veraltet sein]") if dirty else f" [{prof['stale_note']}]"
 
 
+def interface_addresses(iface: dict[str, Any]) -> list[tuple[str, str]]:
+    """``(address, basis)`` for each IPv4 address an adapter of a profile
+    states, each value of a multi-value cell apart. The basis is what the
+    hive says: "static", or "DHCP lease <obtained> to <terminates>" (the
+    last lease the adapter kept, which may be old: the reader weighs it
+    against the time of what it explains), or "static value, adapter set
+    to DHCP" (a configured address the adapter does not use while DHCP is
+    on)."""
+    from core.own_assets import _IPV4_RE
+    dhcp = str(iface.get("EnableDHCP") or "").strip() == "1"
+    out: list[tuple[str, str]] = []
+    for key in (("DhcpIPAddress", "IPAddress") if dhcp else ("IPAddress", "DhcpIPAddress")):
+        for m in _IPV4_RE.finditer(str(iface.get(key) or "")):
+            ip = m.group(0)
+            if ip == "0.0.0.0" or any(ip == a for a, _b in out):
+                continue
+            basis = (f"DHCP lease {iface.get('LeaseObtainedTime') or '?'} to {iface.get('LeaseTerminatesTime') or '?'}"
+                     if key == "DhcpIPAddress" else "static value, adapter set to DHCP" if dhcp else "static")
+            out.append((ip, basis))
+    return out
+
+
+def interface_networks(iface: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """``(network, address, basis)`` for each address of an adapter with
+    the mask the hive pairs with it: the n-th address of IPAddress with the
+    n-th mask of SubnetMask, DhcpIPAddress with DhcpSubnetMask; the basis
+    is interface_addresses'. An adapter whose address and mask counts
+    differ, or that holds a mask no network has, gives nothing (no pairing
+    can be trusted). A point-to-point or host network (prefix 31 or more)
+    and a link-local one name no site network and are left out."""
+    import ipaddress
+    from core.own_assets import _IPV4_RE
+    basis = dict(interface_addresses(iface))
+    out: list[tuple[str, str, str]] = []
+    for key, mkey in (("IPAddress", "SubnetMask"), ("DhcpIPAddress", "DhcpSubnetMask")):
+        ips = [m.group(0) for m in _IPV4_RE.finditer(str(iface.get(key) or ""))]
+        masks = [m.group(0) for m in _IPV4_RE.finditer(str(iface.get(mkey) or ""))]
+        if len(ips) != len(masks):
+            return []
+        for ip, mask in zip(ips, masks):
+            try:
+                net = ipaddress.ip_network(f"{ip}/{mask}", strict=False)
+            except ValueError:
+                return []
+            if ip not in basis or net.prefixlen >= 31 or net.is_link_local \
+                    or any(n == str(net) for n, _a, _b in out):
+                continue
+            out.append((str(net), ip, basis[ip]))
+    return out
+
+
+def host_of_profile(case_dir: str | os.PathLike, prof: dict[str, Any]) -> str:
+    """The case's label for a profile's machine: the label of its image in
+    the Evidence Links, else its computer name, else its installation."""
+    try:
+        from core.evidence_links import host_for_image
+        label = host_for_image(str(prof.get("image") or ""), case_dir) if prof.get("image") else ""
+    except Exception:  # noqa: BLE001
+        label = ""
+    return label or str((prof.get("identity") or {}).get("computer_name") or prof.get("installation") or "")
+
+
+# The block's display bound: the largest per-tier byte cap of the system
+# prompt (agent/prompts.py _ENV_BYTES_CAP). Over it the block is compacted
+# (_compact); no host and no address is dropped, and nothing is cut.
+BLOCK_BYTES = 6144
+# What a compacted block leaves to each profile json while it is still over
+# the bound, first to last: the facts that say least about which machine a
+# row is from. An installation's label, a computer name that differs from
+# it, its addresses with their basis and its stale note are never left out.
+_COMPACT_ORDER = (("usb", "USB serials"), ("shutdown", "last shutdown"), ("owner", "registered owner"),
+                  ("installed", "install date"), ("accounts", "accounts"), ("os", "Windows version"),
+                  ("domain", "domain"), ("zone", "time zone"))
+
+
+def _accounts(prof: dict[str, Any]) -> list[str]:
+    return [f"{a['name']} (RID {a['rid']})" for a in prof["accounts"]]
+
+
+def _facts(prof: dict[str, Any]) -> dict[str, str]:
+    """An installation's facts for the block, by kind, in the order shown."""
+    o, t, i = prof["os"], prof["time"], prof["identity"]
+    off = _utc_offset(t["active_time_bias"])
+    facts = {
+        "os": f"{o['product_name']} {o['current_version']} build {o['current_build']}".strip() if o["product_name"] else "",
+        "installed": f"installed {o['install_date']} ({o['install_date_note']})" if o["install_date"] else "",
+        "name": f"computer name {i['computer_name']}" if i["computer_name"] else "",
+        "domain": f"domain {i['domain']}" + (f" (SID {i['domain_sid']})" if i["domain_sid"] else " (workgroup)") if i["domain"] else "",
+        "zone": f"time zone {t['zone']} (" + _zone_offsets(t) + (f"{off} when last written, " if off else "") + f"ActiveTimeBias {t['active_time_bias'] or '?'} min)" if t["zone"] else "",
+        "owner": f"registered owner {o['registered_owner']} (typed at setup)" if o["registered_owner"] else "",
+        "accounts": "accounts " + ", ".join(_accounts(prof)) if prof["accounts"] else "",
+        "addresses": "addresses " + ", ".join(f"{ip} ({basis})" for a in prof["interfaces"] for ip, basis in interface_addresses(a))
+        if prof["interfaces"] else "",
+        "shutdown": f"last shutdown {prof['power']['last_shutdown']}" if prof["power"].get("last_shutdown") else "",
+        "usb": f"USB serials {', '.join(u['serial'] + (' (no serial, generated id)' if u.get('serial_note') else '') for u in prof['usb'][:8])}" if prof["usb"] else "",
+    }
+    return {k: v for k, v in facts.items() if v}
+
+
+def _head(case_dir: str | os.PathLike, prof: dict[str, Any]) -> str:
+    label, inst = host_of_profile(case_dir, prof), str(prof["installation"])
+    return (f"- {label}" + (f" (installation {inst})" if label.casefold() != inst.casefold() else "")
+            + (" (previous installation)" if prof.get("previous") else "") + ":")
+
+
+def _not_taken(case_dir: str | os.PathLike, profs: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """The plan's disk images without a profile: ``(gaps, none)``. A gap is
+    one line per image with the stored reason (STATUS). The images that
+    hold no Windows installation (NO_WINDOWS) are no gap and stand on one
+    line together."""
+    root = Path(case_dir).resolve()
+    have = {os.path.realpath(str(p.get("image"))) for p in profs if p.get("image")}
+    try:
+        images = [i for i in _plan_images(root) if i["real"] not in have]
+    except Exception:  # noqa: BLE001
+        return [], []
+    try:
+        from core.evidence_links import host_for_image
+    except Exception:  # noqa: BLE001
+        host_for_image = None  # type: ignore[assignment]
+    gaps, none = [], []
+    for img in images:
+        label = host_for_image(img["rel"], root) if host_for_image else ""
+        name = f"{label} ({img['rel']})" if label else img["rel"]
+        why = _reason(root, img["path"]) or "the baseline pass has not run on it"
+        if why.startswith(NO_WINDOWS):
+            none.append(name)
+        else:
+            gaps.append(f"- {name}: not taken: {why}")
+    return gaps, (["- no Windows installation, nothing for this baseline to read (not a gap): " + ", ".join(none)]
+                  if none else [])
+
+
+def _compact(case_dir: str | os.PathLike, profs: list[dict[str, Any]], head: str, rest: list[str]) -> str:
+    """The block of an estate too large for BLOCK_BYTES. A fact every
+    installation states alike stands once (an account every installation
+    holds, per account); an installation's line carries what is its own, its
+    computer name only when that differs from its label. While the block is
+    still over the bound, the next kind of _COMPACT_ORDER is left to the
+    profile jsons, and the block names what it left there."""
+    facts = [_facts(p) for p in profs]
+    accounts = [_accounts(p) for p in profs]
+    common = [a for a in accounts[0] if all(a in x for x in accounts[1:])]
+    shared = {k: v for k, v in facts[0].items() if k not in ("name", "addresses", "accounts")
+              and all(fs.get(k) == v for fs in facts[1:])}
+    if common:
+        shared["accounts"] = "accounts " + ", ".join(common)
+    differing = {k for fs in facts for k, v in fs.items() if shared.get(k) != v}
+    heads = [_head(case_dir, p) for p in profs]
+    named = [host_of_profile(case_dir, p).casefold() == str(p["identity"]["computer_name"]).casefold() for p in profs]
+    left: list[str] = []
+    while True:
+        lines = [head, "- every installation: " + "; ".join(shared.values()) if shared else ""]
+        for prof, fs, own, top, same in zip(profs, facts, accounts, heads, named):
+            mine = {k: v for k, v in fs.items() if k not in left and shared.get(k) != v
+                    and not (k == "name" and same)}
+            rest_accounts = [a for a in own if a not in common]
+            if "accounts" in mine and common:
+                mine["accounts"] = "also accounts " + ", ".join(rest_accounts)
+                if not rest_accounts:
+                    del mine["accounts"]
+            lines.append((top + " " + "; ".join(mine.values())).rstrip()
+                         + (f" [{prof['stale_note']}]" if prof.get("stale_note") else ""))
+        words = ", ".join(w for k, w in _COMPACT_ORDER if k in left and k in differing)
+        lines.append(f"  profiles: {OUT_DIR}/<installation>.json" + (f" (each states its {words})" if words else ""))
+        text = "\n".join(x for x in lines + rest if x) + "\n"
+        more = [k for k, _w in _COMPACT_ORDER if k not in left]
+        if len(text.encode("utf-8")) <= BLOCK_BYTES or not more:
+            return text
+        left.append(more[0])
+
+
 def prompt_block(case_dir: str | os.PathLike) -> str:
     """The analyst's opening block: the facts per installation, so they are
-    read, not re-derived."""
+    read, not re-derived, headed by the case's label for the machine; each
+    address with its basis; every disk image whose intake gave no profile
+    with the reason, the images without a Windows installation on one line.
+    Nothing when no profile stands and no intake failed (a case without a
+    Windows installation has no block). Over BLOCK_BYTES the block is
+    compacted (_compact), never cut."""
     profs = profiles(case_dir)
-    if not profs:
+    gaps, none = _not_taken(case_dir, profs)
+    if not profs and not gaps:
         return ""
-    lines = ["# SYSTEM BASELINE (read from the hives; cite the observation, do not re-derive)"]
+    head = "# SYSTEM BASELINE (read from the hives; cite the observation, do not re-derive)"
+    tail = ("Time basis: NTFS, registry and event logs in UTC; FAT volumes and setupapi.dev.log in the writing "
+            "machine's local time; exFAT carries an offset from Vista SP1 on; a removable volume's local time is its writer's.")
+    lines = [head]
     for prof in profs:
-        o, t, i = prof["os"], prof["time"], prof["identity"]
-        off = _utc_offset(t["active_time_bias"])
-        head = f"- {prof['installation']}" + (" (previous installation)" if prof.get("previous") else "") + ":"
-        facts = [x for x in (
-            f"{o['product_name']} {o['current_version']} build {o['current_build']}".strip() if o["product_name"] else "",
-            f"installed {o['install_date']} ({o['install_date_note']})" if o["install_date"] else "",
-            f"computer name {i['computer_name']}" if i["computer_name"] else "",
-            f"domain {i['domain']}" + (f" (SID {i['domain_sid']})" if i["domain_sid"] else " (workgroup)") if i["domain"] else "",
-            f"time zone {t['zone']} (" + _zone_offsets(t) + (f"{off} when last written, " if off else "") + f"ActiveTimeBias {t['active_time_bias'] or '?'} min)" if t["zone"] else "",
-            f"registered owner {o['registered_owner']} (typed at setup)" if o["registered_owner"] else "",
-            "accounts " + ", ".join(f"{a['name']} (RID {a['rid']})" for a in prof["accounts"]) if prof["accounts"] else "",
-            "addresses " + ", ".join((a.get("IPAddress") or a.get("DhcpIPAddress") or "") for a in prof["interfaces"]) if prof["interfaces"] else "",
-            f"last shutdown {prof['power']['last_shutdown']}" if prof["power"].get("last_shutdown") else "",
-            f"USB serials {', '.join(u['serial'] + (' (no serial, generated id)' if u.get('serial_note') else '') for u in prof['usb'][:8])}" if prof["usb"] else "",
-        ) if x]
-        lines.append(head + " " + "; ".join(facts) + (f" [{prof['stale_note']}]" if prof.get("stale_note") else ""))
-        try:
-            rel = Path(prof["_path"]).relative_to(Path(case_dir).resolve()).as_posix()
-        except ValueError:
-            rel = prof["_path"]
-        lines.append(f"  profile: {rel} (observations {', '.join(prof.get('observations') or [])})")
-    lines.append("Time basis: NTFS, registry and event logs in UTC; FAT volumes and setupapi.dev.log in the writing "
-                 "machine's local time; exFAT carries an offset from Vista SP1 on; a removable volume's local time is its writer's.")
-    return "\n".join(lines) + "\n"
+        lines.append(_head(case_dir, prof) + " " + "; ".join(_facts(prof).values()) + (f" [{prof['stale_note']}]" if prof.get("stale_note") else ""))
+        obs = ", ".join(prof.get("observations") or [])
+        lines.append(f"  profile: {_rel(Path(case_dir).resolve(), prof)}" + (f" (observations {obs})" if obs else ""))
+    rest = gaps + none + [tail]
+    text = "\n".join(lines + rest) + "\n"
+    if len(text.encode("utf-8")) <= BLOCK_BYTES or len(profs) < 2:
+        return text
+    return _compact(case_dir, profs, head.replace("cite the observation", "cite the observation its profile json names"), rest)
 
 
 def report_lines(case_dir: str | os.PathLike, language: str = "en") -> list[str]:
-    """The report's System identification bullets under Scope and Evidence."""
+    """The report's System identification bullets under Scope and Evidence,
+    and what the report says of the time zone: the zone and offsets of each
+    installation's profile, or, when no profile states a zone (none taken,
+    or none holding one), one line saying that this pass states none. The
+    line speaks for the baseline alone: a finding may still state a zone."""
     profs = profiles(case_dir)
-    if not profs:
-        return []
     de = language == "de"
+    zone = [] if any((p.get("time") or {}).get("zone") for p in profs) else [
+        ("**Zeitzone:** keine System-Baseline nennt sie" + ("" if profs else " (es wurde keine erhoben)")
+         + "; Zeiten stehen so, wie jede Quelle sie aufgezeichnet hat.") if de else
+        ("**Time zone:** no system baseline states it" + ("" if profs else " (none was taken)")
+         + "; times stand as each source recorded them.")]
+    if not profs:
+        return zone
     lines = [("**Systemidentifikation** (aus den Hives gelesen):" if de else "**System identification** (read from the hives):")]
     for prof in profs:
         o, t, i = prof["os"], prof["time"], prof["identity"]
@@ -842,4 +1352,4 @@ def report_lines(case_dir: str | os.PathLike, language: str = "en") -> list[str]
         lines.append(f"- {prof['installation']}{label}: " + "; ".join(bits) + _stale_text(prof, de))
     lines.append(("- Zeitbasis: NTFS, Registry und Ereignisprotokolle in UTC; FAT-Datenträger und setupapi.dev.log in der Ortszeit des schreibenden Rechners; exFAT trägt ab Vista SP1 einen UTC-Versatz; die Ortszeit eines Wechseldatenträgers gehört dem Rechner, der ihn beschrieb."
                   if de else "- Time basis: NTFS, registry and event logs in UTC; FAT volumes and setupapi.dev.log in the writing machine's local time; exFAT carries a UTC offset from Vista SP1 writers on; a removable volume's local time belongs to whichever machine wrote it."))
-    return lines
+    return lines + ([""] + zone if zone else [])

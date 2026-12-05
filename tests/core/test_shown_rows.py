@@ -115,3 +115,52 @@ def test_one_file_named_relative_or_absolute_is_one_source(tmp_path, monkeypatch
     rows = {"rows": [{"_sheet": "-", "_row": 1, "a": "1"}]}
     assert row_keys("table_table_query", {"path": "sec.csv"}, rows) == \
         row_keys("table_table_query", {"path": str(tmp_path / "sec.csv")}, rows)
+
+
+# ── the records themselves (core.ioc_pivots reads them) ──────────────────────
+
+def test_shown_records_reads_the_row_list_the_view_renders():
+    from core.shown_rows import shown_records
+    data = {"terms": [{"term": "x", "rows": 3}], "hits": [{"_row": 7, "a": 1}, {"a": 2}], "rows": [{"b": 1}]}
+    assert shown_records(data) == data["hits"]                      # the first row key, not the first list
+    assert shown_records(data, [7]) == [{"_row": 7, "a": 1}] and shown_records(data, [1]) == [{"a": 2}]
+    assert shown_records({"matches": ["@1 x", "@2 y"]}, [2]) == ["@2 y"]       # a text row by its 1-based place
+    assert shown_records({"counts": [{"path": "a"}]}) is None and shown_records({"hits": []}) == []
+    assert shown_records([{"a": 1}]) == [{"a": 1}] and shown_records("x") is None
+
+
+def test_records_of_text_reads_a_cut_text_as_its_head():
+    from agent.toolbox import _truncate
+    from core.indicators import CutRow
+    from core.shown_rows import CUT_MARK_RE, cut_marker, records_of_text
+    data = {"success": True, "terms": [{"term": "203.0.113.44", "rows": 9}],
+            "hits": [{"_row": i, "Path": f"C:\\Windows\\x{i}.exe"} for i in range(300)]}
+    whole = json.dumps(data, indent=2)
+    assert records_of_text(whole) == data["hits"]
+    cut = _truncate(whole, limit=6000)
+    assert CUT_MARK_RE.search(cut) and CUT_MARK_RE.search(cut_marker(5))
+    rows = records_of_text("[namespace auto-loaded]\nTOOL INFO:\n" + cut)
+    assert 10 < len(rows) < 300 and all(isinstance(r, dict) for r in rows[:-1]) and isinstance(rows[-1], CutRow)
+    at = whole.index('"rows": 9')                                   # the cut inside the term counts
+    assert records_of_text(whole[:at] + cut_marker(len(whole) - at) + whole[-50:]) is None
+    assert records_of_text('{"hits": [1, 2') is None and records_of_text("{not json") is None
+    assert records_of_text("line one\nline two") == ["line one", "line two"]
+    assert records_of_text("[x was read from its copy] {\"hits\": [\"a\"]}") == ["a"]
+
+
+def test_the_toolbox_hands_over_the_shown_records_whole(monkeypatch):
+    from agent import toolbox as TB
+    no_row = [f"name{i}\\.dll" for i in range(300)]
+    data = {"success": True, "hits": [{"_row": i, "Path": f"C:\\x\\{i}.exe"} for i in range(5000)],
+            "terms_with_no_row": no_row, "alternatives": {"unmatched": ["zz9"]}}
+    TB._note_shown("table_table_grep", {"path": "x.csv"}, data, [4000])
+    shown, returned, absent = TB.take_shown_records()
+    assert shown == [data["hits"][4000]] and len(returned) == 5000 and TB.take_shown_records() is None
+    assert absent == ["zz9", *no_row]                                # the payload's lists, whole
+    TB._note_shown("table_table_grep", {"path": "x.csv"}, None, text=TB._truncate(json.dumps(data, indent=2)),
+                   payload=data)
+    shown, returned, absent = TB.take_shown_records()
+    assert shown and shown == returned and len(shown) < 5000 and absent == ["zz9", *no_row]
+    monkeypatch.setattr("core.shown_rows.shown_records", lambda *a, **k: 1 / 0)
+    TB._note_shown("table_table_grep", {"path": "x.csv"}, data, [1])
+    assert TB.take_shown_records() is None                          # a failed note leaves nothing behind

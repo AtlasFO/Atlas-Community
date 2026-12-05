@@ -19,6 +19,7 @@ from core.auth_ontology import (
     EVENT_AUTH_SUCCESS,
     classify_windows_eid,
 )
+from core.input_kind import csv_dialect
 
 # Cap rows scanned per file (full Security.evtx exports are huge; fingerprints
 # still collapse duplicates — this bounds worst-case parse time).
@@ -199,10 +200,7 @@ def extract_auth_events_from_csv(
             fh.seek(0)
             if not sample.strip():
                 return []
-            try:
-                dialect = csv.Sniffer().sniff(sample[:2048], delimiters=",\t;")
-            except csv.Error:
-                dialect = csv.excel
+            dialect = csv_dialect(sample[:2048])
             rdr = csv.DictReader(fh, dialect=dialect)
             if not rdr.fieldnames:
                 return []
@@ -217,6 +215,99 @@ def extract_auth_events_from_csv(
     except OSError:
         return []
     return list(out.values())
+
+
+# The columns an account stands in and the column naming the machine that
+# logged the record (EvtxECmd maps, Chainsaw exports, MDE DeviceLogonEvents):
+# parser column names, not case data.
+_PRINCIPAL_COLS = (
+    "TargetUserName", "SubjectUserName", "UserName", "User", "Username", "AccountName",
+    "Account Name", "PayloadData1", "PayloadData2",
+)
+_LOGGING_HOST_COLS = ("Computer", "ComputerName", "DeviceName", "Hostname", "Host")
+
+
+def _short(name: str) -> str:
+    """A machine name without its domain prefix, its "$" and its DNS suffix."""
+    return str(name or "").split("\\")[-1].rstrip("$").split(".")[0].strip().casefold()
+
+
+def address_names(path: str | os.PathLike, addresses: Iterable[str], *,
+                  table_host: str = "") -> dict[str, dict[str, Any]]:
+    """The names an authentication table gives beside each address: in the
+    rows of an authentication class (_class_from_row) whose endpoint cell
+    holds the address, the name part of that cell ("NAME (address)") and
+    every account of computer-account form (auth_ontology.computer_accounts)
+    in the account columns. ``{address: {"rows": n, "names": [{"name"
+    (verbatim), "cell", "rows", "first", "last", "logging_host"}]}}``, most
+    rows first; ``logging_host`` marks a name that is the machine that
+    logged the row (its own logging-host column, else ``table_host``). The
+    csv reader reads every record of the table (a quoted field that runs
+    over lines is one record, a doubled quote in it one quote); a record
+    whose cells hold an address as a fixed string is looked at, no other is,
+    and none is skipped for a row count. Candidates for the reader, never a
+    binding."""
+    from core.auth_ontology import computer_accounts
+    addrs = [a for a in dict.fromkeys(str(x).strip() for x in addresses) if a]
+    p = os.fspath(path)
+    if not addrs or not p or not os.path.isfile(p):
+        return {}
+    exact = {a: re.compile(r"(?<![\d.])" + re.escape(a) + r"(?![\d.])") for a in addrs}
+    principal = {_norm_key(c) for c in _PRINCIPAL_COLS}
+    endpoint_keys = {_norm_key(c) for c in _ENDPOINT_COLS}
+    acc: dict[str, dict[tuple[str, str], dict[str, Any]]] = {a: {} for a in addrs}
+    rows: dict[str, int] = dict.fromkeys(addrs, 0)
+    try:
+        with open(p, newline="", encoding="utf-8", errors="replace") as fh:
+            head = fh.readline()
+            if not head.strip():
+                return {}
+            dialect = csv_dialect(head[:2048])
+            header = next(csv.reader([head.lstrip("\ufeff")], dialect))
+            reader = csv.reader(fh, dialect)
+            while True:
+                try:
+                    cells = next(reader)
+                except StopIteration:
+                    break
+                except csv.Error:
+                    continue                      # the reader starts anew at the next line
+                text = "\x1f".join(cells)
+                hits = [a for a in addrs if a in text]
+                if not hits:
+                    continue
+                row = dict(zip(header, cells))
+                if not _class_from_row(row):
+                    continue
+                endpoint = _row_get(row, _ENDPOINT_COLS)
+                when = _row_get(row, _WHEN_COLS)[:19]
+                logger = _short(_row_get(row, _LOGGING_HOST_COLS) or table_host)
+                for a in hits:
+                    if not exact[a].search(endpoint):
+                        continue
+                    rows[a] += 1
+                    found = []
+                    m = re.match(r"\s*(.*?)\s*\(\s*" + re.escape(a) + r"\s*\)", endpoint)
+                    part = (m.group(1) if m else "").strip()
+                    if part and part not in {"-", "—"} and not _IPV4_RE.fullmatch(part):
+                        found.append((part, next((k for k in row if k and _norm_key(k) in endpoint_keys
+                                                  and str(row[k] or "").strip() == endpoint), "endpoint")))
+                    for k, v in row.items():
+                        if k and _norm_key(k) in principal:
+                            found += [(n, k) for n in computer_accounts(v)]
+                    for name, cell in found:
+                        slot = acc[a].setdefault((name, cell), {"name": name, "cell": cell, "rows": 0, "first": "",
+                                                                "last": "", "logging_host": bool(logger)
+                                                                and _short(name) == logger})
+                        slot["rows"] += 1
+                        if when and (not slot["first"] or when < slot["first"]):
+                            slot["first"] = when
+                        if when and when > slot["last"]:
+                            slot["last"] = when
+    except OSError:
+        return {}
+    return {a: {"rows": rows[a], "names": sorted(acc[a].values(), key=lambda x: (-x["rows"], x["name"]))}
+            for a in addrs if rows[a]}
 
 
 def looks_like_auth_tabular(path: str | os.PathLike) -> bool:

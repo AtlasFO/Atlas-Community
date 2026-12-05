@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-i18n-page>
 <head>
 <meta charset="utf-8" />
 <title>Atlas Brain Earth</title>
@@ -1161,9 +1161,9 @@
     if (e.key === "Escape") hideDetails();
   });
 
-  // Static labels carry their key in data-i18n. The document language and the
-  // translated attributes (placeholder, title, aria-label) are set here.
-  document.documentElement.lang = AtlasI18n.getLang();
+  // Static labels carry their key in data-i18n; the translated attributes
+  // (placeholder, title, aria-label) are set here. i18n.js sets the
+  // document language (data-i18n-page).
   document.querySelectorAll("[data-i18n]").forEach(el => {
     el.textContent = tr(el.dataset.i18n);
   });

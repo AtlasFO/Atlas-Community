@@ -2,6 +2,7 @@ import pytest
 """pre_report_check's synthesize-blocker hatch in prose form, and the
 open-question blocker that names its way out."""
 import json
+from typing import ClassVar
 
 from tools.reasoning import (
     _blocker_sentences, _split_persisted_blockers, _task_disposition_for_report,
@@ -161,3 +162,34 @@ def test_a_parsed_blocker_item_names_its_call_and_is_not_read():
     s = _blocker_state({"status": "parsed", "basis_call_id": 41})
     assert s == "parsed by call 41 (no report of what it processed; not counted read)"
     assert _blocker_state({"status": "resolved", "basis_call_id": 7}) == "resolved by call 7"
+
+
+class TestTheCitationRepairLeadNamesOnlyCallsThatShowTheFinding:
+    """The lead beside the citation blocker is judged as the blocker's own
+    verdict is: a call whose rows show the finding "would support it"; a
+    call that only holds its identifiers somewhere is no lead."""
+
+    RUN = "svc_update.exe was run on CORP-WS01 at 2031-03-04 10:12"
+    FINDING: ClassVar = {"call_id": 9001, "description": RUN, "input_call_ids": [1]}
+
+    @staticmethod
+    def _grep(cid, out, **extra):
+        return {"type": "tool_call", "call_id": cid, "cmd": "<py>:table_table_grep", "success": True,
+                "truncated": False, "stdout_excerpt": out,
+                "args": '{"path": "evidence/disk/prefetch.csv", "pattern": "svc_update"}', **extra}
+
+    def test_a_later_call_that_shows_the_finding_is_named(self):
+        from tools.reasoning import _citation_repair_hint
+        calls = [self._grep(1, "name,last_run\ncalc.exe,2031-03-04 09:00\n"),
+                 self._grep(2, "name,last_run\nsvc_update.exe,2031-03-04 10:12\n", success=False),
+                 self._grep(3, "name,last_run\nsvc_update.exe,2031-03-04 10:12\n")]
+        assert _citation_repair_hint([self.FINDING], calls) == (
+            "Citation repair leads: supersedes=9001: call(s) 3 (shows svc_update.exe, 2031-03-04 10:12) "
+            "would support it.")
+
+    def test_no_evidence_call_is_said_only_when_the_judge_finds_none(self):
+        from tools.reasoning import _citation_repair_hint
+        calls = [self._grep(1, "name,last_run\ncalc.exe,2031-03-04 09:00\n"),
+                 self._grep(4, "name,last_run\nsvc_update.exe,2031-03-01 08:00\ncalc.exe,2031-03-04 10:12\n")]
+        assert _citation_repair_hint([self.FINDING], calls) == (
+            "Citation repair leads: supersedes=9001: no evidence call in the trace shows it; lower or withdraw it.")

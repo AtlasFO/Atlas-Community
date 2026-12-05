@@ -8,8 +8,10 @@ touching core.
 
 One addon ships with Atlas and doubles as a worked example:
 
-- **`plugins/timeline_builder/`** — the `@hook()` example. Observes every
-  tool call to build the case timeline.
+- **`plugins/timeline_builder/`** — the `@hook()` example. Builds the case
+  timeline from the case's tables and the rows tool calls returned, when a
+  report is assembled (`report_assembling`), and writes the curated
+  `master_timeline.tsv` once it is written (`report_finalized`).
 
 There's no shipped `@tool()` example addon today — every forensic
 integration Atlas ships (Volatility, Sleuth Kit, EZ Tools, Hayabusa, ...) is
@@ -61,7 +63,23 @@ def method(self, ...) -> dict: ...
 - Type hints on the parameters become the tool's schema — exactly like a
   plain FastMCP `@mcp.tool()` function. `self` is dropped automatically.
 - The docstring becomes the tool's MCP description unless you pass
-  `description=` explicitly.
+  `description=` explicitly: the whole docstring, whatever sections it
+  holds.
+- Describe a parameter in a `name: text` line of the docstring; the lines
+  that follow, up to a blank line, continue the text. Atlas moves that text
+  out of the description into the parameter's schema description, so the
+  model reads it once, at the parameter. A one-paragraph entry of an `Args:`
+  block is read once too. A `:param name:` line, a NumPy `Parameters` block
+  and an `Args:` entry of several paragraphs are read twice: in the
+  description and at the parameter.
+- Return the evidence records a tool found under a list (`"rows": [...]`
+  or any list of records): Atlas reads a top-level field named `note`,
+  `notes`, `hint`, `hints`, `*_note`, `*_notes`, `*_hint`, `*_hints`,
+  `message`, `warning`, `next_step` or `guidance` (names match as written,
+  lower case: `Note` and `hint_text` are data), and a field that repeats
+  the request (the tool's own argument names, `pattern`, `query`), as the
+  tool's words about its result, never as evidence, so a value only such a
+  field names is not seen in the case.
 - Stack `@output_safe` (from `core.paths`) below `@tool()` if the method
   takes an `output_dir`/`output_path`/`storage_file` argument — same
   convention as core tools:
@@ -102,6 +120,12 @@ name that is not in it, so a typo fails at import instead of never firing.
 |---|---|---|
 | `after_tool_call` | `(tool_name: str, args: dict, result)` | every MCP tool call completes |
 | `report_finalized` | `(case_dir: str, report_path: str) -> dict` | a final report has been written, by any writer |
+| `report_assembling` | `(case_dir: str) -> dict` | core is about to resolve the evidence of a report's findings |
+
+`report_assembling` is for an addon that keeps a store the report reads: bring
+it up to date here. The readiness check, the assembly and each section's
+projection all resolve evidence, so the event fires several times per report;
+do the work once per state of your inputs and return quickly otherwise.
 
 ```python
 from core.addons import REPORT_FINALIZED, Addon, hook
@@ -113,6 +137,16 @@ class MyAddon(Addon):
     def finalize(self, case_dir: str, report_path: str) -> dict:
         return {"success": True, "path": ...}   # reaches the caller's record
 ```
+
+An addon may write into the report itself (a section of its own) from a hook.
+Core keeps the hash of each report it wrote and treats a report with another
+text as edited by a person: such a report is never written again when the
+findings move, and the run's ending names it as not current. What a hook
+writes is not taken for a person's edit: core compares its reports before and
+after the hooks run and follows the change. When the findings move, the report
+is written again and `report_finalized` fires for it again, so the hook puts
+its section back. A write made outside a hook (a tool of the addon, a thread of
+its own) is not followed.
 
 Two properties matter more than the list itself:
 
@@ -176,7 +210,8 @@ Not every new integration should be an addon. The dividing line:
   Disableable per-install via `ATLAS_PLUGINS_DISABLED`, discovered
   automatically, no `server.py` change required to add or remove one.
 - **Core tool** (`tools/<name>.py`, plain `@mcp.tool()` functions on a
-  module-level `mcp = FastMCP("name")`, wired into `server.py` next to
+  module-level `mcp = ToolServer("name")` from `core.tool_server`, which
+  describes each tool by its whole docstring, wired into `server.py` next to
   `tools.plaso`/`tools.volatility`/etc.) — a permanent part of what Atlas
   is. Every investigation can call it; it isn't something an install would
   reasonably want to switch off.
@@ -191,7 +226,7 @@ If you're unsure which one you're writing: would a customer ever want to
 turn this off, or does it vary by deployment? Addon. Is it just "one more
 forensic tool Atlas knows how to run"? Core tool — skip this SDK, copy the
 shape of an existing `tools/*.py` module instead (`@mcp.tool()` decorated
-functions, no `Addon` subclass, `mcp = FastMCP("name")` mounted directly in
+functions, no `Addon` subclass, `mcp = ToolServer("name")` mounted directly in
 `server.py`).
 
 ## `addon.yaml` (optional metadata)

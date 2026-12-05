@@ -195,7 +195,12 @@ def test_a_second_job_copies_from_the_first_copy(images, tmp_path, monkeypatch):
     hive = "Users/jane.doe/NTUSER.DAT"
     first, _ = _collected(images, tmp_path, monkeypatch, [hive])
     copy = images / first["folder"] / "corp-ws01" / hive
-    copy.write_bytes(b"r" * 2_097_152)                   # the size the index lists: a current copy
+    copy.write_bytes(b"r" * 2_097_152)                   # the size the index lists
+    # The copy as registered (size and sha256): a copy rewritten since is
+    # another file and serves no request (contents_index.reusable_copy).
+    src = ci.copy_source(images, str(copy))
+    ci.record_copy(images, str(copy), src["entry_id"], src["call_id"], copy.stat().st_size,
+                   hashlib.sha256(copy.read_bytes()).hexdigest())
     monkeypatch.setenv("PATH", "/nonexistent")          # no icat: only the earlier copy can serve
     second = _start(["CORP-WS01"], [hive], "analysis/second")
     _dir, meta, _ = jobs._load_job(second["job_id"])
@@ -232,3 +237,153 @@ def test_the_worker_on_a_small_invented_image(tmp_path):
          "inode": inode, "is_dir": False, "dest": str(dest), "timeout": 60}]}), encoding="utf-8")
     assert runner.main(str(m)) == 0
     assert dest.read_text(encoding="utf-8") == "invented content for CORP-WS01"
+
+
+# ── an entry 7-Zip listed (a UDF volume's) is copied by 7-Zip ─────────────
+
+def test_an_inode_less_entry_is_copied_by_7zip_by_its_path(case, tmp_path, monkeypatch):
+    """The item of an entry without a metadata address names the folder
+    7-Zip extracts below; the worker copies it with 7-Zip, never with icat
+    or tsk_recover given no inode, and fails an item 7-Zip wrote nothing for."""
+    from tests.core.test_artifact_kind_and_obligations import optical_volume
+    from tests.core.test_contents_index import SLT, _optical_run
+    img = _image(case, "corp-disc01.iso", optical_volume((b"BEA01", b"NSR03", b"TEA01")))
+    _plan(case, [img])
+    monkeypatch.setattr(ci, "_run", _optical_run([], SLT))
+    ci.build(case)
+    r = _start(["corp-disc01.iso"], ["Reports/", "autorun.inf"])
+    assert r["success"] is True and r["items"] == 2
+    items = {i["path"]: i for i in _manifest(r)["items"]}
+    folder = case / r["folder"] / "corp-disc01"
+    for path in ("Reports", "autorun.inf"):
+        assert items[path]["inode"] == "" and items[path]["base"] == str(folder)
+        assert items[path]["dest"] == str(folder / path) and items[path]["device"] == img
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "argv.jsonl"
+    (bin_dir / "7z").write_text(
+        "#!/usr/bin/env python3\nimport json, os, sys\nargs = sys.argv[1:]\n"
+        f"open({str(log)!r}, 'a').write(json.dumps([args, os.environ.get('TZ')]) + '\\n')\n"
+        "base = next(a[2:] for a in args if a.startswith('-o'))\npath = args[-1]\n"
+        "if 'missing' in path:\n    sys.exit(0)\n"
+        "t = os.path.join(base, path)\n"
+        "if '.' not in os.path.basename(path):\n"
+        "    os.makedirs(t, exist_ok=True)\n"
+        "    for n in ('a.docx', 'b.docx'):\n        open(os.path.join(t, n), 'w').write(n)\n"
+        "else:\n    os.makedirs(os.path.dirname(t), exist_ok=True)\n    open(t, 'w').write('udf ' + path)\n",
+        encoding="utf-8")
+    (bin_dir / "7z").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    out = tmp_path / "out"
+    work = [dict(items["autorun.inf"]), dict(items["Reports"]),
+            {**items["autorun.inf"], "entry_id": 99, "path": "missing.txt", "dest": str(out / "missing.txt"),
+             "base": str(out)}]
+    m = tmp_path / "m.json"
+    m.write_text(json.dumps({"items": work, "result": str(tmp_path / "m.result.json")}), encoding="utf-8")
+    assert runner.main(str(m)) == 1
+    done = {d["entry_id"]: d for d in json.loads((tmp_path / "m.result.json").read_text())["items"]}
+    copy = folder / "autorun.inf"
+    assert copy.read_text() == "udf autorun.inf"
+    assert done[items["autorun.inf"]["entry_id"]]["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
+    assert done[items["Reports"]["entry_id"]]["ok"] is True and done[items["Reports"]["entry_id"]]["files"] == 2
+    assert done[99]["ok"] is False and "nothing" in done[99]["error"]
+    argv = [json.loads(line) for line in log.read_text().splitlines()]
+    assert argv[0] == [["x", "-y", "-bd", "-spd", "-tUdf", f"-o{folder}", "--", img, "autorun.inf"], "UTC"]
+
+
+def _fake_7z(tmp_path, monkeypatch, body: str) -> None:
+    """A ``7z`` on PATH whose copy run is ``body`` (python; ``base`` is the
+    -o folder, ``path`` the entry's path)."""
+    bin_dir = tmp_path / "bin7z"
+    bin_dir.mkdir()
+    (bin_dir / "7z").write_text(
+        "#!/usr/bin/env python3\nimport os, sys, time\nargs = sys.argv[1:]\n"
+        "base = next(a[2:] for a in args if a.startswith('-o'))\npath = args[-1]\n"
+        "def write(rel, data):\n    t = os.path.join(base, rel)\n    os.makedirs(os.path.dirname(t), exist_ok=True)\n"
+        "    open(t, 'w').write(data)\n" + body, encoding="utf-8")
+    (bin_dir / "7z").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+
+def _run_items(tmp_path, items: list[dict]) -> dict:
+    m = tmp_path / "m7.json"
+    m.write_text(json.dumps({"items": items, "result": str(tmp_path / "m7.result.json")}), encoding="utf-8")
+    runner.main(str(m))
+    return {d["entry_id"]: d for d in json.loads((tmp_path / "m7.result.json").read_text())["items"]}
+
+
+def test_a_name_with_a_parent_part_is_no_item_and_no_dest_outside_its_folder_is_touched(case, tmp_path,
+                                                                                         monkeypatch):
+    """A listed name with ".." parts, pulled in by a pattern, is reported
+    unmatched with the reason and gets no item. The worker itself refuses
+    an item whose dest is not below its image's folder, with or without a
+    metadata address, before 7-Zip or icat runs and whatever the exit would
+    be: the file there stays and nothing is created."""
+    from tests.core.test_artifact_kind_and_obligations import optical_volume
+    from tests.core.test_contents_index import _optical_run
+    crafted = "a/../../../../CASE.md"
+    img = _image(case, "corp-disc01.iso", optical_volume((b"BEA01", b"NSR03", b"TEA01")))
+    _plan(case, [img])
+    listing = (f"--\nPath = {{image}}\n{{errors}}\n----------\nPath = a\nFolder = +\n\nPath = {crafted}\nFolder = -\n"
+               "Size = 9\n\nPath = README.md\nFolder = -\nSize = 4\n")
+    monkeypatch.setattr(ci, "_run", _optical_run([], listing))
+    ci.build(case)
+    r = _start(["corp-disc01.iso"], ["*.md"])
+    assert r["success"] is True and [i["path"] for i in _manifest(r)["items"]] == ["README.md"]
+    assert r["unmatched"] == [f"evidence/disk/corp-disc01.iso: {crafted}: not copied, {ci.PARENT_PART}"]
+    only = _start(["corp-disc01.iso"], [crafted])
+    assert only["success"] is False and ci.PARENT_PART in only["unmatched"][0]
+    brief = tmp_path / "CASE.md"
+    base = tmp_path / "out" / "batch" / "corp-disc01"
+    rc = tmp_path / "rc.txt"
+    # 7-Zip drops the ".." parts of what it writes: the file lands inside base.
+    _fake_7z(tmp_path, monkeypatch, f"write('a/CASE.md', 'disc file')\nsys.exit(int(open({str(rc)!r}).read()))\n")
+    for code in ("0", "2"):
+        rc.write_text(code, encoding="utf-8")
+        brief.write_text("the case brief", encoding="utf-8")
+        item = {"entry_id": 7, "image": "corp-disc01.iso", "path": crafted, "inode": "", "is_dir": 0, "size": 14,
+                "device": img, "base": str(base), "dest": str(base / crafted), "timeout": 20}
+        done = _run_items(tmp_path, [item, {**item, "entry_id": 8, "inode": "41-128-1"}])
+        assert [d["ok"] for d in done.values()] == [False, False] and "outside the image's folder" in done[7]["error"]
+        assert brief.read_text(encoding="utf-8") == "the case brief" and not base.exists()
+        assert not list(tmp_path.glob("CASE.md.*"))
+
+
+def test_the_worker_keeps_a_copy_on_an_error_of_the_volume_and_no_part_of_a_file(tmp_path, monkeypatch):
+    """Exit code 2 with an error 7-Zip names for the volume as a whole: a
+    file at its listed size and a folder stand, with the error as a note;
+    a short file, a file 7-Zip names an error for and what a run past its
+    deadline left are removed and reported failed. A file already at the
+    dest is never taken for the copy."""
+    base = tmp_path / "out" / "corp-disc01"
+    _fake_7z(tmp_path, monkeypatch,
+             "if 'slow' in path:\n    write(path, 'par')\n    time.sleep(30)\n"
+             "if path == 'Logs':\n    write('Logs/a.evtx', 'aaaa')\n    write('Logs/b.evtx', 'bb')\n"
+             "elif 'none' not in path:\n    write(path, 'short' if 'short' in path else 'twelve bytes')\n"
+             "sys.stderr.write('\\nERRORS:\\nHeaders Error\\n\\n')\n"
+             "if 'bad' in path:\n    sys.stderr.write('ERROR: Data Error : ' + path + '\\n')\n"
+             "    print('Sub items Errors: 1')\n"
+             "sys.exit(2)\n")
+
+    def item(n: int, path: str, **kw) -> dict:
+        return {"entry_id": n, "image": "corp-disc01.iso", "path": path, "inode": "", "is_dir": 0, "size": 12,
+                "device": "/dev/null", "base": str(base), "dest": str(base / path), "timeout": 20, **kw}
+    (base / "Logs").mkdir(parents=True)
+    (base / "Logs" / "none.evtx").write_text("twelve bytes", encoding="utf-8")      # left by an earlier run
+    done = _run_items(tmp_path, [item(1, "Logs/ok.evtx"), item(2, "Logs/short.evtx"), item(3, "Logs/bad.evtx"),
+                                 item(4, "Logs/none.evtx"), item(5, "Logs/slow.evtx", timeout=1),
+                                 item(6, "Logs", is_dir=1, size=None)])
+    assert done[1]["ok"] is True and done[1]["note"] == "7-Zip reported on the volume: Headers Error"
+    assert done[1]["sha256"] == hashlib.sha256(b"twelve bytes").hexdigest()
+    assert done[6]["ok"] is True and done[6]["note"] == done[1]["note"] and done[6]["files"] >= 2
+    assert [done[n]["ok"] for n in (2, 3, 4, 5)] == [False] * 4
+    assert "Headers Error" in done[2]["error"] and "ERROR: Data Error : Logs/bad.evtx" in done[3]["error"]
+    assert "did not finish within 1 s" in done[5]["error"]
+    for name in ("short", "bad", "none", "slow"):
+        assert not (base / "Logs" / f"{name}.evtx").exists()
+    # The collect names the copies that stand on such an error.
+    meta = {"params": {"manifest": str(tmp_path / "m7.json"), "output_dir": str(tmp_path / "out")}}
+    summary = jobs._image_extract_summary(meta, record=False)
+    assert summary["copied"] == 2 and len(summary["failures"]) == 4
+    assert summary["copied_with"] == ["corp-disc01.iso::Logs/ok.evtx: 7-Zip reported on the volume: Headers Error",
+                                      "corp-disc01.iso::Logs: 7-Zip reported on the volume: Headers Error"]

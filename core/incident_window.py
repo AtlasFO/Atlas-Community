@@ -16,10 +16,21 @@ _STRONG = ("LIKELY", "CONFIRMED")
 # A stated moment: an ISO-like date with a time (the forms the anchors use).
 # To the second it may carry any offset; to the minute only the zones the
 # index parser reads there ("09:00-10:30" is a span, its end not read).
+# Prose joins the two in more ways ("on 2031-03-04 at 11:40:00", "2031-03-04,
+# 11:40", "am 2031-03-04 um 11:40", "on 2031-03-04 (11:40 and 11:42)"): the
+# closed join set of English and German that its twin,
+# core.answer_values._DATE_THEN_TIME_RE, reads, less the empty join, a comma
+# allowed before "at"/"um". A time with no date right before it is not read
+# ("(11:40 and 11:42)" yields 11:40).
 from core.evidence_index import MINUTE_ZONE as _MINUTE_ZONE  # noqa: E402
 
-_TIME_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
-                      r"|(?![:\d])" + _MINUTE_ZONE + ")")
+_TIME_RE = re.compile(r"\b(?P<d>\d{4}-\d{2}-\d{2})(?:T|\s*(?:,?\s*(?i:at|um)|,|\(|/)\s*|\s+)(?P<t>\d{2}:\d{2}"
+                      r"(?::\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|(?![:\d])" + _MINUTE_ZONE + "))")
+
+
+def _moment(m: re.Match) -> str:
+    """A _TIME_RE match normalised, its join read as a space."""
+    return _iso(m["d"] + " " + m["t"])
 
 
 def window_notes_on() -> bool:
@@ -43,7 +54,139 @@ def _iso(text: str) -> str:
 def leading_time(statement: str) -> str:
     """The first moment a statement states, normalised; "" for none."""
     m = _TIME_RE.search(str(statement or ""))
-    return _iso(m.group(0)) if m else ""
+    return _moment(m) if m else ""
+
+
+def stated_times(statement: str) -> list[str]:
+    """Every moment a statement states, normalised, in its order."""
+    return [t for t in (_moment(m) for m in _TIME_RE.finditer(str(statement or ""))) if t]
+
+
+# Moments as the spans they stand for, and periods, for a statement held to
+# a window read (tools._gates.universal_from_truncated.window_backs) and to
+# a gap's rows (core.work_order.gap_state). A closed grammar beside
+# stated_times, which stays as it is: a clock with the date before it (the
+# joins _TIME_RE reads), or a bare clock that takes the date of the moment
+# or the bare date before it, else ``day``. A minus offset is read only on
+# an ISO "T" moment to the second ("10:00-11:30" is a span). UTC and GMT are
+# read; a clock followed by another named zone (2 to 4 capitals ending in T
+# or Z: CET, CEST, MESZ) or by "local" is not read: its UTC moment is not
+# known.
+_SPAN_RE = re.compile(
+    r"(?:\b(?P<d>\d{4}-\d{2}-\d{2})(?:T|\s*(?:,?\s*(?i:at|um)|,|\(|/)\s*|\s+))?"
+    r"(?<![\d:.])(?P<t>\d{1,2}:\d{2})(?P<s>:\d{2}(?:\.\d+)?)?"
+    r"(?P<z>Z|\+\d{2}:?\d{2}(?![:\d])|(?<=T\d\d:\d\d:\d\d)-\d{2}:?\d{2}(?![:\d]))?(?![:\d])"
+    r"(?:\s*\(?\s*(?:UTC|GMT)\b(?![+-]\d)\)?)?")
+_BARE_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_ZONE_AFTER_RE = re.compile(r"\s*\(?\s*(?:(?!GMT\b)[A-Z]{1,3}[TZ]\b|(?:UTC|GMT)[+-]\d|(?i:local|lokal\w*|ortszeit)\b)")
+# Two moments joined as one period: "between A and B", "from A to B",
+# "A to B", "A - B", "A bis B", "zwischen A und B", "von A bis B".
+_RANGE_MID_RE = re.compile(r"(?i)\s*(?:(?P<and>and|und)|to|until|till|through|thru|bis|-|\u2013|\u2014)\s*")
+_RANGE_OPEN_RE = re.compile(r"(?i)\b(?P<w>between|zwischen|from|von|vom)\s+$")
+
+
+def moment_spans(text: str, day: str = "") -> list[tuple[str, str, int, int]]:
+    """Each moment ``text`` states as the span it stands for, (lo, hi,
+    start, end) with lo and hi as "YYYY-MM-DD HH:MM:SS[.ffffff]" in UTC and
+    start, end its offsets: a moment to the second is that second
+    ([t, t.999999], as a row's moment is cut to the second), one to the
+    minute that minute ([t:00, t:59.999999]). ``day``: the date a bare clock
+    with no date before it takes; none, and it is not read."""
+    text = str(text or "")
+    dates = [(m.start(), m.group(0)) for m in _BARE_DATE_RE.finditer(text)]
+    out: list[tuple[str, str, int, int]] = []
+    carry, di = str(day or "")[:10], 0
+    for m in _SPAN_RE.finditer(text):
+        while di < len(dates) and dates[di][0] < m.start():
+            carry, di = dates[di][1], di + 1
+        if m["d"]:
+            carry = m["d"]
+        if not carry or _ZONE_AFTER_RE.match(text, m.end()):
+            continue
+        iso = _iso(f"{carry} {m['t']}{m['s'] or ''}{m['z'] or ''}")[:19]
+        if len(iso) < 19:
+            continue
+        hi = iso + ".999999" if m["s"] else iso[:17] + "59.999999"
+        out.append((iso, hi, m.start(), m.end()))
+    return out
+
+
+def stated_periods(text: str, day: str = "") -> list[tuple[str, str, int, int]]:
+    """Each period ``text`` states, (lo, hi, start, end): two moments
+    (moment_spans) joined by the range grammar above, from the start of the
+    first's span to the end of the second's, the offsets from its opening
+    word. A period that ends before it starts (a bare clock past midnight
+    on the carried date) is none."""
+    text = str(text or "")
+    spans = moment_spans(text, day)
+    out: list[tuple[str, str, int, int]] = []
+    i = 0
+    while i + 1 < len(spans):
+        a, b = spans[i], spans[i + 1]
+        mid = _RANGE_MID_RE.fullmatch(text, a[3], b[2])
+        opener = _RANGE_OPEN_RE.search(text, 0, a[2])
+        if mid and (not mid["and"] or (opener and opener["w"].lower() in ("between", "zwischen"))) \
+                and a[0] <= b[1]:
+            out.append((a[0], b[1], opener.start() if opener else a[2], b[3]))
+            i += 2
+        else:
+            i += 1
+    return out
+
+
+# The typed times of a finding's rows: attacker_from as the model typed it,
+# first_seen and last_seen as indicators set them (checked against the
+# cited outputs, or the first and last sighting of the value in them).
+_ROW_TIMES = ("attacker_from", "first_seen", "last_seen")
+
+
+def _findings(graph: dict[str, Any]):
+    """(node, hosts) of every current claim and conclusion, any confidence:
+    its hosts are core.claim_graph.belief_hosts (its own host, the one host
+    a cited call read, a conclusion's bases') and its host rows' values;
+    empty for a finding about no one host."""
+    from core.claim_graph import belief_hosts, is_current_belief
+    for n in (graph.get("nodes") or {}).values():
+        if not isinstance(n, dict) or n.get("kind") not in ("claim", "conclusion") or not is_current_belief(n):
+            continue
+        hosts = set(belief_hosts(n, graph))
+        hosts |= {str(r.get("value") or "").strip().casefold() for r in n.get("indicators") or []
+                  if isinstance(r, dict) and r.get("type") == "host" and str(r.get("value") or "").strip()}
+        yield n, hosts
+
+
+def finding_moments(graph: dict[str, Any]) -> dict[str, list[str]]:
+    """{host: [moment, ...]} the current findings name, "" for those about no
+    one host, each list sorted and without repeats: every time a statement
+    states (stated_times) and the typed times of its rows (_ROW_TIMES), so
+    a statement whose time the pattern cannot read is still anchored by its
+    rows. What the timeline store ranks a table's events by. A sightings
+    bound of a broad query is such a time too: it anchors at the first or
+    last row of the value in what the finding cites."""
+    out: dict[str, set[str]] = {}
+    for n, hosts in _findings(graph):
+        times = set(stated_times(str(n.get("statement") or "")))
+        times |= {t for r in n.get("indicators") or [] if isinstance(r, dict)
+                  for t in (_iso(r.get(k) or "") for k in _ROW_TIMES) if t}
+        if times:
+            for h in hosts or {""}:
+                out.setdefault(h, set()).update(times)
+    return {h: sorted(v) for h, v in out.items()}
+
+
+def finding_starts(graph: dict[str, Any]) -> dict[str, str]:
+    """{host: the earliest leading time of the current findings naming it},
+    "" for those naming no host: where the curated timeline's window opens
+    on a host with no start of its own (plugins.timeline_builder.seed
+    .window_start). The leading time only: a later stated time is often a
+    reference ("created in 2019, used at ...") that would open it early."""
+    out: dict[str, str] = {}
+    for n, hosts in _findings(graph):
+        lead = leading_time(str(n.get("statement") or ""))
+        for h in (hosts or {""}) if lead else ():
+            if h not in out or lead < out[h]:
+                out[h] = lead
+    return out
 
 
 def trace_mark() -> int:
@@ -168,6 +311,25 @@ def window_in_frame(window: dict[str, Any], frame: str) -> dict[str, Any]:
     if frame != "incident" and not (w.get("estate") or w.get("hosts") or w.get("accounts")):
         w["unanchored"] = []
     return w
+
+
+# The words of a model-read text that depend on the frame. In the incident
+# frame the brief names a victim: there is an intrusion, an attacker, and
+# what the brief calls benign is the organisation's. Outside it no intrusion
+# is presumed, and what the brief calls benign is its owner's, whoever that
+# is (the brief sides it with nobody). One table, read by every frontier
+# text (core.frontier_prompts, IncidentMap.note_text, the synthesis item).
+_FRAME_WORDS = {
+    True: {"intrusion": "the intrusion", "attacker": "the attacker", "owners": "the organisation's",
+           "map": "incident map"},
+    False: {"intrusion": "an intrusion", "attacker": "an attacker", "owners": "the owner's", "map": "case map"},
+}
+
+
+def frame_words(frame: str) -> dict[str, str]:
+    """The frame's words for a model-read text: the incident frame's, or one
+    wording for every other frame."""
+    return _FRAME_WORDS[frame == "incident"]
 
 
 def _host_start(window: dict[str, Any], host: str) -> Optional[tuple[str, str]]:

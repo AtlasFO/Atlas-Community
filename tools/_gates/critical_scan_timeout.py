@@ -36,16 +36,25 @@ _ALT_AUTH_TOOL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# An .evtx path as a call names it: first a single-quoted word (an argument
+# core.executor.command_line quoted, a space or a quote in its folder; a quote
+# inside is written '"'"'), read back whole, so a spaced folder is never cut to
+# a tail another host's same-named file shares; then a bare word. The quoted
+# word is a path from its first character (a root, a drive): a quoted command
+# string that ends in a path (`sh -c 'EvtxECmd -f <x>.evtx'`) is no path, and
+# the bare forms read the path inside it.
 _PATH_RE = re.compile(
-    r"(/[^\s\"']+\.evtx)|((?:[A-Za-z]:)?[^\s\"']+\.evtx)",
+    r"('(?=[/\\]|[A-Za-z]:)(?:[^']|'\"'\"')*\.evtx')|(/[^\s\"']+\.evtx)|((?:[A-Za-z]:)?[^\s\"']+\.evtx)",
     re.IGNORECASE,
 )
 
-# Directory-style args: EvtxECmd -d, chainsaw/hayabusa input dirs.
+# Directory-style args: EvtxECmd -d, chainsaw/hayabusa input dirs. The value
+# is a single-quoted word (an argument core.executor.command_line quoted: a
+# space, a parenthesis, a '#' in the folder name) before a bare run.
 _DIR_FLAG_RE = re.compile(
     r"(?:(?:^|[\s\"'])(?:-d|--directory|--evtx-dir|-f)\s+|"
     r"(?:evtx_dir|evtx_path|input)=)"
-    r"([^\s\"']+)",
+    r"('(?:[^']|'\"'\"')*'|[^\s\"']+)",
     re.IGNORECASE,
 )
 
@@ -59,22 +68,39 @@ def _cmd_blob(entry: dict) -> str:
 
 
 def _evtx_path_key(cmd: str) -> str:
-    m = _PATH_RE.search(cmd or "")
-    if not m:
-        return ""
-    return os.path.normpath(m.group(0))
+    return next(iter(_all_evtx_paths(cmd)), "")
 
 
 def _all_evtx_paths(cmd: str) -> list[str]:
-    return [os.path.normpath(m.group(0)) for m in _PATH_RE.finditer(cmd or "")]
+    """The .evtx paths a line names. A quoted word that is an interpreter's
+    inline code (core.provenance.inline_code_at: `sh -c '/opt/x -f <y>.evtx'`
+    starts as a path does) is a line of its own, read for the paths in it."""
+    # A command string behind a program that is no interpreter
+    # (a remote shell's operand) which starts with an absolute path and ends
+    # in the .evtx is keyed whole; read it as code when such a writer appears.
+    from core.executor import command_words
+    from core.provenance import inline_code_at
+    cmd, found = cmd or "", []
+    for m in _PATH_RE.finditer(cmd):
+        if not m.group(1):
+            found.append(os.path.normpath(m.group(0)))
+            continue
+        before = command_words(cmd[:m.start()])
+        if inline_code_at(before + [""], len(before)):
+            found += _all_evtx_paths(m.group(1)[1:])
+        else:
+            found.append(os.path.normpath(command_words(m.group(1))[0]))
+    return found
 
 
 def _clearing_prefixes(cmd: str) -> set[str]:
     """Directory paths from a successful alt auth tool that cover child .evtx."""
     prefixes: set[str] = set()
     blob = cmd or ""
+    from core.executor import command_words
     for m in _DIR_FLAG_RE.finditer(blob):
-        raw = m.group(1).rstrip("/\\")
+        words = command_words(m.group(1))
+        raw = (words[0] if len(words) == 1 else m.group(1)).rstrip("/\\")
         if raw.lower().endswith(".evtx"):
             # -f file.evtx — parent dir still covers siblings; keep file's parent
             prefixes.add(os.path.normpath(os.path.dirname(raw) or raw))

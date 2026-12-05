@@ -34,24 +34,14 @@ import re
 from pathlib import Path
 from typing import Any
 
+from agent.toolbox import result_object as _parse
+from core.json_text import halved, unslashed
+
 # Map entity kind to a finding's typed-row side and type. Sides follow the
 # record path's vocabulary; "benign" is the owner's own (victim) side.
 _SIDE = {"attacker": "attacker", "benign": "victim", "unknown": "undetermined"}
 _TIER = {"confirmed": "CONFIRMED", "likely": "LIKELY", "possible": "SUSPECTED"}
 _RECORD = "misc.record_finding"
-
-
-def _parse(result: str) -> dict[str, Any]:
-    """The JSON object a rendered tool result carries ({} when none)."""
-    s = str(result or "")
-    a, b = s.find("{"), s.rfind("}")
-    if a < 0 or b <= a:
-        return {}
-    try:
-        d = json.loads(s[a:b + 1])
-        return d if isinstance(d, dict) else {}
-    except ValueError:
-        return {}
 
 
 def _row_type(kind: str, value: str) -> str:
@@ -93,9 +83,10 @@ _ANNOTATION_RE = re.compile(r'^\s*(?:\[.*\]\s*$|"?(?:notes?|hints?|repair_hint|g
 
 
 def _norm(text: str) -> str:
-    """Folded, with JSON's escaped backslash read as one: the rendered view
-    is JSON text, the saved row its values."""
-    return _fold(str(text or "")).replace("\\\\", "\\")
+    """Folded, one JSON escaping level read off (core.json_text.halved: a
+    quote's escaping backslash dropped, each pair as one): the rendered view
+    is JSON text, the saved row its values, a model's copy of either."""
+    return halved(_fold(str(text or "")))
 
 
 _COMMON_KEY = '"same_in_every_returned_row"'
@@ -129,6 +120,14 @@ def _common_cells(shown: str) -> list[str]:
     return [str(v).rstrip("\u2026") for v in body.values() if str(v).strip()] if isinstance(body, dict) else []
 
 
+def _cell_quoted(value: str, quote: str) -> bool:
+    """A decoded cell value inside a model's copy, both read one JSON level
+    down or both as written: a value ending in a backslash, cut from its
+    closing quote, keeps the backslash that the halved reading takes from a
+    decoded copy before that quote."""
+    return _norm(value) in _norm(quote) or _fold(value) in _fold(quote)
+
+
 def _shown_evidence(text: str) -> str:
     """The shown result without the lines Atlas added to it."""
     return "\n".join(line for line in str(text or "").splitlines() if not _ANNOTATION_RE.match(line))
@@ -138,8 +137,9 @@ def _cells(quote: str) -> list[str]:
     """The cell values of a quoted line of a rendered table view, as the
     saved row holds them: split at the column separator, the view's row
     marker dropped, the view's own renderings left out (its normalised
-    time, the "-" of an empty cell), a clipped cell by its longest piece."""
-    text = str(quote or "").strip().strip(",").strip('"').replace("\\\\", "\\")
+    time, the "-" of an empty cell), a clipped cell by its longest piece.
+    Escapes stay as copied: the map reads each cell in its forms."""
+    text = str(quote or "").strip().strip(",").strip('"')
     parts = [p.strip() for p in re.split(r"\s*\|\s*", text) if p.strip()]
     if parts:
         parts[0] = re.sub(r"^#\d+\s*", "", parts[0]).strip()
@@ -282,21 +282,14 @@ def _pieces(quote: str) -> tuple[str, list[str]]:
     return (m.group(1) if m else ""), [p for p in out if p and p != "-"]
 
 
-def _unslashed(text: str) -> str:
-    """A text with each run of backslashes read as one and the backslash
-    before a quote dropped: the forms escaping gives one text (a model that
-    copies the escaped result into its JSON arguments halves each run)."""
-    return re.sub(r'\\(?=")', "", re.sub(r"\\{2,}", lambda m: "\\", str(text or "")))
-
-
 def _held(piece: str, line: str) -> bool:
     """A quote's piece is in a view line in any form the model was shown
     the line: decoded (the item's digest) or JSON-escaped (the round's
     result text: a backslash doubled, a quote escaped), however many
     backslashes its copy kept; case and whitespace folded."""
-    p = _fold(_unslashed(piece))
-    return bool(p) and (p in _fold(_unslashed(line))
-                        or p in _fold(_unslashed(json.dumps(line, ensure_ascii=False)[1:-1])))
+    p = _fold(unslashed(piece))
+    return bool(p) and (p in _fold(unslashed(line))
+                        or p in _fold(unslashed(json.dumps(line, ensure_ascii=False)[1:-1])))
 
 
 def _view_header(shown: str) -> str:
@@ -400,7 +393,7 @@ def _quote_times(quote: str) -> tuple[list[str], list[str]]:
     """(the view-rendered times, the other cells) of a quoted rendered row,
     its "#n" marker dropped: the times _cells leaves out, for the row lookup
     by time (IncidentMap.row_ref_for_time)."""
-    text = str(quote or "").strip().strip(",").strip('"').replace("\\\\", "\\")
+    text = str(quote or "").strip().strip(",").strip('"')
     parts = [p.strip() for p in re.split(r"\s*\|\s*", text) if p.strip()]
     if parts:
         parts[0] = re.sub(r"^#\d+\s*", "", parts[0]).strip()
@@ -431,6 +424,46 @@ def _anchor_problems(anchor: dict[str, Any]) -> list[str]:
     if not ev.get("time") and not anchor.get("attacker_from"):
         out.append("needs a time: the event's time or attacker_from")
     return out
+
+
+def takeover_reply(m, case_dir: str, labels: Any, anchored: str = "") -> str:
+    """The send-back for attacker labels on a host or account the brief
+    states benign with no attacker_from that is a time ("" when there is
+    none). Without that time nothing tells the user's own activity from the
+    attacker's: the window types such an account as the attacker's whole
+    and opens such a host at the estate start, or in a frame other than
+    the incident's states no window for it (core.incident_window); a time
+    stated only in the label's why is not read. ``anchored`` is the host
+    whose start a strong arrival of this pass states: its own host label
+    is passed over, the window has that start. No time is offered: the
+    earliest time a basis quotes is as often the owner's contrast row as
+    the attacker's first. Only what the brief states: a value only a
+    belief holds benign is the label conflict's followup."""
+    from core.incident_map import _iso
+    from core.incident_window import frame_words
+    from core.indicators import frame_for
+    named = []
+    for lab in labels if isinstance(labels, list) else []:
+        if not isinstance(lab, dict) or lab.get("label") != "attacker" or _iso(str(lab.get("attacker_from") or "")):
+            continue
+        ref = lab.get("ref") if isinstance(lab.get("ref"), dict) else {}
+        kind, value = str(ref.get("kind") or ""), " ".join(str(ref.get("value") or "").split())
+        if (kind not in ("host", "account") or not value
+                or (kind == "host" and anchored
+                    and (m.case_host(value) or value).casefold() == (m.case_host(anchored) or anchored).casefold())
+                or m.brief_label(kind, value, str(ref.get("host") or "")) != "benign"):
+            continue
+        named.append(f"{kind} {value}")
+    named = list(dict.fromkeys(named))
+    if not named:
+        return ""
+    own = frame_words(frame_for(case_dir))["owners"]
+    one = len(named) == 1
+    return (f"refused: the brief states {'; '.join(named)} as {own}, and this submit labels {'it' if one else 'each'} "
+            "attacker with no attacker_from written as a time (YYYY-MM-DD HH:MM:SS). Without it nothing tells "
+            f"{own} activity from the attacker's; a time written in why is not read. Resubmit the whole submit with "
+            f"attacker_from on {'that label' if one else 'each of these labels'}: the time of the first row that "
+            "shows the attacker acting with it. Nothing of this submit was recorded.")
 
 
 # The gate a finding is sent back by when its bears_on names a question id and
@@ -473,6 +506,7 @@ class SubmitApplier:
         self.take_arrival = False
         self.arrival_asked = False
         self.confidence_asked = False
+        self.takeover_asked = False                   # a brief-benign host or account labelled attacker, no time
         self.arrival_owed = ""                         # an arrival held for a bad anchor field, what is wrong
         self.pending: list[dict[str, Any]] = []        # findings refused once, waiting for their repair
         self.recorded: list[dict[str, Any]] = []       # recorded findings: claim, entity keys, basis calls, sides
@@ -486,6 +520,7 @@ class SubmitApplier:
         # nothing of it reaches the map, the claim or run.submit), with the dict itself so its id stays its own.
         self._holds: dict[int, tuple[dict, dict[str, str]]] = {}
         self._event_claim = ""                         # the claim _put_event labelled its event from
+        self.part_note = ""                            # _serve_parts: the part that took a finding off its named host
         self.out: dict[str, Any] = {"findings": 0, "labels": 0, "events": 0, "observations": 0, "items": 0,
                                     "proposals": 0, "claims": [], "refused": [], "dropped": [], "notes": []}
         ref = item.get("source_ref") or {}
@@ -563,7 +598,7 @@ class SubmitApplier:
                     pieces = [_norm(x) for x in re.split(r"\s*\|\s*", max(_CLIP_RE.split(quote), key=len))
                               if len(x.strip()) >= 4]
                     cells = [v for v in _common_cells(raw_shown)
-                             if _norm(v) in _norm(quote) or any(pc in _norm(v) for pc in pieces)]
+                             if _cell_quoted(v, quote) or any(pc in _norm(v) for pc in pieces)]
                     # the same floor as a row's cells: enough to name a row
                     cells = cells if len(cells) >= 2 or any(len(c) >= 4 for c in cells) else []
                     q, quote = "", common_line.strip().rstrip(",")
@@ -856,8 +891,8 @@ class SubmitApplier:
         if ref and not exact:
             # A row the record names by its place, not its id: its line must
             # show what the saved row holds.
-            text = _fold(_unslashed(self.m.row_text(ref) or ""))
-            ref = ref if any(len(o) >= 4 and _fold(_unslashed(o)) in text for o in _quote_times(line)[1]) else ""
+            text = _fold(unslashed(self.m.row_text(ref) or ""))
+            ref = ref if any(len(o) >= 4 and _fold(unslashed(o)) in text for o in _quote_times(line)[1]) else ""
         if not ref:
             return None                       # the record does not vouch for the row: the saved side decides
         self._via = "marker" if marked else "line"
@@ -959,6 +994,26 @@ class SubmitApplier:
             return ("refused: arrival is required. Resubmit with arrival: the anchor (the inbound event or the "
                     "time the attacker first acted here, with its basis), or examined with the calls that found "
                     "none. Nothing of this submit was recorded.")
+        if not final and not self.takeover_asked and self.m is not None:
+            # When the attacker took over what the brief states as the user's
+            # decides the window: never assumed, sent back once and taken as
+            # resent. A final submit is taken as it is (its repair round could
+            # end with no submit and lose the whole item). A host pass whose
+            # arrival anchors its host (this submit's, or one recorded) has
+            # that host's start. Limit: an arrival whose finding the gates
+            # then refuse leaves the host unanchored, its label untimed.
+            try:
+                from core.incident_map import _STRONG
+                arrival = self._arrival_finding(args.get("arrival"))
+                anchored = str((self.item.get("source_ref") or {}).get("host") or "") if (
+                    arrival and _TIER[arrival[0]["confidence"]] in _STRONG) or any(
+                    r["arrival"] and _TIER.get(r["tier"]) in _STRONG for r in self.recorded) else ""
+                asked = takeover_reply(self.m, self.case, args.get("labels"), anchored)
+            except Exception:  # noqa: BLE001 - a map that cannot be read never fails the submit
+                asked = ""
+            if asked:
+                self.takeover_asked = True
+                return asked
         anchor = (args.get("arrival") or {}).get("anchor") if isinstance(args.get("arrival"), dict) else None
         held = ""
         if waiting_arrival and isinstance(anchor, dict) and not self.confidence_asked and not final:
@@ -1176,6 +1231,7 @@ class SubmitApplier:
                 if not gate:
                     # A finding the record path folds as a duplicate adds no
                     # state; only a new one counts.
+                    self.part_note = ""
                     if claim and entry["serves_parts"]:
                         refused = self._serve_parts(claim, entry["serves_parts"])
                         if refused:
@@ -1196,6 +1252,10 @@ class SubmitApplier:
                                               "attacker": {k for k, r in zip(keys, rows) if r["side"] == "attacker"},
                                               "arrival": bool(entry["finding"].get("_arrival"))})
                         note = self._link(claim)
+                        if self.part_note:
+                            # Said in the reply and kept in the item's record, as an observation's reason is.
+                            self.out["notes"].append(f"finding {i + 1} was recorded as {claim}; {self.part_note}")
+                            replies.append(self.out["notes"][-1])
                         if note:
                             replies.append(f"finding {i + 1} was recorded as {claim}; {note}")
                     self._fmark(i, f, basis, prior, "recorded" if claim else "duplicate", claim=claim)
@@ -1297,10 +1357,22 @@ class SubmitApplier:
         through update_task's part gates and is answered by it. An answered
         part takes it as support only when it passes the part's own answer
         test (request_parts.assign on that part): naming an existing id is
-        never enough. "" when one took it, else why none did."""
-        from core.investigation_tasks import load_tasks, update_task
-        why = []
+        never enough. "" when one took it, else why none did.
+
+        A part on another host than the finding's refuses it by the host
+        rule (gate task_part_host). Such a finding is a finding of its own
+        host named for the wrong one: after every named part was tried and
+        none took it, the open part that asks the same of its own host is
+        tried through the same gates; when that takes it, or every refusal
+        was the host rule's, the finding stands ("" is returned) and
+        ``part_note`` says which part took it or that none did."""
+        from core.investigation_tasks import _graph_nodes, _known_hosts, load_tasks, update_task
+        from core.request_parts import host_objection, host_scope, sibling_part
+        self.part_note = ""
+        why, off_host = [], []
         tasks = {str(t.get("id") or "").casefold(): t for t in load_tasks(self.case).get("tasks") or []}
+        node = _graph_nodes(self.case).get(claim) or {}
+        known = _known_hosts(self.case)
         for ref in parts:
             tid, _sep, pid = ref.partition("/")
             task = tasks.get(tid) or {}
@@ -1314,11 +1386,35 @@ class SubmitApplier:
                         task.get("related_claim_ids") or []) + [claim])
                 else:
                     r = {"success": False, "error": f"{claim} does not answer part {pid or '?'}"}
+                    if part is not None and node and host_objection(part, node, *host_scope(task, known)):
+                        r["gate"] = "task_part_host"
             except Exception as e:  # noqa: BLE001
                 r = {"success": False, "error": str(e)}
             if r.get("success") is not False:
                 return ""
+            if r.get("gate") == "task_part_host":
+                off_host.append((ref, task, part))
             why.append(f"{ref}: {str(r.get('error') or '')[:300]}")
+        for ref, task, part in off_host:
+            sib = sibling_part(task, part, node, host_scope(task, known)[0])
+            if sib is None:
+                continue
+            try:
+                r = update_task(self.case, str(task.get("id")), parts={str(sib.get("id")): {"claim_ids": [claim]}})
+            except Exception as e:  # noqa: BLE001
+                r = {"success": False, "error": str(e)}
+            if r.get("success") is not False:
+                self.part_note = (f"it answers {task.get('id')}/{sib.get('id')} ({str(sib.get('text') or '')[:120]}), "
+                                  f"the part on the host it is "
+                                  f"{'recorded on' if node.get('host') else 'on by its statement or its cited reads'}, "
+                                  f"not {ref}, which is on {part.get('host')}")
+                return ""
+        if off_host and len(off_host) == len(why):
+            ref, _task, part = off_host[0]
+            self.part_note = (f"it is kept as a finding and answers no part: {ref} is on {part.get('host')}, and the "
+                              f"finding is recorded on {node.get('host') or 'no host'} and does not name "
+                              f"{part.get('host')}; a part on one host takes a finding about that host")
+            return ""
         return "no part it names takes it (" + "; ".join(why) + ")"
 
     def _answers(self, claim: str, task: dict, part: dict) -> bool:
@@ -2224,9 +2320,12 @@ class FrontierRun:
             return None
         state["synthesised"] = read + [fp]
         Q.save_state(self.case, state)
+        # The item's text shows this line: the map is named in the frame's words.
+        from core.incident_window import frame_words
+        from core.indicators import frame_for
         return log.add_work_item("synthesis", [], "", None,
-                                 "read the whole incident map: what cannot both hold, and the reads that would "
-                                 "close a gap", status="due",
+                                 f"read the whole {frame_words(frame_for(self.case))['map']}: what cannot both "
+                                 "hold, and the reads that would close a gap", status="due",
                                  source_ref={"kind": "synthesis", "closed_by": "executor",
                                              "dropped": list(state.get("proposals_dropped") or [])[:12]},
                                  extra_key=f"synthesis:{fp}")

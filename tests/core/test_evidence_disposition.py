@@ -304,6 +304,6 @@ def test_a_read_item_with_no_classes_is_not_listed_as_not_analysed(tmp_path):
     save_ledger(case, data)
     lines = report_lines(case, "en")
     # The read capture is named only by the depth section (by itself, as
-    # one cheap class decided), never as not analysed.
-    assert all("cheap 1/1" in ln for ln in lines if "corp-ws01.pcap" in ln)
+    # one cheap class read), never as not analysed.
+    assert all("cheap: 1 read" in ln for ln in lines if "corp-ws01.pcap" in ln)
     assert any("corp-ws02.pcap" in ln and "no content classes known" in ln for ln in lines)

@@ -173,23 +173,28 @@ class TestSystemOwner:
         assert "person under investigation" in note and "seized running" not in note
         (case / "CASE.md").write_text("**Case ID:** CASE\n**System owner:** suspect\n",
                                       encoding="utf-8")
+        # Not an examination, yet no live evidence entry: an image, so the
+        # note states no seizure (the intake's rule for the seizure steps).
+        assert "seized running" not in engagement_prompt_note(case)
+        _live_entry(case)
         assert "seized running" in engagement_prompt_note(case)
 
-    def test_the_examination_note_keeps_what_is_still_to_be_recovered_and_defers_to_a_third_partys_operator(self, tmp_path):
+    def test_the_examination_note_is_the_stated_victims_and_a_named_subject_gets_the_subject_note(self, tmp_path):
         """An examination's remediation template reaches the owner's own
-        estate only: what a finding still has to recover from a system is
-        kept until secured, and a system the brief does not place with the
-        owner is altered only by a request to its operator, after the
-        preservation steps. A stated victim owner gets the first rule and
-        not the third-party one; a bare brief gets no note at all."""
+        estate, so only a brief that states a victim owner gets it: what a
+        finding still has to recover from a system is kept until secured.
+        A brief that names a subject and no owner is the subject frame: its
+        note assumes no victim and carries no remediation template. A bare
+        brief gets the neutral frame's note."""
         from core.case_config import engagement_prompt_note
         case = tmp_path / "CASE"
         case.mkdir()
         (case / "CASE.md").write_text("**Case ID:** CASE\n**Engagement:** examination\n"
                                       "**Subject:** \"Jane Roe\" — an insider\n", encoding="utf-8")
         note = engagement_prompt_note(case)
-        assert "kept until that is done" in note and "owner's own live estate" in note
-        assert "request to that system's operator" in note and "after the preservation" in note
+        assert note == _SUBJECT_HEAD + _NO_OWNER_BODY + "\n"
+        assert "assume" not in note and "owner's own live estate" not in note
+        assert "system's operator" not in note and "legal-process request" in note
         (case / "CASE.md").write_text(
             "**Case ID:** CASE\n**Engagement:** examination\n**System owner:** victim\n", encoding="utf-8")
         note = engagement_prompt_note(case)
@@ -199,6 +204,126 @@ class TestSystemOwner:
         # A brief naming no owner and no subject is the neutral frame's.
         (case / "CASE.md").write_text("**Case ID:** CASE\n", encoding="utf-8")
         assert engagement_prompt_note(case).startswith("# SYSTEM OWNER: NOT NAMED")
+
+
+def _live_entry(case):
+    """A live evidence entry: the device arrived running, not as an image."""
+    from core.evidence_links import empty_links, save_evidence_links
+    (case / ".atlas").mkdir(exist_ok=True)
+    links = empty_links("CASE")
+    links["entries"].append({"label": "CORP-WS01", "kind": "live", "path": "", "host": "CORP-WS01"})
+    save_evidence_links(case, links)
+
+
+# The analyst prompt's frame notes, whole: the model reads every byte, so a
+# note changes only where a test here changes with it.
+_NEUTRAL_NOTE = (
+    "# SYSTEM OWNER: NOT NAMED\n"
+    "The brief names no system owner. Assume no side: record what the "
+    "evidence shows, and type a value's side (attacker, victim) only "
+    "where the finding's cited output shows it. There is no owner to "
+    "remediate for: a recommendation is an investigative next step, a "
+    "preservation or legal-process request for a named account or "
+    "provider, or an escalation, never a containment, blocking, "
+    "eradication or hardening step for an owner.\n")
+_SUSPECT_HEAD = ("# SYSTEM OWNER: THE PERSON UNDER INVESTIGATION\n"
+                 "The device or image belongs to the person under investigation. ")
+_SUBJECT_HEAD = ("# SYSTEM OWNER: NOT NAMED, SUBJECT NAMED\n"
+                 "The brief names the person under investigation and does not say "
+                 "whose device this is: it is examined as that person's. ")
+_NO_OWNER_BODY = (
+    "Record no containment, isolation, blocking, eradication, recovery "
+    "or hardening step as a recommendation: there is no owner to "
+    "remediate. A recommendation, where one is warranted, is an "
+    "investigative next step, a preservation or legal-process request "
+    "for a named account or provider, notification of an identified "
+    "third party, or an escalation of ongoing harm.")
+_SEIZED = (" The device was seized running: preserving memory before "
+           "power-off and isolating it from networks without powering it "
+           "off are the first-hour steps that apply.")
+_EXAMINATION_NOTE = (
+    "# ENGAGEMENT: EXAMINATION AFTER THE FACT\n"
+    "This case examines a device or image after the event, but the "
+    "owner's systems are still in service and the owner's duties remain. "
+    "Record the containment, eradication, recovery and hardening steps "
+    "the findings warrant for the owner's own live estate (the named "
+    "accounts to reset, the named persistence to remove, the named "
+    "addresses to block), each applying only if the owner has not already "
+    "taken it. What a finding names as still to be recovered, hashed or "
+    "preserved from a system is kept until that is done: the step that "
+    "removes it comes after the step that secures it. A mitigation from "
+    "the ATT&CK table is a lesson for the owner (phase harden, urgency "
+    "later), not a first-hour step.\n")
+_EXAM, _VICTIM, _SUSPECT, _SUBJECT = ("**Engagement:** examination\n", "**System owner:** victim\n",
+                                      "**System owner:** suspect\n", "**Subject:** Jane Doe\n")
+
+
+class TestFrameNote:
+    """The owner-keyed readers ask the frame (core.indicators.frame_for),
+    never the owner row alone: a brief that names a subject and no owner
+    is the subject frame at every one of them, and a stated victim stays
+    an incident whoever else the brief names."""
+
+    @staticmethod
+    def _case(tmp_path, rows, live=False):
+        case = tmp_path / "CASE"
+        case.mkdir(parents=True)
+        (case / "CASE.md").write_text("**Case ID:** CASE\n" + rows, encoding="utf-8")
+        if live:
+            _live_entry(case)
+        return case
+
+    @pytest.mark.parametrize("rows, live, expected", [
+        (_EXAM + _VICTIM, False, _EXAMINATION_NOTE),
+        (_VICTIM, False, ""),
+        # A stated victim is an incident whatever else the brief names.
+        (_EXAM + _VICTIM + _SUBJECT, False, _EXAMINATION_NOTE),
+        (_VICTIM + _SUBJECT, True, ""),
+        ("", False, _NEUTRAL_NOTE),
+        (_EXAM, False, _NEUTRAL_NOTE),
+        (_EXAM + _SUSPECT, False, _SUSPECT_HEAD + _NO_OWNER_BODY + "\n"),
+        (_SUSPECT, True, _SUSPECT_HEAD + _NO_OWNER_BODY + _SEIZED + "\n"),
+        # The seizure sentence needs a live evidence entry, not merely a
+        # brief that states no examination; an examination never has it.
+        (_SUSPECT, False, _SUSPECT_HEAD + _NO_OWNER_BODY + "\n"),
+        (_EXAM + _SUBJECT, False, _SUBJECT_HEAD + _NO_OWNER_BODY + "\n"),
+        (_SUBJECT, False, _SUBJECT_HEAD + _NO_OWNER_BODY + "\n"),
+        (_SUBJECT, True, _SUBJECT_HEAD + _NO_OWNER_BODY + _SEIZED + "\n"),
+        (_EXAM + _SUBJECT, True, _SUBJECT_HEAD + _NO_OWNER_BODY + "\n"),
+        # An owner Atlas cannot read is no owner: the subject decides.
+        ("**System owner:** the company\n" + _SUBJECT, False, _SUBJECT_HEAD + _NO_OWNER_BODY + "\n"),
+    ])
+    def test_each_frame_has_one_note_pinned_whole(self, tmp_path, rows, live, expected):
+        from core.case_config import engagement_prompt_note
+        note = engagement_prompt_note(self._case(tmp_path, rows, live))
+        assert note == expected
+        assert "assume the owner" not in note
+
+    @pytest.mark.parametrize("rows, expected", [
+        (_SUBJECT, True), (_EXAM + _SUBJECT, True), (_SUSPECT, True),
+        (_VICTIM + _SUBJECT, False), ("", False), (_EXAM, False),
+    ])
+    def test_the_suspect_device_is_the_subject_frame(self, tmp_path, rows, expected):
+        from core.case_config import is_suspect_device
+        from core.indicators import frame_for
+        case = self._case(tmp_path, rows)
+        assert is_suspect_device(case) is expected
+        assert (frame_for(case) == "subject") is expected
+        assert is_suspect_device(None) is False
+
+    def test_the_unread_owner_warning_says_what_the_frame_is(self, tmp_path):
+        """An owner Atlas cannot read leaves the neutral frame, or the
+        subject frame when the brief names a subject: the warning's tail
+        says which, so it never contradicts the prompt's note."""
+        from core.case_config import unrecognized_system_owner
+        head = ("CASE.md states a system owner Atlas does not recognise: 'the company' "
+                "(the first word must be one of: victim, suspect, unknown); the owner is treated as unknown")
+        neutral = unrecognized_system_owner(self._case(tmp_path / "n", "**System owner:** the company\n"))
+        assert neutral == head + ", so no victim or suspect side is assumed"
+        subject = unrecognized_system_owner(
+            self._case(tmp_path / "s", "**System owner:** the company\n" + _SUBJECT))
+        assert subject == head + (" and the brief names a subject, so the device is examined as that "
+                                  "person's: no remediation is recommended to its owner")
 
 
 class TestSubjectField:

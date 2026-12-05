@@ -24,7 +24,7 @@ import json
 from dataclasses import dataclass
 from typing import Optional
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core.auth_ontology import (principal_appearance_cue_regex,
                                  principal_interactive_auth_cue_regex)
 from core.envfile import env_int
@@ -36,7 +36,7 @@ from tools.tool_capabilities import (
     format_tool_manifest_for_prompt,
 )
 
-mcp = FastMCP("dair")
+mcp = ToolServer("dair")
 
 # ── Backend configuration ─────────────────────────────────────────────────────
 
@@ -391,11 +391,16 @@ _DIRECTOR_JOB = (
     "the claims need. Add work_items for reads that would answer a question with no item, or whose items "
     "failed: {\"task_ids\": [...], \"tool\": \"<namespace.tool>\", \"host\": \"<case host>\", "
     "\"source\": \"<a case file, or a path inside that host's image>\", \"pattern\": \"<for a search>\", "
-    "\"why\": \"<under 15 words>\"}. Adopt proposed items you want read, with a target; dismiss an item "
-    "only by naming the call that already read it or failed to; both in deferred_intent_dispositions by the "
-    "item's id (rulings are for due and proposed items; a failed item is closed): "
-    "{\"call_id\": <item id>, \"action\": \"promote\"|\"keep\"|\"dismiss\", \"inner_path\": "
-    "\"<target, for promote>\", \"host\": \"<case host, for promote>\", \"basis_call_id\": <for dismiss>, \"note\": \"<why>\"}. Do not prescribe "
+    "\"time_start\": \"<for a read of one period: its start, else empty>\", \"time_end\": \"<its end, else "
+    "empty>\", \"why\": \"<under 15 words>\"}; a period goes in time_start/time_end, never in pattern. "
+    "Adopt a proposed item you want read by its id: it keeps the target it "
+    "names, a series its folder; inner_path and host only for one marked (no target), which needs them; "
+    "dismiss an item only by naming the call that already read it or failed to; both in "
+    "deferred_intent_dispositions by the item's id (rulings are for due and proposed items; a failed item is "
+    "closed): {\"call_id\": <item id>, \"action\": \"promote\"|\"keep\"|\"dismiss\", \"inner_path\": "
+    "\"<for promote of an item marked (no target): a path inside the host's image>\", \"host\": "
+    "\"<for promote of an item marked (no target): its case host>\", \"basis_call_id\": <for dismiss>, "
+    "\"note\": \"<why>\"}. Do not prescribe "
     "record keeping, mapping, coverage or correlation steps. A review with nothing to add moves toward "
     "Report.\n")
 _JOB_RE = re.compile(r"YOUR ROLE AS INVESTIGATION PLANNER:.*?(?=- investigation_focus:)", re.S)
@@ -423,7 +428,18 @@ def _dair_sys() -> str:
         text = _REPORT_CHECKLIST_RE.sub("", text, count=1)
         for old, new in _DIRECTOR_SWAPS:
             text = text.replace(old, new)
+        if _blocker_items():
+            text = text.replace(*_DIRECTOR_SWAP_POINTS)
     return text
+
+
+# The director's sentence on the review points (core.work_order, the
+# REVIEW POINTS group), with blocker items on: they are not ruled on.
+_DIRECTOR_SWAP_POINTS = (
+    "A review with nothing to add moves toward Report.\n",
+    "Review points (the REVIEW POINTS group) take no ruling: a later review (reason.synthesize) closes each by "
+    "the claim that settles it, a point on a class also once that class is read or left with a same-host reason, "
+    "and a class a point reopened is read or left first. A review with nothing to add moves toward Report.\n")
 
 
 def _gaps_block() -> str:
@@ -445,20 +461,34 @@ def _gaps_block() -> str:
         view_on = False
     try:
         from core.artifact_value import unexamined_high_value
-        unread = unexamined_high_value(case, limit=10 if not view_on else 10_000)
+        unread = unexamined_high_value(case, limit=10_000)
         if view_on:
             # The contents index's rows are shown by host below (or, under
             # the work order, as the map inside its PROPOSED block).
-            unread = [u for u in unread if not str(u.get("source") or "").startswith("index:")][:10]
+            unread = [u for u in unread if not str(u.get("source") or "").startswith("index:")]
     except Exception:  # noqa: BLE001
         unread = []
+    # The ten richest are shown, the rest counted.
+    unread_more, unread = max(0, len(unread) - 10), unread[:10]
     if unread:
-        lines.append("UNREAD HIGH-VALUE ARTIFACTS (known to the case, never opened):")
+        part = any(u.get("read_in_part") for u in unread)
+        lines.append("UNREAD HIGH-VALUE ARTIFACTS (known to the case, never opened"
+                     + (" or not read whole" if part else "") + "):")
         for u in unread:
             path = str(u.get("path") or u.get("lpath") or u.get("name") or "")
             host = str(u.get("host") or "") if not u.get("path") else ""
             why = str(u.get("why") or "")
+            rip = u.get("read_in_part")
+            if rip:
+                # How far a page got and what makes it whole, in place of
+                # what it answers; no leave: the director prescribes reads.
+                from core.coverage_ledger import extent_text, next_step
+                lines.append(f"- {path}" + (f" [{host}]" if host else "")
+                             + f": {extent_text(rip)}; {next_step(rip, leave='')}")
+                continue
             lines.append(f"- {path}" + (f" [{host}]" if host else "") + (f": {why}" if why else ""))
+        if unread_more:
+            lines.append(f"- +{unread_more} more unread high-value artifacts")
     try:
         from core.deferred_intents import work_order_on as _wo_on
         if view_on and not _wo_on():
@@ -472,14 +502,22 @@ def _gaps_block() -> str:
         from core.work_order import open_question_parts
         rows = []
         for t, pending in open_question_parts(case):
-            if pending and pending[0].get("id"):
-                rows.append(f"- {t.get('id')} {str(t.get('text') or '')[:70]}: "
-                            + "; ".join(f"{p['id']} {p['text'][:40]} ({p['type']})" for p in pending[:6]))
+            # The text at the length the review block's line gives it; for a
+            # question without parts the head is the whole row.
+            head = f"- {t.get('id')} {str(t.get('text') or '')[:100]}"
+            if not (pending and pending[0].get("id")):
+                rows.append(head)       # a question without parts stands for itself
+                continue
+            # Every open question gets its row; a row shows six parts and
+            # counts the rest (the analyst's own list carries every part).
+            more = len(pending) - 6
+            rows.append(head + ": " + "; ".join(f"{p['id']} {p['text'][:40]} ({p['type']})" for p in pending[:6])
+                        + (f"; +{more} more open parts" if more > 0 else ""))
     except Exception:  # noqa: BLE001
         rows = []
     if rows:
         lines.append("OPEN REQUEST PARTS (each needs a stated value of its kind, or a limitation):")
-        lines += rows[:8]
+        lines += rows
     # The work order's own block (due, failed, proposed), so a review the
     # loop asks for sees what it reviews and every proposal reaches the
     # director; a priority tool naming a proposal's host and path adopts it.
@@ -530,7 +568,9 @@ def _review_block() -> str:
     if order:
         # The due, failed and proposed sections with the host-first map.
         order = order.replace("PROPOSED (name a priority tool with host and path to adopt one; it then becomes due):",
-                              "PROPOSED (adopt with a target, or keep with a note):")
+                              "PROPOSED (adopt one by its id: it keeps the target it names, a series its folder; "
+                              "inner_path and host only for one marked (no target), which needs them; or keep "
+                              "with a note):")
         # A failed item is closed: its failure is the record, and a ruling on
         # it is refused. A question that still needs the read gets another.
         order = order.replace("FAILED:", "FAILED (closed, no ruling: a question that still needs the read gets "
@@ -544,6 +584,10 @@ def _review_block() -> str:
     refused = _last_refused_reads()
     if refused:
         lines.append("REFUSED AT THE LAST REVIEW (correct and resend, or drop): " + "; ".join(refused))
+    noted = _last_refused_reads("work_item_notes")
+    if noted:
+        # A promote that stands with part of its ruling set aside.
+        lines.append("APPLIED AT THE LAST REVIEW, WITH A NOTE (nothing to resend): " + "; ".join(noted))
     try:
         from tools.tool_capabilities import readers_block
         readers = readers_block()
@@ -598,7 +642,10 @@ def _apply_director_review(assessment: dict, raw_directives: dict) -> list:
         item_id, basis = _int_id(d.get("call_id")), _int_id(d.get("basis_call_id"))
         if item_id not in by_id:
             continue
-        target, why = _promote_target(str(case), by_id[item_id], d)
+        # Only a promote takes a target; keep and dismiss ignore the host
+        # string the strict schema makes the model write.
+        target, why = (_promote_target(str(case), by_id[item_id], d) if str(d.get("action") or "") == "promote"
+                       else (None, ""))
         if why:
             ruled.append(item_id)
             results.append({"id": item_id, "action": d.get("action"), "ok": False, "error": why})
@@ -608,8 +655,15 @@ def _apply_director_review(assessment: dict, raw_directives: dict) -> list:
         d = {**d, "call_id": item_id}
         ruled.append(d["call_id"])
         results.append({"id": d["call_id"], "action": d.get("action"), "ok": r.get("ok"),
-                        **({"error": r["error"]} if r.get("error") else {})})
+                        **({"error": r["error"]} if r.get("error") else {}),
+                        **({"note": r["note"]} if r.get("note") else {})})
     assessment["work_items_added"] = made
+    # A promote that stands with part of its ruling set aside (the item kept
+    # its own target) is told to the next review as a refusal is, apart
+    # from the refusals: there is nothing to resend.
+    notes = [f"promote #{r['id']}: {r['note']}"[:300] for r in results if r.get("ok") and r.get("note")]
+    if notes:
+        raw_directives["work_item_notes"] = notes
     # A refused ruling joins the refused reads: the rulings themselves go
     # to the analyst in the result, and the director reads only the
     # directives of its last review, so this is how it learns a promote
@@ -671,33 +725,34 @@ def _int_id(value) -> int | None:
 
 
 def _promote_target(case: str, item: dict, ruling: dict) -> tuple[dict | None, str]:
-    """A ruling's target: the inner path, and a host of the case, mapped to
-    the host's image when the item names no file (a host-less proposal is
-    adopted with a host). Returns the refusal instead when the host is not
-    one of the case."""
+    """What a ruling typed of a target: the inner path and a host of the
+    case, as written. Whether they apply to the item, which image the host
+    stands for and whether the path exists is the door's to resolve
+    (core.work_order._resolve_promote, the one place every promote passes).
+    Returns the refusal instead when the host is not one of the case: the
+    host is read as a planned read's is (core.evidence_links.host_argument:
+    a label, an image's name, a mount folder, a computer name), and the
+    refusal names the case's hosts. An empty host is no host, no refusal."""
     target: dict = {}
     if ruling.get("inner_path"):
         target["inner_path"] = str(ruling["inner_path"])
     host = str(ruling.get("host") or "").strip()
     if host:
-        from core.forensic_citation import known_case_hosts
-        from core.work_order import _host_image
-        match = next((h for h in known_case_hosts(case) if h.casefold() == host.casefold()), None)
-        if match is None:
-            return None, f"host {host} is not a host of this case"
-        target["host"] = match
-        if not (item.get("target") or {}).get("path"):
-            image = _host_image(case, match)
-            if image:
-                target["path"] = image
+        from core.evidence_links import host_argument
+        match, why = host_argument(case, host)
+        if why:
+            return None, why
+        if match:
+            target["host"] = match
     return target or None, ""
 
 
-def _last_refused_reads() -> list[str]:
-    """The work items the previous review asked for and the check refused."""
+def _last_refused_reads(key: str = "work_items_refused") -> list[str]:
+    """The work items the previous review asked for and the check refused;
+    ``key``: another list its directives recorded (work_item_notes)."""
     from core.execution_log import log as _wlog
     last = next((e for e in reversed(list(_wlog._entries or [])) if e.get("type") == "dair_call"), None)
-    return list(((last or {}).get("directives") or {}).get("work_items_refused") or [])
+    return list(((last or {}).get("directives") or {}).get(key) or [])
 
 
 def _findings_since_last_review() -> list[str]:
@@ -707,7 +762,10 @@ def _findings_since_last_review() -> list[str]:
     out = []
     for e in entries:
         if e.get("type") == "finding" and int(e.get("call_id") or 0) > last:
-            head = " ".join(str(e.get("description") or "").split())[:100]
+            # The whole statement to the composer's bound: the clause a
+            # cut drops is often the one that says what changed.
+            from core.answer_synthesis import COMPOSE_STATEMENT_CHARS
+            head = " ".join(str(e.get("description") or "").split())[:COMPOSE_STATEMENT_CHARS]
             out.append(f"{e.get('claim_id') or e.get('call_id')} {head}")
     return out
 
@@ -725,23 +783,27 @@ def _gaps_digest() -> dict:
     try:
         from core.artifact_value import unexamined_high_value
         from core.contents_index import host_view_on, view_digest
+        def _key(u: dict) -> str:
+            # A page that moves a read in part on changes what is shown.
+            rip = u.get("read_in_part")
+            return str(u.get("key") or u.get("path") or u.get("name") or "") + (
+                ":{}:{}".format(*rip["to"]) if rip else "")
         if host_view_on():
             # The view's own digest (hosts in view with their unread counts,
             # the images not listed): a read landing or a claim naming a
             # new host changes it.
-            unread = sorted(str(u.get("key") or u.get("path") or u.get("name") or "")
-                            for u in unexamined_high_value(case, limit=10_000)
+            unread = sorted(_key(u) for u in unexamined_high_value(case, limit=10_000)
                             if not str(u.get("source") or "").startswith("index:"))[:10]
             unread += view_digest(case)
         else:
-            unread = sorted(str(u.get("key") or u.get("path") or u.get("name") or "")
-                            for u in unexamined_high_value(case, limit=10))
+            unread = sorted(_key(u) for u in unexamined_high_value(case, limit=10))
     except Exception:  # noqa: BLE001
         unread = []
     try:
         from core.work_order import open_question_parts
-        parts = sorted(f"{t.get('id')}:{p['id']}" for t, ps in open_question_parts(case) for p in ps
-                       if p.get("id"))
+        # A question without parts is keyed "<task id>:", as the gaps block
+        # shows it.
+        parts = sorted(f"{t.get('id')}:{p.get('id') or ''}" for t, ps in open_question_parts(case) for p in ps)
     except Exception:  # noqa: BLE001
         parts = []
     items: list[str] = []
@@ -798,14 +860,15 @@ def _mounted_volumes_block() -> str:
                 if total > len(shown):
                     names += f" ({len(shown)} of {total} shown)"
                 line += f". Profile directory {v['rel']}/{v['profile_root']}: {names}"
-            try:
-                from core.baseline import status_line
-                line += "; " + status_line(case, mount_point=v.get("mount_point") or "", stem=v.get("stem") or "")
-            except Exception:  # noqa: BLE001 - the block stands without it
-                pass
         else:
             line = (f"- {name}{kind}: device {v.get('device_rel') or v.get('device')}, "
                     "no filesystem mount (tsk tools read the device or the image)")
+        try:
+            from core.baseline import status_line
+            line += "; " + status_line(case, mount_point=v.get("mount_point") or "", stem=v.get("stem") or "",
+                                       image=v.get("path") or "")
+        except Exception:  # noqa: BLE001 - the block stands without it
+            pass
         lines.append(line)
     return "\n".join(lines)
 
@@ -1084,10 +1147,10 @@ def _recent_missing_evidence_failures(window: int = 12) -> int:
     hits = 0
     seen = 0
     try:
-        from core.execution_log import log as _elog
+        from core.execution_log import is_result_record, log as _elog
         for e in reversed(_elog._entries):
-            if e.get("type") != "tool_call":
-                continue
+            if e.get("type") != "tool_call" or is_result_record(e):
+                continue         # a call's result record is its second entry
             seen += 1
             if not e.get("success", True):
                 blob = " ".join(str(e.get(k) or "") for k in
@@ -1117,10 +1180,10 @@ def _recent_discovery_first_failures(window: int = 16) -> int:
         "input-path gate",
     )
     try:
-        from core.execution_log import log as _elog
+        from core.execution_log import is_result_record, log as _elog
         for e in reversed(_elog._entries):
             typ = e.get("type")
-            if typ not in ("tool_call", "call_abandoned"):
+            if typ not in ("tool_call", "call_abandoned") or is_result_record(e):
                 continue
             seen += 1
             blob = " ".join(
@@ -1291,8 +1354,9 @@ def _findings_lagging() -> bool:
     """True when the trace shows substantial tool activity but few/no findings —
     the signal to nudge the agent to formalise what it has found."""
     try:
-        from core.execution_log import log as _elog
-        tool_calls = sum(1 for e in _elog._entries if e.get("type") == "tool_call")
+        from core.execution_log import is_result_record, log as _elog
+        tool_calls = sum(1 for e in _elog._entries
+                         if e.get("type") == "tool_call" and not is_result_record(e))
         findings = sum(1 for e in _elog._entries if e.get("type") == "finding")
     except Exception as _e:
         import sys
@@ -1313,9 +1377,9 @@ _TTP_NUDGE = (
     "Map recorded findings to ATT&CK BEFORE the next batch: for each "
     "CONFIRMED/LIKELY finding without a technique, run correlate.mitre_map "
     "on its description, verify the top candidate with "
-    "correlate.mitre_validate, and record the finding again with "
-    "record_finding's mitre_techniques= and supersedes=<its call id>, which "
-    "replaces it (without supersedes= it stands twice). Then sweep: any "
+    "correlate.mitre_validate, and record the finding again in its words "
+    "with record_finding's mitre_techniques= and supersedes=<its call id>, "
+    "which replaces it (without supersedes= it stands twice). Then sweep: any "
     "kill-chain tactic with "
     "evidence but no mapped technique gets one correlate.mitre_map pass. "
     "Run coverage.coverage_report to see the live mapping status.")
@@ -1817,6 +1881,54 @@ def _report_entry_coverage_gate() -> tuple[str, list[str]]:
 _report_open_work_named: frozenset = frozenset()
 
 
+# The review gate on Report entry: the findings fingerprint named at the
+# last deferral (fresh per run; a resumed run defers once more).
+_report_review_named: str = ""
+
+
+def _report_entry_review_gate() -> tuple[str, list[str]]:
+    """('note', redirect_tools) when the Report push must wait for a review
+    of the current findings (reason.synthesize, whose review points name
+    what is not established, each on a class of a host; blocker items on):
+    deferred once per findings fingerprint (tools.reasoning
+    ._findings_fingerprint) while no review of those findings stands, and
+    once per set of open points that moved since their review (tools
+    .reasoning.moved_points: a class read or left with no finding recorded,
+    which only a review can set against its point). A run with no finding
+    and no claim has nothing to review and is not deferred. The
+    conversation loop's director only; the frontier runs no review. No
+    count: the same findings and the same moved points never defer twice."""
+    global _report_review_named
+    try:
+        if not _blocker_items():
+            return "", []
+        from core.execution_log import log as _rlog
+        from tools.reasoning import (_findings_fingerprint, _standing_findings, moved_note, moved_points,
+                                     review_key)
+        entries = list(_rlog._entries or [])
+        if not any(e.get("type") == "finding" for e in entries) and not _standing_findings(_rlog.case_dir()):
+            return "", []
+        fp = _findings_fingerprint(_rlog)
+        moved = moved_points(_rlog)
+        key = review_key(fp, moved)
+        if key == _report_review_named:
+            return "", []
+        last = next((e for e in reversed(entries) if e.get("type") == "reason_call"
+                     and e.get("tool") == "reason_synthesize" and e.get("success")), None)
+        reviewed = last is not None and last.get("findings_fingerprint") == fp
+        if reviewed and not moved:
+            return "", []
+        _report_review_named = key
+        if reviewed:
+            return ("report_entry_review: Report deferred once. " + moved_note(moved) + " Call reason.synthesize "
+                    "with the findings; the report states each point that stays open.", ["reason.synthesize"])
+        return ("report_entry_review: Report deferred once; no review of the current findings stands. Call "
+                "reason.synthesize with the findings: its review points name what is not established, each on a "
+                "class of a host, and the report states each one that stays open.", ["reason.synthesize"])
+    except Exception:  # noqa: BLE001 - the gate fails open
+        return "", []
+
+
 def _report_entry_open_work_gate() -> tuple[str, list[str]]:
     """('note', redirect_tools) when the Report push must wait for the
     content classes with neither a read nor a reason (core.work_order
@@ -1847,13 +1959,14 @@ def _report_entry_open_work_gate() -> tuple[str, list[str]]:
         lines = W.class_lines(work)
         depth = ""
         try:
-            from core.evidence_depth import depth_by_host, depth_line
+            from core.evidence_depth import DEPTH_LABEL, depth_by_host, depth_line
             depth = depth_line(depth_by_host(case))
+            depth = depth and f". {DEPTH_LABEL}: {depth}"
         except Exception:  # noqa: BLE001
             depth = ""
         note = ("report_entry_open_work: Report deferred; content classes have neither a read nor a reason, and "
                 "the run cannot end as finished while one stands. A question being answered is never the ground"
-                + (f". Depth per host (decided/total): {depth}" if depth else "") + ":\n"
+                + depth + ":\n"
                 + "\n".join(lines[:24]))
         readers = [r for g in work.get("classes") or [] for r in g.get("readers") or []][:6]
         return note, ["coverage.set_evidence_disposition", "coverage.ledger_status", *readers]
@@ -1965,6 +2078,8 @@ def _enforce_work_order(assessment: dict, raw_directives: dict,
         deferral_note, redirect_tools = _report_entry_coverage_gate()
         if not deferral_note:
             deferral_note, redirect_tools = _report_entry_open_work_gate()
+        if not deferral_note:
+            deferral_note, redirect_tools = _report_entry_review_gate()
         if deferral_note:
             assessment["next_phase"] = ""
             assessment["stack_action"] = "stay"
@@ -2129,6 +2244,8 @@ def _dair_response_schema() -> dict:
             "host": string,
             "source": string,
             "pattern": string,
+            "time_start": string,
+            "time_end": string,
             "why": string,
         })},
     }

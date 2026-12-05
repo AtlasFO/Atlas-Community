@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import tempfile
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from tools import media_types as MT
 
@@ -23,7 +23,7 @@ from core import DEFAULT_TIMEOUT, output_safe, run
 from core.candidates import candidates
 from core.paths import assert_output_safe, missing_program_result, tool_program
 
-mcp = FastMCP("steg")
+mcp = ToolServer("steg")
 
 
 def _steghide(program: str, image: str, out: str, passphrase: str) -> list[str]:

@@ -94,7 +94,7 @@ def test_a_left_class_is_never_changed(case):
 
 
 def test_members_that_changed_since_the_build_never_make_it_whole(case, monkeypatch):
-    _led, _tree, cls = _built(case)
+    _led, tree, cls = _built(case)
     from core import evidence_profile as EP
     real = EP.ensure_evidence_profile(str(case))
     one = [f for f in real.get("files") or [] if f.get("path") != APP]
@@ -102,7 +102,31 @@ def test_members_that_changed_since_the_build_never_make_it_whole(case, monkeypa
     _call("strings_read_text", {"file_path": SYS})
     credit_dispositions(case)
     c = _state(case, cls["id"])
-    assert c["state"] == "partial" and c["credited"] == "1 of 1 files read"
+    # The text names why a full read of the current members stays partial.
+    changed = "1 of 1 files read; its file list changed since the class was counted (2 then)"
+    assert c["state"] == "partial" and c["credited"] == changed
+    assert any(f"{tree['path']}: {cls['label']} (2): partly read: {changed}" in ln for ln in report_lines(case))
+
+
+def test_members_gained_since_the_build_keep_it_partial_with_the_build_count(case, monkeypatch):
+    _led, _tree, cls = _built(case)
+    from core import evidence_profile as EP
+    real = EP.ensure_evidence_profile(str(case))
+    third = f"{LOGS}/agent.2.log"
+    (case / third).write_text("2031-03-10 14:00:00 service started\n" * 50)
+    grown = [*(real.get("files") or []), {"path": third, "size": (case / third).stat().st_size}]
+    monkeypatch.setattr(EP, "ensure_evidence_profile", lambda c, **kw: {**real, "files": grown})
+    _call("strings_read_text", {"file_path": SYS})
+    _call("strings_read_text", {"file_path": APP})
+    credit_dispositions(case)
+    c = _state(case, cls["id"])
+    assert c["state"] == "partial"
+    assert c["credited"] == "2 of 3 files read; its file list changed since the class was counted (2 then)"
+    _call("strings_read_text", {"file_path": third})
+    credit_dispositions(case)
+    c = _state(case, cls["id"])
+    assert c["state"] == "partial"                                     # read == total, still not whole
+    assert c["credited"] == "3 of 3 files read; its file list changed since the class was counted (2 then)"
 
 
 def test_a_folder_triage_item_closes_once_its_class_is_credited(case):
@@ -125,3 +149,15 @@ def test_the_credited_count_keeps_its_thousands_and_moves_on_with_the_reads():
     assert not _credit_class(c, {"total": 2048, "read": 1, "partial": 0})          # unchanged
     assert _credit_class(c, {"total": 2048, "read": 2, "partial": 0}) and c["credited"] == "2 of 2,048 files read"
     assert not _credit_class(c, {"total": 2048, "read": 0, "partial": 0, "parsed": 2048})   # never taken back
+
+
+def test_a_class_not_whole_names_the_change_and_a_whole_one_does_not():
+    from core.evidence_disposition import _credit_class
+    c = {"state": "relevant", "files": 2}
+    assert _credit_class(c, {"total": 1, "read": 1, "partial": 0}, whole=False)
+    assert c["state"] == "partial"
+    assert c["credited"] == "1 of 1 files read; its file list changed since the class was counted (2 then)"
+    assert not _credit_class(c, {"total": 1, "read": 1, "partial": 0}, whole=False)   # same text, no change
+    w = {"state": "relevant", "files": 2}
+    assert _credit_class(w, {"total": 2, "read": 1, "partial": 0}, whole=True)
+    assert w["credited"] == "1 of 2 files read"

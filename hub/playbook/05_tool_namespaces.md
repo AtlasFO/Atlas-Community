@@ -51,6 +51,8 @@ same missing path.
 | `strings.*` | Static analysis | strings, hexdump, xxd, file, exiftool, stat, **floss_extract** (obfuscated strings) |
 | `carve.*` | File carving | bulk_extractor, foremost, scalpel |
 | `ese.*` | ESE databases (SRUM raw, WebCache, Windows.edb) | esedb_info, esedb_export (one text file per table) |
+| `winsearch.*` | Windows 11 search index (SQLite Windows.db) | index_export (one row per indexed item, properties named and decoded) |
+| `thumbcache.*` | Explorer thumbnail caches (thumbcache_*.db, Thumbs.db) | extract (pictures written out and listed; `edb_path` = the search index maps each to its file path) |
 | `evt.*` | Legacy .evt event logs (NT to XP/2003; .evtx belongs to ez/chainsaw/hayabusa) | evt_export |
 | `steg.*` | Steganography | steg_extract (steghide, outguess, jpseek in turn; `image_path` and `passphrase` each take one value or a list, so a carriers x passphrases search is one call that ends in the payloads found or a countable negative; passphrases come from the evidence, never guessed), steg_status |
 | `net.*` | Network analysis | tcpdump_read, tcpdump_extract_http/dns, ngrep_search, tcpxtract_streams |

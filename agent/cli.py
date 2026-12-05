@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 # Whether a case was run before is one fact for the CLI and the dashboard
 # alike; the private names stay for the run-isolation callers below.
 from core.run_state import (
+    own_process as _own_process,
     prior_process_artifacts_present as _prior_process_artifacts_present,
     prior_run_is_terminal as _prior_run_is_terminal,
 )
@@ -187,6 +188,11 @@ def _stop_tool_children() -> None:
 # an operator sent. The interrupt the signal raises is then recorded as a
 # requested stop, not as a Ctrl+C at the terminal (_interrupt_reason).
 _STOP_REQUESTED = False
+# The reports/ folder of the case this process first routed a stop for, with
+# the stamps of the report deliverables it held then (_report_stamps; None
+# when they could not be read). The ending of a requested stop compares the
+# folder against it (_end_requested_stop).
+_STOP_REFERENCE: tuple[Path, dict[str, int] | None] | None = None
 
 
 def _interrupt_reason() -> str:
@@ -195,14 +201,39 @@ def _interrupt_reason() -> str:
     return "stop_requested" if _STOP_REQUESTED else "keyboard_interrupt"
 
 
-def _route_sigterm() -> None:
+def _report_stamps(reports: Path) -> dict[str, int]:
+    """name -> st_mtime_ns of the report deliverables at the root of a
+    reports/ folder; a folder that does not exist holds none. An OSError of
+    the listing or of a stat is the caller's."""
+    from core.report_snapshots import is_report_deliverable
+    if not reports.is_dir():
+        return {}
+    return {p.name: p.stat().st_mtime_ns for p in reports.iterdir()
+            if is_report_deliverable(p.name) and p.is_file()}
+
+
+def _route_sigterm(case_dir: Path) -> None:
     """Route SIGTERM through KeyboardInterrupt. The dashboard's Stop sends
     SIGTERM (then SIGKILL after its grace period,
     dashboard.run_manager.STOP_GRACE_SECONDS); Python's default for it kills
     the process with no exit record and no report. Raised as an interrupt,
     the stop reaches the code that records it: the session's finally, or
     the evidence stage's settle (_IntakeStatus) before any session exists,
-    and both record it as a requested stop."""
+    and both record it as a requested stop; the interrupt then ends in
+    main (_end_requested_stop).
+
+    The first routing of the process also takes the reference that ending
+    reads (_STOP_REFERENCE): the report deliverables of `case_dir`, the
+    directory the command writes to (the mirror under --output-dir), as
+    they stand before this process writes one. A later routing (the
+    session's) never replaces it."""
+    global _STOP_REFERENCE
+    if _STOP_REFERENCE is None:
+        reports = Path(case_dir) / "reports"
+        try:
+            _STOP_REFERENCE = (reports, _report_stamps(reports))
+        except OSError:
+            _STOP_REFERENCE = (reports, None)   # unreadable: the ending claims no report
     try:
         import signal as _signal
 
@@ -214,6 +245,36 @@ def _route_sigterm() -> None:
         _signal.signal(_signal.SIGTERM, _on_sigterm)
     except (ValueError, OSError):
         pass    # not the main thread / unsupported platform: keep the default
+
+
+def _end_requested_stop() -> None:
+    """The ending of a requested stop, the same for every command that
+    routes one (_route_sigterm): one line on stderr, never a traceback, and
+    exit code 2, the documented code of a run stopped before it finished,
+    so a shell's `atlas run && next` does not carry on.
+
+    The line says "report written" when a report deliverable of the routed
+    case is new or was rewritten since the first routing. That a deliverable
+    exists says nothing: reports/ of a continued case holds earlier runs'
+    reports. The trace copy an ending leaves there
+    (report_exit.export_case_trace) is no deliverable. Nothing here raises:
+    with no routed case or an unreadable folder the line comes bare, and
+    with stderr gone the exit code still comes. Limit: a rewrite within the
+    filesystem's timestamp step of the routing reads as untouched."""
+    _arm_exit_signals()     # a repeated stop signal must not abort the ending
+    written = False
+    try:
+        reports, before = _STOP_REFERENCE or (None, None)
+        if before is not None:
+            written = any(before.get(name) != stamp
+                          for name, stamp in _report_stamps(reports).items())
+    except Exception:  # noqa: BLE001 - the line and the exit code come either way
+        pass
+    try:
+        print("Run stopped on request" + ("; report written" if written else ""), file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+    sys.exit(2)
 
 
 def _analyst_client(args, *, log=None, warn=None):
@@ -387,10 +448,10 @@ def _agent_run(case_dir: Path | None, command: str) -> str:
     does before its agent starts, is kept unless a transcript already carries
     it; an id inherited from a parent process never is. Else a fresh one."""
     from core import usage_ledger
-    from core.paths import detect_case_id
     own = usage_ledger.own_context()
-    case_id = (detect_case_id(case_dir) or case_dir.name) if case_dir else ""
-    run_id = own.get("run_id", "") if (own.get("case_id"), own.get("command")) == (case_id, command) else ""
+    fields = usage_ledger.case_fields(case_dir)
+    same = all(own.get(k) == v for k, v in fields.items()) and own.get("command") == command
+    run_id = own.get("run_id", "") if same else ""
     if run_id and case_dir and any((case_dir / "analysis").glob(f"*_transcript_{run_id}.jsonl")):
         run_id = ""
     return _configure_usage(case_dir, command, run_id, keep=False)
@@ -398,23 +459,23 @@ def _agent_run(case_dir: Path | None, command: str) -> str:
 
 def _configure_usage(case_dir: Path | None, command: str, run_id: str = "", *,
                      keep: bool = True) -> str:
-    """The usage ledger's context for this process: the brief's case id, one
-    run id per command (with ``keep``, a context of the same case already in
-    place keeps its id), the command and the user. Returns the run id."""
+    """The usage ledger's context for this process: the brief's case id and
+    the folder's real path, one run id per command (with ``keep``, a context
+    of the same case folder already in place keeps its id), the command and
+    the user. Returns the run id."""
     import getpass
     from datetime import datetime, timezone
     from core import usage_ledger
-    from core.paths import detect_case_id
-    case_id = (detect_case_id(case_dir) or case_dir.name) if case_dir else ""
+    fields = usage_ledger.case_fields(case_dir)
     current = usage_ledger.current()
-    if keep and current.get("case_id") == case_id and current.get("run_id"):
+    if keep and current.get("run_id") and all(current.get(k) == v for k, v in fields.items()):
         run_id = current["run_id"]
     try:
         user = getpass.getuser()
     except Exception:  # noqa: BLE001 - a uid without a name records none
         user = ""
     return usage_ledger.configure(
-        case_id=case_id,
+        **fields,
         run_id=run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
         command=command,
         started_by=os.environ.get("ATLAS_RUN_USER") or user)["run_id"]
@@ -562,7 +623,7 @@ def cmd_skin(args) -> None:
 
 
 
-def _resolve_case_question(args, case_dir: Path) -> str:
+def _resolve_case_question(args, case_dir: Path, *, weak_block: bool = True) -> str:
     """Resolve investigation objectives: CLI -q override, else CASE.md tasks,
     else the standard objective.
 
@@ -570,28 +631,34 @@ def _resolve_case_question(args, case_dir: Path) -> str:
     look at it") gets the question that case is actually asking instead of
     an error. `question_was_defaulted()` says whether it happened, so a run can
     say so rather than pretend an objective was given.
+
+    A -q text is returned as given. Every other objective carries, after
+    its questions, the answered requests whose answer rests below the
+    answer floor (investigation_tasks.weak_answer_block); ``weak_block``
+    false leaves them out, for a reader that compares the objective.
     """
     q = (getattr(args, "question", None) or "").strip()
     if q:
         return q
-    from core.investigation_tasks import DEFAULT_OBJECTIVE, objectives_from_tasks
+    from core.investigation_tasks import DEFAULT_OBJECTIVE, objectives_from_tasks, weak_answer_block
+    block = weak_answer_block(case_dir) if weak_block else ""
     derived = objectives_from_tasks(case_dir)
     if derived:
-        return derived
+        return derived + block
     # Last resort: parse CASE.md without requiring a prior Plane A persist
     from core.investigation_tasks import brief_request_items, read_case_markdown
     reqs = [i["text"] for i in brief_request_items(read_case_markdown(case_dir))]
     if reqs:
         if len(reqs) == 1:
-            return reqs[0]
-        return "Investigate the following open requests:\n- " + "\n- ".join(reqs)
-    return DEFAULT_OBJECTIVE
+            return reqs[0] + block
+        return "Investigate the following open requests:\n- " + "\n- ".join(reqs) + block
+    return DEFAULT_OBJECTIVE + block
 
 
 def question_was_defaulted(args, case_dir: Path) -> bool:
     """True when neither -q nor the case named an objective."""
     from core.investigation_tasks import DEFAULT_OBJECTIVE
-    return _resolve_case_question(args, case_dir) == DEFAULT_OBJECTIVE and not (
+    return _resolve_case_question(args, case_dir, weak_block=False) == DEFAULT_OBJECTIVE and not (
         getattr(args, "question", None) or "").strip()
 
 
@@ -633,26 +700,10 @@ def _check_brief_fences(args, case_dir: Path, *, refuse: bool) -> None:
 def _run_investigation(args, case_dir: Path, command: str = "run",
                        lock_fd: int | None = None, client=None):
     """Shared body of `run` and `train`: build the agent, run the full
-    investigation, and return the finished Agent (stats populated). A
-    requested stop (the dashboard's Stop or a kill -TERM, routed through the
-    interrupt and recorded as stop_requested by the stage it reached) is an
-    ending, not a fault: it leaves in one line on stderr, never a traceback,
-    with exit code 2 (the documented code of a run stopped before it
-    finished, so a shell's `atlas run && next` does not carry on); a Ctrl+C
-    keeps its interrupt."""
-    try:
-        return _run_investigation_body(args, case_dir, command, lock_fd=lock_fd, client=client)
-    except KeyboardInterrupt:
-        if not _STOP_REQUESTED:
-            raise
-        reports = Path(case_dir) / "reports"
-        written = reports.is_dir() and any(p.is_file() for p in reports.iterdir())
-        print("Run stopped on request" + ("; report written" if written else ""), file=sys.stderr)
-        sys.exit(2)
-
-
-def _run_investigation_body(args, case_dir: Path, command: str = "run",
-                            lock_fd: int | None = None, client=None):
+    investigation, and return the finished Agent (stats populated). An
+    interrupt (a Ctrl+C, or a requested stop routed through one) is recorded
+    by the stage it reached and leaves as the interrupt; main gives a
+    requested stop its ending (_end_requested_stop)."""
     from agent.prompts import build_system_prompt, initial_user_message
 
     if getattr(args, "json", False):
@@ -683,13 +734,16 @@ def _run_investigation_body(args, case_dir: Path, command: str = "run",
         from tools.tool_capabilities import missing_binaries
         _missing = missing_binaries()
         if _missing:
-            print("atlas: programs not found on PATH — their tools will fail when called: "
+            print("atlas: programs missing or unable to start — their tools will fail when called: "
                   + ", ".join(f"{b} ({ns})" for ns, b in _missing), file=sys.stderr)
         from tools.tool_capabilities import missing_modules
         _mods = missing_modules()
         if _mods:
             print("atlas: Python modules not installed — their tools will fail when called: "
                   + ", ".join(f"{m} ({ns})" for ns, m in _mods), file=sys.stderr)
+        _unset = _unconfigured_line()
+        if _unset:
+            print(_unset, file=sys.stderr)
     except Exception:  # noqa: BLE001
         pass
 
@@ -704,7 +758,7 @@ def _run_investigation_body(args, case_dir: Path, command: str = "run",
     run_case_id = _run_case_id(args, case_dir)
     _trace_path = _open_trace_before_plane_a(case_dir, case_id=run_case_id)
     from core.incremental import plane_a_scan
-    _route_sigterm()        # a Stop during the evidence stage is recorded as one
+    _route_sigterm(case_dir)    # a Stop during the evidence stage is recorded as one
     intake = _IntakeStatus(case_dir)
     # The record is settled by whatever ends the process before the session
     # takes it over (_IntakeStatus); a session's own record always stands.
@@ -796,18 +850,21 @@ def _run_investigation_body(args, case_dir: Path, command: str = "run",
             _remote_sync_up(remote_cfg, agent.ui)
 
         def _settle() -> None:
-            run_lock.release(_run_lock_fd)
-            if remote_cfg is not None:
-                _remote_sync_down(remote_cfg, agent.ui)
-            else:
-                # Local runs only: remote mounts live on the VM, not under this
-                # case dir. Unmount anything the run left mounted so it neither
-                # leaks across runs nor trips a later clear_case_run.
-                _teardown_local_mounts(case_dir, agent.ui)
-            # Restore the answer key so the reviewer/grader (and the next run) see
-            # it. Guaranteed on the normal path, on LLMError (sys.exit runs the
-            # finally), and on any other exception.
-            _paths.restore_answer_keys(stashed)
+            try:
+                run_lock.release(_run_lock_fd)
+                if remote_cfg is not None:
+                    _remote_sync_down(remote_cfg, agent.ui)
+                else:
+                    # Local runs only: remote mounts live on the VM, not under this
+                    # case dir. Unmount anything the run left mounted so it neither
+                    # leaks across runs nor trips a later clear_case_run.
+                    _teardown_local_mounts(case_dir, agent.ui)
+            finally:
+                # Restore the answer key so the reviewer/grader (and the next run) see
+                # it. Guaranteed on the normal path, on LLMError (sys.exit runs the
+                # finally), on any other exception, and when the teardown
+                # above raised.
+                _paths.restore_answer_keys(stashed)
 
         return _run_agent_session(args, case_dir, agent, system, user, cleanup=_settle)
 
@@ -822,16 +879,22 @@ def _run_agent_session(args, case_dir: Path, agent, system: str, user: str, *,
     notification sent. ``cleanup`` runs first in the finally, whatever the
     ending: lock release, mounts, remote sync.
 
+    The stop record of the session before this one is retired first, inside
+    the try: it states how that session ended, and this session's own stop
+    writes its own record in the finally, whatever happened in between.
+
     Returns the agent on a clean ending; re-raises KeyboardInterrupt after
     settling; exits 1 after a provider failure.
     """
     from agent.llm import LLMError
+    from core.investigation_exit import drop_stop_record
     interrupted = False
     # A stop mid-turn goes through the interrupt path, which persists the
     # status and writes the report.
-    _route_sigterm()
+    _route_sigterm(case_dir)
     llm_error: Exception | None = None
     try:
+        drop_stop_record(case_dir)
         agent.run(system, user)
     except LLMError as e:
         # Persisted in the finally below. A provider failure (LLMError covers
@@ -852,7 +915,19 @@ def _run_agent_session(args, case_dir: Path, agent, system: str, user: str, *,
         _arm_exit_signals()
         _stop_tool_children()
         if cleanup is not None:
-            cleanup()
+            # A teardown that raises is said and the ending goes on: the
+            # exit report, the record and the notification are owed
+            # whatever the teardown did. Its steps catch their own
+            # failures (an unmount, a remote sync), so what raises is a
+            # ui line on a stream with no reader, or a bug. An interrupt
+            # or an exit raised in it is not caught; the line itself may
+            # find stderr closed.
+            try:
+                cleanup()
+            except Exception as exc:  # noqa: BLE001
+                with contextlib.suppress(OSError, ValueError):
+                    print(f"atlas: the run's teardown failed ({exc!r}); "
+                          "its ending is recorded all the same", file=sys.stderr)
         if interrupted or llm_error is not None or _exc_val is not None:
             stats = dict(getattr(agent, "stats", None) or {})
             if interrupted:
@@ -866,6 +941,9 @@ def _run_agent_session(args, case_dir: Path, agent, system: str, user: str, *,
                 stats["finish_status"] = "error"
                 stats["stopped_reason"] = "crashed"
                 stats["error"] = f"{_exc_type.__name__}: {_exc_val}"
+            # The reasons of a label the run's own end set do not describe
+            # an interrupt or an error.
+            stats.pop("finish_reasons", None)
             # A stop is still an end: every abnormal branch owes the report
             # the findings support (the dashboard Stop button lands here too).
             # No model call on this path: whatever ended the run may be
@@ -894,10 +972,42 @@ def _run_agent_session(args, case_dir: Path, agent, system: str, user: str, *,
         sys.exit(1)
     # Clean return: the run ended on its own terms, so the narrative upgrade
     # over the deterministic report is worth its model calls.
-    _ensure_report_on_exit(case_dir, agent, allow_llm=True)
+    try:
+        _ensure_report_on_exit(case_dir, agent, allow_llm=True)
+        _settle_finish_status(case_dir, agent)
+    except KeyboardInterrupt:
+        # An interrupt inside the final assembly ends the run interrupted:
+        # the clean end's label and its reasons are not this ending's.
+        stats = dict(getattr(agent, "stats", None) or {})
+        stats.update(finish_status="interrupted", stopped_reason=_interrupt_reason())
+        stats.pop("finish_reasons", None)
+        agent.stats = stats
+        _persist_run_status(case_dir, stats)
+        _notify_run_finished(case_dir, stats)
+        raise
     _persist_run_status(case_dir, agent.stats)
     _notify_run_finished(case_dir, agent.stats)
     return agent
+
+
+def _settle_finish_status(case_dir: Path, agent) -> None:
+    """After the final assembly: the part of the label a report decides is
+    read again from the record that assembly wrote
+    (core.investigation_exit.settle_after_report), before the status is
+    persisted, the notification sent and the caller reads the label (brain
+    gate, exit code). A change is logged and said once. Never fails the
+    exit."""
+    try:
+        from core.investigation_exit import settle_after_report
+        stats = getattr(agent, "stats", None)
+        change = settle_after_report(case_dir, stats) if isinstance(stats, dict) else None
+        if not change:
+            return
+        agent._log({"event": "finish_status_settled", **change})
+        agent.ui.info(f"finish status after the final report: {change['from']} -> {change['to']}"
+                      + (f" ({', '.join(sorted(change['reasons']))})" if change["reasons"] else ""))
+    except Exception as e:  # noqa: BLE001 - never mask the run's own exit
+        print(f"atlas: could not settle the finish status after the report: {e}", file=sys.stderr)
 
 
 def _reports_at_exit(case_dir: Path, agent, stats: dict, interrupted: bool) -> None:
@@ -910,7 +1020,7 @@ def _reports_at_exit(case_dir: Path, agent, stats: dict, interrupted: bool) -> N
     _ensure_report_on_exit(case_dir, agent, allow_llm=False)
     if interrupted:
         _compose_at_stop(case_dir, stats)
-        _ensure_report_on_exit(case_dir, agent, allow_llm=False)
+        _ensure_report_on_exit(case_dir, agent, allow_llm=False, again=True)
 
 
 def _record_stop_pending(case_dir: Path, stats: dict) -> None:
@@ -948,7 +1058,7 @@ def _compose_at_stop(case_dir: Path, stats: dict) -> None:
 
 
 def _ensure_report_on_exit(case_dir: Path, agent, *,
-                           allow_llm: bool = True) -> None:
+                           allow_llm: bool = True, again: bool = False) -> None:
     """A run that stops before the analyst writes the report — turn cap,
     wall clock, stall, provider failure, crash — still owes one.
 
@@ -957,7 +1067,9 @@ def _ensure_report_on_exit(case_dir: Path, agent, *,
     marked as written on exit so nobody mistakes it for the reviewed report.
     ``allow_llm`` decides whether the narrative projection is then attempted
     over it — off on the abnormal branches, where the exit path must not make
-    a network call it cannot cancel.
+    a network call it cannot cancel. ``again``: the second write of a stop,
+    after the answers were composed; it says what changed instead of
+    repeating the first write's lines.
     """
     try:
         from core.report_exit import write_exit_report
@@ -973,6 +1085,9 @@ def _ensure_report_on_exit(case_dir: Path, agent, *,
             agent.stats["auto_report"] = res["path"]
         except Exception:  # noqa: BLE001 - a half-dead agent still gets the file
             pass
+        if again:
+            print(f"atlas: rewrote {res['path']} with the answers composed at the stop", file=sys.stderr)
+            return
         print(f"atlas: no final report was written ({reason}) — wrote "
               f"{res['path']} from {res['findings']} finding(s) "
               f"({res['source']})", file=sys.stderr)
@@ -1047,6 +1162,16 @@ def _persist_run_status(case_dir: Path, stats: dict) -> None:
             "updated_at": datetime.now(timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"),
         })
+        # Why the label is not complete, and what is disclosed beside it
+        # (the dashboard reads the disclosure). The reasons belong to the
+        # label written with them: stats that carry none (an interrupt, an
+        # error, a complete run) remove an earlier write's from the file.
+        if stats.get("finish_reasons"):
+            existing["finish_reasons"] = stats["finish_reasons"]
+        else:
+            existing.pop("finish_reasons", None)
+        if isinstance(stats.get("coverage_disclosure"), dict):
+            existing["coverage_disclosure"] = stats["coverage_disclosure"]
         # The last report assembly's answer counts (composed, cached,
         # fallback with reasons, when), written beside the report by
         # core.report_assemble, so the dashboard and the audit see them
@@ -1058,6 +1183,15 @@ def _persist_run_status(case_dir: Path, stats: dict) -> None:
                 existing["answers"] = answers
         except (OSError, ValueError, ImportError):
             pass
+        # The host reports an ending left behind the recorded state, each
+        # with the reason its stamp holds (core.report_exit): a report that
+        # is not current is in the run's record, not only on the console.
+        from core.report_exit import host_reports_behind
+        behind = host_reports_behind(case_dir)
+        if behind:
+            existing["host_reports_behind"] = behind
+        else:
+            existing.pop("host_reports_behind", None)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".json.tmp")
         tmp.write_text(
@@ -1071,7 +1205,8 @@ def _persist_run_status(case_dir: Path, stats: dict) -> None:
 class _IntakeStatus:
     """The run's record while the evidence is fingerprinted, before any
     session writes one. The dashboard reads .atlas/run_status.json for
-    whether a run is alive (its pid) and what it is doing (``activity``), and
+    whether a run is alive (its process: pid and start time,
+    core.run_state.own_process) and what it is doing (``activity``), and
     the first fingerprinting of a large case takes many minutes. ``progress``
     is the scan's listener (core.evidence_catalog.scan_evidence), ``stage``
     hears the later steps (core.incremental.plane_a_scan); ``settle``
@@ -1098,7 +1233,7 @@ class _IntakeStatus:
     def _write(self, activity: str, **ending) -> None:
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         record = {"stopped_reason": "running", "finish_status": "", "turns": 0,
-                  "activity": activity, **ending, "pid": os.getpid(),
+                  "activity": activity, **ending, **_own_process(),
                   "started_at": os.environ.get("ATLAS_RUN_STARTED_AT") or now,
                   "updated_at": now}
         self._put(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
@@ -2029,6 +2164,15 @@ def _finalize_report_snapshots(
     return snap
 
 
+def _sections_left(asm: dict, label: str = "stale left") -> str:
+    """What an assembly leaves open, for a repair command's closing line:
+    the stale sections and those the model did not write in full (stored
+    incomplete; a regeneration asks for them again)."""
+    incomplete = asm.get("incomplete_sections") or []
+    return (f"{label}: {', '.join(asm.get('stale_sections') or []) or 'none'}"
+            + (f"; not written in full by the model: {', '.join(incomplete)}" if incomplete else ""))
+
+
 def cmd_rerun(args) -> None:
     """Incremental investigation: Plane A always; Plane B regenerates stale sections unless --no-agent."""
     _stamp_run_start()
@@ -2136,9 +2280,12 @@ def cmd_rerun(args) -> None:
 
     _check_brief_fences(args, Path(case), refuse=False)
     if persist:
-        _route_sigterm()    # a Stop during the evidence stage is recorded as one
+        _route_sigterm(Path(case))  # a Stop during the evidence stage is recorded as one
     intake = _IntakeStatus(Path(case)) if persist else None
-    try:
+    # Whatever ends the process from the scan to its printed report (an
+    # error, a stop, a stdout with no reader) settles the record
+    # (_IntakeStatus); a record settled inside the block stands.
+    with intake or contextlib.nullcontext():
         result = plane_a_scan(
             case,
             persist=persist,
@@ -2152,22 +2299,18 @@ def cmd_rerun(args) -> None:
             progress=intake.progress if intake else None,
             stage=intake.stage if intake else None,
         )
-    except BaseException as e:
-        if intake:
-            intake.settle(e)
-        raise
-    # The intake record stands for the session that follows; without one,
-    # the previous run's record comes back.
-    if intake and not (result.get("success") and (result.get("work") or {}).get("pending")
-                       and not args.no_agent
-                       and not getattr(args, "regenerate_sections", False)
-                       and not getattr(args, "assemble_report", False)):
-        intake.settle(error="" if result.get("success")
-                      else f"rerun scan failed: {result.get('error')}")
-    text = format_plane_a_report(result)
-    print(text)
-    if args.json:
-        print(json.dumps(result, indent=2, default=str))
+        # The intake record stands for the session that follows; without one,
+        # the previous run's record comes back.
+        if intake and not (result.get("success") and (result.get("work") or {}).get("pending")
+                           and not args.no_agent
+                           and not getattr(args, "regenerate_sections", False)
+                           and not getattr(args, "assemble_report", False)):
+            intake.settle(error="" if result.get("success")
+                          else f"rerun scan failed: {result.get('error')}")
+        text = format_plane_a_report(result)
+        print(text)
+        if args.json:
+            print(json.dumps(result, indent=2, default=str))
 
     if not result.get("success"):
         sys.exit(2)
@@ -2189,7 +2332,7 @@ def cmd_rerun(args) -> None:
                 print(f"  error {e.get('section_id')}: {e.get('error')}", file=sys.stderr)
         asm = assemble_report(case, fmt=report_fmt)
         print(f"Assembled ({asm.get('format')}): {asm.get('output_path')} "
-              f"(stale left: {', '.join(asm.get('stale_sections') or []) or 'none'})")
+              f"({_sections_left(asm)})")
         _finalize_report_snapshots(
             case, result, regen_result=gen,
             trigger="regenerate-sections", fp_before=fp_before,
@@ -2205,7 +2348,7 @@ def cmd_rerun(args) -> None:
             if not asm.get("success"):
                 sys.exit(f"atlas rerun --assemble-report failed: {asm.get('error')}")
             print(f"Assembled ({asm.get('format')}): {asm.get('output_path')} "
-                  f"(stale: {', '.join(asm.get('stale_sections') or []) or 'none'})")
+                  f"({_sections_left(asm, 'stale')})")
         _finalize_report_snapshots(
             case, result, trigger="assemble-report", fp_before=fp_before,
         )
@@ -2224,7 +2367,6 @@ def cmd_rerun(args) -> None:
     if work.get("pending"):
         # The intake record stands for this session; whatever ends the
         # process before the session takes it over settles it (_IntakeStatus).
-        import contextlib
         with intake or contextlib.nullcontext():
             _require_sudo_preflight(args, Path(case))
             gen = _run_plane_b(args, Path(case), result, report_fmt)
@@ -2253,7 +2395,7 @@ def cmd_rerun(args) -> None:
     sections = (man.get("sections") or {}) if isinstance(man, dict) else {}
     stale_or_missing = [
         sid for sid, meta in sections.items()
-        if (meta or {}).get("status") in ("stale", "missing")
+        if (meta or {}).get("status") in ("stale", "missing", "incomplete")
     ]
     gen: dict = {}
     if stale_or_missing or not sections:
@@ -2269,7 +2411,7 @@ def cmd_rerun(args) -> None:
         asm = assemble_report(case, fmt=report_fmt)
         print(
             f"Assembled ({asm.get('format')}): {asm.get('output_path')} "
-            f"(stale left: {', '.join(asm.get('stale_sections') or []) or 'none'})"
+            f"({_sections_left(asm)})"
         )
     else:
         print("The report is current; use --assemble-report to stitch it anyway.")
@@ -2361,7 +2503,7 @@ def _run_plane_b(
     asm = assemble_report(case_dir, fmt=report_fmt)
     print(
         f"Assembled ({asm.get('format')}): {asm.get('output_path')} "
-        f"(stale left: {', '.join(asm.get('stale_sections') or []) or 'none'})"
+        f"({_sections_left(asm)})"
     )
     return gen
 
@@ -2480,8 +2622,13 @@ def cmd_case_autofill(args) -> None:
     unsure = proposal["unsure"]
     add_request = proposal["investigation_requests_empty"]
     prior = proposal["prior_knowledge"]
+    env = proposal.get("environment") or []
+    for u in proposal.get("environment_unread") or []:
+        print(f"Environment row not read: {u['row']} ({u['reason']})")
+    if proposal.get("environment_note"):
+        print(proposal["environment_note"])
 
-    if not rows and not unsure and not add_request and not prior:
+    if not rows and not unsure and not add_request and not prior and not env:
         print("atlas autofill: CASE.md is already up to date — nothing to add.")
         return
 
@@ -2544,11 +2691,25 @@ def cmd_case_autofill(args) -> None:
                     "Rewrite the section as shown?", not rewrite["dropped"]):
                 rewrite = None
 
+    # Environment candidates are facts of the evidence, never the owner's
+    # word: each is asked for with "no" as the default, and --yes adds none.
+    env_rows: list[dict] = []
+    if env:
+        print(f"\n{len(env)} Environment candidate(s) from the system baseline:")
+        for c in env:
+            print(f"  {c['kind']:7} {c['value']:20} {c['basis']}")
+            if not args.yes and _ask_yn(f"  Is {c['value']} the owner's? Add it to the Environment table", False):
+                env_rows.append({"kind": c["kind"], "value": c["value"], "notes": c["basis"]})
+        if args.yes:
+            print("  (--yes adds none of them: answer per row without --yes to keep one)")
+
     print(f"\n{len(rows)} Evidence Links row(s) to add:")
     for r in rows:
         print(f"  {r['label']:20} {r['kind']:10} {r['path']}")
     if add_request:
         print(f"  + standard Investigation Request: {case_autofill.STANDARD_REQUEST!r}")
+    for r in env_rows:
+        print(f"  + Environment row: {r['kind']} {r['value']}")
 
     if not args.yes and not _ask_yn("Apply these changes to CASE.md?", True):
         print("atlas autofill: aborted — nothing was written.")
@@ -2556,8 +2717,11 @@ def cmd_case_autofill(args) -> None:
 
     current_md = read_case_md(case)
     try:
-        new_md = case_autofill.splice_case_md(
-            current_md, rows, add_standard_request=add_request)
+        new_md = current_md
+        if rows or add_request:
+            new_md = case_autofill.splice_case_md(
+                current_md, rows, add_standard_request=add_request)
+        new_md = case_autofill.splice_environment(new_md, env_rows)
         if rewrite:
             new_md = case_autofill.splice_prior_knowledge(
                 new_md, rewrite["knowledge"], requests=rewrite["requests"])
@@ -2687,6 +2851,29 @@ def _doctor_binding(name: str, provider, provider_profiles, providers) -> str:
     return line
 
 
+def _unconfigured_line() -> str:
+    """The run-start line naming each configuration a probe reports absent
+    (an API key) with the tools it serves; "" when none is. Names only,
+    never a value."""
+    from tools.tool_capabilities import AVAILABILITY_PROBES, missing_probed
+    unset: dict[str, list[str]] = {}
+    for tool, what in missing_probed():
+        if len(AVAILABILITY_PROBES.get(tool, ())) > 3:   # carries an operator route: configuration
+            unset.setdefault(what.removeprefix("no ").removesuffix(" configured"), []).append(tool)
+    if not unset:
+        return ""
+    return ("atlas: not configured — their tools answer 'not configured' when called: "
+            + "; ".join(f"{k} ({', '.join(v)})" for k, v in unset.items()))
+
+
+def _enrichment_key_lines() -> list[str]:
+    """One doctor line per variable the keyed look-ups read: set or NOT
+    SET, read as the look-ups read it (blank counts as unset)."""
+    from tools.enrichment import KEY_VARS, _env
+    return [f"Enrichment key   : {var} {'set' if _env(var) else 'NOT SET'}"
+            for names in KEY_VARS.values() for var in names]
+
+
 def cmd_doctor(args) -> None:
     from core import provider_profiles, providers
 
@@ -2766,6 +2953,9 @@ def cmd_doctor(args) -> None:
             os.environ.get("DAIR_BACKEND") or "").strip() == "claude":
         print("NOTE: REASON_BACKEND/DAIR_BACKEND=claude is no longer supported. "
               "Configure a provider, Anthropic included, with `atlas provider setup`.")
+
+    for line in _enrichment_key_lines():
+        print(line)
 
     from agent.tui import resolve_live_skin
     print(f"LIVE skin        : {resolve_live_skin()}  "
@@ -3412,6 +3602,16 @@ def cmd_share_status(args) -> None:
         print(f"  path:     {st['share_path']}")
         print(f"  user:     {st['share_user']}"
               f"  (Samba password {'set' if st['password_set'] else 'NOT SET — run: bin/atlas share passwd'})")
+        # testparm reads the configuration, not the running daemon.
+        encryption = st.get("encryption") or ""
+        if encryption == "required":
+            print("  configured encryption: required"
+                  f"  (min protocol {st.get('min_protocol') or 'could not be read'})")
+        elif encryption:
+            print(f"  configured encryption: {encryption}"
+                  "  WARNING: not 'required' — rerun: bin/atlas share enable")
+        else:
+            print("  configured encryption: could not be read — rerun: bin/atlas share enable")
 
 
 def cmd_share_enable(args) -> None:
@@ -3449,6 +3649,19 @@ def cmd_share_passwd(args) -> None:
     print("Samba share password set.")
 
 
+def _refuse_frozen_pack(target: Path, case_dir: Path, remedy: str) -> None:
+    """Exit when ``target`` lies in a frozen report pack of the case, at any
+    depth and through any link (``reports/latest``): a pack is the record of
+    what one run delivered, and no writer adds to it or replaces a file of it."""
+    from core.report_snapshots import is_snapshot_path
+    real = Path(os.path.realpath(target))
+    pack = next((p.parent for p in (real, *real.parents)
+                 if is_snapshot_path(p, case_dir)), None)
+    if pack is not None:
+        sys.exit(f"atlas: {target} is inside the frozen report snapshot "
+                 f"reports/{pack.name}; a snapshot is never written to. {remedy}")
+
+
 def cmd_report(args) -> None:
     case_dir = _resolve_case(args.case)
     if case_dir is None:
@@ -3470,6 +3683,9 @@ def cmd_report(args) -> None:
             str(case_dir))
         out_dir = str(Path(args.output).expanduser()) if args.output \
             else str(case_dir / "exports")
+        _refuse_frozen_pack(Path(out_dir, "export"), case_dir,
+                            "Pass --output with a directory outside reports/, or "
+                            "leave it out for the case's exports/.")
         if args.format == "navigator":
             r = write_navigator(case_id, findings, out_dir)
             if not r.get("success"):
@@ -3500,6 +3716,20 @@ def cmd_report(args) -> None:
         ui.info(f"report: {report}")
         ui.markdown(text)
         return
+    # Where the render goes is settled here, before anything is rendered:
+    # --output, else beside the report. The report can be a file of a frozen
+    # pack (default_report falls back to the newest pack when reports/ holds
+    # no report), so "beside the report" is checked like any --output.
+    suffix = "." + args.format  # md, html or pdf
+    out = Path(args.output).expanduser() if args.output else report.with_suffix(suffix)
+    if not args.output and out == report:
+        print(text, end="")
+        return
+    # The example sits outside reports/: a render written into the reports/
+    # root counts as a deliverable there and is frozen into the next pack.
+    _refuse_frozen_pack(out, case_dir,
+                        f"To render {report.name}, pass --output with a file outside "
+                        f"reports/, for example --output /tmp/{report.stem}{suffix}")
     if args.format == "pdf":
         from core.report_pdf import render_pdf
         try:
@@ -3507,24 +3737,12 @@ def cmd_report(args) -> None:
                               case_id=os.path.basename(case_dir))
         except RuntimeError as exc:
             sys.exit(f"atlas: {exc}")
-        out = (Path(args.output).expanduser() if args.output
-               else report.with_suffix(".pdf"))
         out.write_bytes(data)
-        print(f"atlas: wrote {out}")
-        return
-    if args.format == "md":
-        rendered, suffix = text, ".md"
-    else:  # html
+    elif args.format == "html":
         from agent.report import render_html
-        rendered, suffix = render_html(text, title=report.stem), ".html"
-    if args.output:
-        out = Path(args.output).expanduser()
+        out.write_text(render_html(text, title=report.stem), encoding="utf-8")
     else:
-        out = report.with_suffix(suffix)
-        if out == report:
-            print(text, end="")
-            return
-    out.write_text(rendered, encoding="utf-8")
+        out.write_text(text, encoding="utf-8")
     print(f"atlas: wrote {out}")
 
 
@@ -4180,9 +4398,12 @@ def build_parser() -> argparse.ArgumentParser:
                                "artifacts from the trace: an ATT&CK "
                                "Navigator layer or a STIX 2.1 bundle + "
                                "IOC CSV")
-    p_report.add_argument("--output", help="write to this file (md/html) "
+    p_report.add_argument("--output", help="write to this file (md/html/pdf) "
                                            "or directory (navigator/stix) "
-                                           "instead of the default")
+                                           "instead of the default; never "
+                                           "inside a frozen report snapshot "
+                                           "(reports/initial_report, "
+                                           "reports/rerun_NNNN, reports/latest)")
     p_report.set_defaults(func=cmd_report)
 
     p_write_report = sub.add_parser(
@@ -4742,7 +4963,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     _bootstrap_env()
-    args.func(args)
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        # The one frame every command passes: the interrupt of a routed
+        # SIGTERM ends here as a requested stop, whichever command routed it
+        # (_route_sigterm). A Ctrl+C keeps its interrupt.
+        if not _STOP_REQUESTED:
+            raise
+        _end_requested_stop()
 
 
 if __name__ == "__main__":

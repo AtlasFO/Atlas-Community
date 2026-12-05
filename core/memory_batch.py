@@ -39,6 +39,9 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+# One liveness test and one /proc reader for every recorded pid.
+from core.run_state import pid_alive as _alive, proc_state as _proc_state
+
 BATCH_DIR = "memory_batch"
 BUSY_DIR = "busy"
 # A busy mark older than this is a call that died without removing it (the
@@ -134,16 +137,6 @@ def unmark_busy(mark: Optional[Path]) -> None:
             pass
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True                              # exists, owned by someone else
-    return True
-
-
 def _live_mark(p: Path, now: float) -> bool:
     """A fresh mark of a live process's foreground call (a lane's mark,
     named pid-seq-lane, is never one)."""
@@ -191,37 +184,12 @@ def owners_path(case_dir: str | os.PathLike) -> Path:
     return batch_dir(case_dir) / "owners.json"
 
 
-def _proc_state(pid: int) -> tuple[str, str] | None:
-    """(kernel start time, state letter) of ``pid`` from /proc, or None when
-    no such process exists; ("", "") when /proc cannot be read."""
-    try:
-        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as f:
-            data = f.read()
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
-        return ("", "")
-    fields = data.rsplit(")", 1)[-1].split()
-    return (fields[19] if len(fields) > 19 else "", fields[0] if fields else "")
-
-
 def owner_alive(owner: dict[str, Any]) -> bool:
-    """A recorded owner is alive when a process with its pid exists, is no
-    zombie, and has its recorded start time (a reused pid is another
-    process). /proc unreadable: alive (never stop on a doubt)."""
-    try:
-        pid = int(owner.get("pid"))
-    except (TypeError, ValueError):
-        return False
-    st = _proc_state(pid)
-    if st is None:
-        return False
-    start, state = st
-    if not start and not state:
-        return _alive(pid)
-    if state == "Z":
-        return False
-    return not owner.get("start") or start == str(owner.get("start"))
+    """A recorded owner is alive while its pid still names the process that
+    was recorded: it exists, is no zombie, and has the recorded start time
+    (a reused pid is another process). /proc silent: the signal probe's
+    answer (never stop on a doubt). core.run_state.pid_alive."""
+    return _alive(owner.get("pid"), owner.get("start"))
 
 
 def add_owner(case_dir: str | os.PathLike, pid: int | None = None) -> None:

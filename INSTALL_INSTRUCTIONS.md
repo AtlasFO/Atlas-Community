@@ -52,7 +52,7 @@ Two ways to install Atlas — pick one:
        pyhindsight) cannot be installed without them
      - `apt` / GitHub and the tools' own download sites (the installer
        downloads the tools no distribution packages: Chainsaw, Hayabusa,
-       RegRipper, INDXParse, odl.py, Detect It Easy, Velociraptor and jphide
+       RegRipper, INDXParse, Vinetto, odl.py, Detect It Easy, Velociraptor and jphide
        at the versions pinned in `install-versions.env`, DensityScout at a
        fixed build, and the EZ Tools, the SigmaHQ rule set, the Didier
        Stevens PDF tools, bulk_extractor and radare2 at their current
@@ -121,7 +121,7 @@ What it does (idempotent — safe to re-run):
   `qemu-utils` also serves the read-only raw views of VMDK, VHD, VHDX, QCOW2 and VDI
   containers, which need `/dev/fuse` (without it a raw copy is made instead)
 - Installs the Python packages from `requirements.txt` (pip, from PyPI) and a few that
-  are not on PyPI, at pinned commits from GitHub: INDXParse, and the two Chromium
+  are not on PyPI, at pinned commits from GitHub: INDXParse, Vinetto, and the two Chromium
   readers behind `misc.hindsight_chrome` (`ccl_chromium_reader`, `ccl_simplesnappy`,
   installed `--no-deps` with Brotli and zstd, then proved by importing
   pyhindsight's Chrome module; a failure there is a warning, never an abort)
@@ -129,7 +129,7 @@ What it does (idempotent — safe to re-run):
   pieces a SIFT box would otherwise have provided
 - Installs the tools no distribution packages. At the versions pinned in
   `install-versions.env`: Chainsaw with its own event-log and $MFT rules, Hayabusa with
-  its rule set, RegRipper, INDXParse (pip, into the venv), odl.py, Detect It Easy,
+  its rule set, RegRipper, INDXParse and Vinetto (pip, into the venv), odl.py, Detect It Easy,
   Velociraptor's client binary, jphide/jpseek. DensityScout at a fixed build. At their
   current upstream version, not pinned: the EZ Tools (with SrumECmd; needs the .NET 9
   runtime), the SigmaHQ rule set Chainsaw hunts with, the Didier Stevens PDF tools, and
@@ -267,7 +267,7 @@ Tour: `docs/dashboard.md`.
 | A tool shows *missing* on Settings → Tool health | The row names what should have installed it; re-run `./install.sh` (idempotent) or install it by hand as the row says. *Optional* rows (Detect It Easy, rizin, zeek/suricata) are not errors |
 | A run recorded no findings for a technique you expected | Check Settings → Tool health for the tool's program first; a missing program is marked in the model's manifest and never called |
 | Want to remove everything `install.sh` added | `./uninstall.sh` (add `--dry-run` to preview first) — never touches `~/cases`, `.env`, or the repo checkout |
-| `install.sh` warns that `xmount` is not installable alongside GIFT PPA's Plaso | Expected on Ubuntu: the archive's `xmount` and GIFT's `libewf` conflict. `ewfmount` and `qemu-img` cover Atlas's own tools; to build `xmount` from source anyway, see `docs/xmount-manual-install.md` |
+| `install.sh` warns that `xmount` is not installable alongside GIFT PPA's Plaso | Expected on Ubuntu: the archive's `xmount` and GIFT's `libewf` conflict. `ewfmount` and `qemu-img` cover E01 and the virtual-disk formats for Atlas's own tools but have no AFF reader; to build `xmount` from source anyway (it reads AFF), see `docs/xmount-manual-install.md` |
 | Not on Debian/Ubuntu | `install.sh` refuses to run automated — see `docs/other-distros.md` |
 
 More detail: root `README.md`, `docs/try-it-out.md`, `docs/dashboard.md`, `docs/docker.md`.

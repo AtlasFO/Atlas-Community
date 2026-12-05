@@ -678,7 +678,7 @@ class TestWxTCmd:
         r = ez_wxtcmd(db, out_dir)
         assert r["success"] is False
         assert "SQLite.Interop.dll" in r["error"]
-        assert "plaso" in r["hint"]
+        assert "table.table_schema" in r["hint"] and "plaso" in r["hint"]
 
     def test_unrelated_prior_artifact_is_not_credited(self, mock_dotnet, db, out_dir):
         """A CSV another tool already left in analysis/ must not count as output."""
@@ -772,7 +772,7 @@ class TestSqleCmd:
         r = ez_sqlecmd(db, out_dir)
         assert r["success"] is False
         assert "SQLite.Interop.dll" in r["error"]
-        assert "plaso" in r["hint"]
+        assert "table.table_schema" in r["hint"] and "plaso" in r["hint"]
 
 
 class TestRla:

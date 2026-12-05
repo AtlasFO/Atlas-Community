@@ -3,19 +3,21 @@ import re
 import subprocess
 import os
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core import run, ensure_mount_point, DEFAULT_TIMEOUT, VOL_TIMEOUT, PLASO_TIMEOUT, scale_timeout
 
-mcp = FastMCP("ewf")
+mcp = ToolServer("ewf")
 
 
-@mcp.tool()
+# digests_input: the hashes the result prints are of the one image the call
+# names (core citation's hash-pair rule binds them to it).
+@mcp.tool(meta={"digests_input": True})
 def ewf_info(image: str) -> dict:
     """Display E01 image metadata: acquisition hash, timestamps, notes, examiner info."""
     return run(["ewfinfo", image])
 
 
-@mcp.tool()
+@mcp.tool(meta={"digests_input": True})
 def ewf_verify(image: str) -> dict:
     """
     Verify E01 image integrity by recomputing and comparing MD5/SHA1 hashes.
@@ -105,11 +107,16 @@ def _largest_mountable_volume(mmls_stdout: str, ewf_device: str
     return None
 
 
+# The kernel driver for each file system mounted through the kernel (NTFS
+# goes through mount_ntfs): the optical ones carry no journal at all.
+_KERNEL_FSTYPE = {"exfat": "exfat", "fat": "vfat", "udf": "udf", "iso9660": "iso9660"}
+
+
 def _mount_fat_volume(ewf_device: str, mount_point: str, offset_bytes: int, fs: str) -> dict:
-    """Mount an exFAT or FAT volume read-only with the kernel's driver. A
-    read-only loop mount of the read-only EWF device writes nothing: neither
-    driver replays a journal, and a read-only mount leaves the volume's
-    dirty flag as it found it."""
+    """Mount an exFAT, FAT, UDF or ISO 9660 volume read-only with the
+    kernel's driver. A read-only loop mount of the read-only EWF device
+    writes nothing: none of these drivers replays a journal, and a
+    read-only mount leaves the volume's dirty flag as it found it."""
     existing = _existing_mount_of(ewf_device)
     if existing:
         mp, src, offset = existing
@@ -120,7 +127,7 @@ def _mount_fat_volume(ewf_device: str, mount_point: str, offset_bytes: int, fs: 
     err = ensure_mount_point(mount_point)
     if err:
         return err
-    fstype = "exfat" if fs == "exfat" else "vfat"
+    fstype = _KERNEL_FSTYPE.get(fs, "vfat")
     result = run(["mount", "-t", fstype, "-o", f"ro,loop,offset={offset_bytes},noexec,nosuid,nodev",
                   ewf_device, mount_point], needs_sudo=True)
     if result.get("success"):
@@ -295,8 +302,9 @@ def mount_full_image(image_e01: str, ewf_mount_point: str, fs_mount_point: str) 
     2. Read the partition table via mmls (a partitionless volume, as on
        many USB keys, is read at the device's start)
     3. Mount, read-only, the largest NTFS volume, or on a disk without one
-       the largest exFAT or FAT volume, to fs_mount_point (idempotent reuse
-       when already mounted). The result names the file system (fs_type).
+       the largest exFAT or FAT volume, or an optical disc's UDF or ISO 9660
+       volume, to fs_mount_point (idempotent reuse when already mounted).
+       The result names the file system (fs_type).
 
     An image with none of these volumes returns success=False with
     gate=non_ntfs: use tsk.*/plaso on the EWF device, which stays exposed;
@@ -331,6 +339,13 @@ def mount_full_image(image_e01: str, ewf_mount_point: str, fs_mount_point: str) 
         whole = _volume_type_at(ewf_device, 0)
         if whole:
             best = (0, 0, 512, whole)
+        else:
+            # Optical media (a CD or DVD image): UDF or ISO 9660 from the
+            # device's start, which The Sleuth Kit may not read (UDF).
+            from core.artifact_kind import optical_volume_at
+            optical = optical_volume_at(ewf_device, 0)
+            if optical:
+                best = (0, 0, 2048, optical)
     # mmls's own error is the answer; a silent exit 1 (no volume system, or
     # nothing it reads) says nothing, so the guidance below speaks instead.
     if best is None and not mmls_result["success"] and str(mmls_result.get("stderr") or "").strip():
@@ -340,9 +355,9 @@ def mount_full_image(image_e01: str, ewf_mount_point: str, fs_mount_point: str) 
             "success": False,
             "gate": "non_ntfs",
             "stderr": (
-                "No NTFS, exFAT or FAT volume found in the mmls output or at "
-                "the device's start. Use tsk.*/plaso/ez.* against the EWF "
-                "device or image for other file systems."
+                "No NTFS, exFAT, FAT, UDF or ISO 9660 volume found in the mmls "
+                "output or at the device's start. Use tsk.*/plaso/ez.* against "
+                "the EWF device or image for other file systems."
             ),
             "mmls": mmls_result["stdout"],
             "ewf_device": ewf_device,

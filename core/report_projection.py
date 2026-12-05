@@ -136,7 +136,7 @@ LEGACY_SECTION_ALIASES: dict[str, str] = {
 # stamped it (core.claim_graph._set_citation_fields).
 _CITATION_FIELDS = ("citation_status", "located_call_ids", "citation_detail")
 # The statuses Evidence Gaps discloses (and the pre-report warning names).
-_FLAGGED_CITATION_STATUSES = ("not_shown", "own_words")
+_FLAGGED_CITATION_STATUSES = ("not_shown", "own_words", "shown_apart")
 
 _REPORT_ROLE = "report"
 
@@ -272,6 +272,44 @@ def _load_section_body(case_dir: str | os.PathLike, section_id: str) -> dict[str
         return {"id": section_id, "prose": "", "format": "dfir_notes"}
 
 
+def statement_digest(statement: Any) -> str:
+    """sha256 of a statement with its whitespace normalised: what a title
+    or a narrative was written for, and what a later reader compares the
+    belief's statement of that moment with."""
+    return hashlib.sha256(" ".join(str(statement or "").split()).encode("utf-8")).hexdigest()
+
+
+def _statement_digests(case_dir: str | os.PathLike, section_id: str, context: dict[str, Any]) -> dict[str, str] | None:
+    """{node id: statement_digest} of the beliefs the Detailed Findings
+    body is written for; None for another section and for a context that
+    carries no belief. A statement can change in place under an unchanged
+    binding (a re-record of the same event rewrites it), so the ids a body
+    was bound to do not say which words its text was written about. A body
+    completed from stored prose (``stored_prose``) keeps, for each finding
+    that prose already heads, the digest stored with it: that block was
+    written for the statement of then, and one stored with none has none.
+    A stored body that records no digests at all (saved before they were
+    kept) is taken as written, as the assembler reads such a body: its
+    blocks are recorded for the statement of now, since no later write
+    would ask for a block dropped here again."""
+    nodes = [n for n in [*(context.get("conclusions") or []), *(context.get("claims") or [])]
+             if isinstance(n, dict) and n.get("id")]
+    if section_id != "detailed_findings" or not nodes:
+        return None
+    out = {str(n["id"]): statement_digest(n.get("statement")) for n in nodes}
+    stored = str(context.get("stored_prose") or "")
+    before = _load_section_body(case_dir, section_id).get("statement_digests") if stored.strip() else None
+    if isinstance(before, dict):
+        headed = set(_UNIT_HEADER_RE.findall(stored))
+        for n in nodes:
+            nid = str(n["id"])
+            if str(n.get("finding_id") or "") in headed:
+                out.pop(nid)
+                if before.get(nid):
+                    out[nid] = str(before[nid])
+    return out
+
+
 def _save_section_body(
     case_dir: str | os.PathLike,
     section_id: str,
@@ -289,6 +327,9 @@ def _save_section_body(
         "context_conclusion_ids": (context or {}).get("conclusion_ids") or [],
         "context_conflict_ids": (context or {}).get("conflict_ids") or [],
     }
+    written_for = _statement_digests(case_dir, section_id, context or {})
+    if written_for is not None:
+        body["statement_digests"] = written_for
     digest = hashlib.sha256(prose.encode("utf-8")).hexdigest()
     body["content_sha256"] = digest
     path = sections_dir(case_dir) / f"{section_id}.json"
@@ -332,7 +373,7 @@ def bind_claims_to_sections(
         CURRENT_BELIEF_STATUSES,
         load_graph,
         list_nodes,
-        node_in_report_scope,
+        report_membership,
     )
     from core.finding_index import ensure_finding_ids
     from core.paths import detect_case_id
@@ -350,8 +391,7 @@ def bind_claims_to_sections(
     except Exception:
         pass
 
-    def _include(n: dict) -> bool:
-        return node_in_report_scope(n, scope_f, host_f)
+    _include = report_membership(graph, scope_f, host_f, case_dir)
 
     claims = [
         n for n in list_nodes(graph, kind="claim")
@@ -516,7 +556,7 @@ def mark_stale_sections(
         if force_all:
             sec["status"] = "stale"
             stale.append(sid)
-        elif report_scope and sec.get("status") == "current" and (
+        elif report_scope and sec.get("status") in ("current", "incomplete") and (
             (sec.get("report_scope") or "") != report_scope.lower()
             or (sec.get("report_host") or "").lower() != (report_host or "").lower()
         ):
@@ -635,9 +675,9 @@ def section_context(
     on it having been made for that host.
     """
     from core.case_config import get_report_language
-    from core.claim_graph import get_node, load_graph, node_in_report_scope
+    from core.claim_graph import get_node, load_graph, report_membership, withdrawn_finding_lines
     from core.dependency_index import coverage_corrected
-    from core.finding_index import f_id_for
+    from core.finding_index import f_id_for, load_index
     from core.report_i18n import language_instruction, section_title
 
     section_id = resolve_section_id(section_id)
@@ -655,12 +695,13 @@ def section_context(
         )
     scope = (report_scope or "case").lower()
     host = (report_host or "").strip()
+    in_scope = report_membership(graph, scope, host, case_dir)
 
     def _nodes(ids: list[str]) -> list[dict]:
         out = []
         for i in ids:
             n = get_node(graph, i)
-            if n and node_in_report_scope(n, scope, host):
+            if n and in_scope(n):
                 out.append(_project(i, n))
         return out
 
@@ -698,15 +739,14 @@ def section_context(
         scope_style = (
             f" This is a HOST report"
             + (f" for host={host}." if host else ".")
-            + " Recommendations must be host-scoped only; do not include "
-            "estate-wide actions (krbtgt, domain-wide, containment of all "
-            "hosts). Point to the Estate Report for estate items."
+            + " Write about the findings recorded for this host, never about "
+            "the case as a whole. Write no recommendations and no next steps: "
+            "the response plan is listed by code."
         )
     elif scope == "estate":
         scope_style = (
-            " This is an ESTATE report. Include cross-host synthesis and "
-            "estate-scoped recommendations when findings show multi-host "
-            "impact."
+            " This is an ESTATE report. Include cross-host synthesis when "
+            "findings show multi-host impact."
         )
 
     anti = ""
@@ -742,8 +782,10 @@ def section_context(
             " Evidence Gaps: write about what is MISSING or unresolved"
             + (f" — the gap-flagged findings are {', '.join(flagged[:12])}"
                if flagged else "")
-            + ". You are shown every current finding so you can see the state "
-            "of the case: do NOT characterise the investigation as a whole "
+            + ". You are shown "
+            + ("the findings recorded for this host" if scope == "host"
+               else "every current finding so you can see the state of the case")
+            + ": do NOT characterise the investigation as a whole "
             "from the gaps (no 'nothing has been confirmed', no 'the case "
             "rests on one source', no 'no disk image has been referenced') "
             "unless the findings you were given actually say so. A finding with "
@@ -765,15 +807,18 @@ def section_context(
         for i, n in (graph.get("nodes") or {}).items():
             if (isinstance(n, dict) and n.get("kind") == "claim" and i not in bound
                     and n.get("citation_status") in _FLAGGED_CITATION_STATUSES
-                    and is_current_belief(n) and node_in_report_scope(n, scope, host)):
+                    and is_current_belief(n) and in_scope(n)):
                 flagged.append(_project(i, n))
 
     resolved_evidence: dict[str, Any] = {}
     if section_id == "detailed_findings":
         try:
             from core.evidence_resolver import resolve_nodes_evidence
+            # The graph's nodes, not their projections: the resolver reads
+            # the stored citation records and the cited call ids, which the
+            # projection leaves out of the prompt.
             resolved_evidence = resolve_nodes_evidence(
-                case_dir, list(claims) + list(conclusions),
+                case_dir, [get_node(graph, n["id"]) or n for n in [*claims, *conclusions]],
             )
         except Exception:
             resolved_evidence = {}
@@ -795,6 +840,9 @@ def section_context(
         "claims": claims,
         "conclusions": conclusions,
         "conflicts": conflicts,
+        "withdrawn": (withdrawn_finding_lines(graph, language, include=in_scope,
+                                              fids=load_index(case_dir).get("by_node_id"))
+                      if section_id == "appendix" else []),
         "flagged_claims": flagged,
         "resolved_evidence": resolved_evidence,
         "finding_tactics": tactics_map,
@@ -813,15 +861,25 @@ def section_context(
 def _citation_gap_line(n: dict, fid: str, stmt: str) -> str:
     """The Evidence Gaps line for a claim's stored citation status (one
     value, read here and by the dashboard): a finding no tool output shows,
-    or one resting on the run's own words, is disclosed beside its recorded
-    tier; "" for any other status."""
+    one resting on the run's own words, or one whose values are each shown
+    but in no one record (shown_apart: never worded as missing evidence),
+    is disclosed beside its recorded tier; "" for any other status. The
+    stored detail is printed as it was rendered with the status
+    (citation_support.citation_detail_text): for not_shown only the values
+    no output holds. A node without one gets the line over all its values."""
     cstatus = str(n.get("citation_status") or "")
     if cstatus not in _FLAGGED_CITATION_STATUSES:
         return ""
     if cstatus == "own_words":
         return f"{fid}: rests only on the run's own words (it cites findings, not tool output)."
-    if str(n.get("citation_detail") or "").startswith("a hash bound to a file"):
-        return f"{fid}: {n['citation_detail']}."
+    detail = str(n.get("citation_detail") or "")
+    if detail.startswith("a hash bound to a file"):
+        return f"{fid}: {detail}."
+    if cstatus == "shown_apart":
+        return f"{fid}: " + (detail or "tool output shows the values it names; Atlas's row check finds no "
+                             "one row or block holding them together") + "."
+    if detail:
+        return f"{fid}: {detail}."
     named, absence = "", False
     try:
         from tools._gates.citation_support import claim_terms, is_absence_claim
@@ -859,7 +917,12 @@ def deterministic_section_generator(
     resolved = context.get("resolved_evidence") or {}
 
     def _fid(n: dict) -> str:
-        return n.get("finding_id") or n.get("id") or "?"
+        # The node's own number, by the report's print rule
+        # (core.finding_index.retire_word): a belief retired since the
+        # sections were bound prints its number only with its retire word.
+        from core.finding_index import retire_word
+        fid, word = n.get("finding_id"), retire_word(n.get("status")) if n.get("status") else ""
+        return (f"{fid} {t(word, lang)}" if fid and word else fid) or n.get("id") or "?"
 
     if sid == "appendix":
         lines.append("### Conflicts")
@@ -875,6 +938,8 @@ def deterministic_section_generator(
             if c.get("reasoning"):
                 lines.append(f"  - {t('assessment', lang)}: {c['reasoning'][:400]}")
             lines.append("")
+        if context.get("withdrawn"):
+            lines += [f"### {t('withdrawn_findings', lang)}", "", *context["withdrawn"], ""]
         lines.append("### Method notes")
         lines.append("")
         lines.append(
@@ -985,13 +1050,23 @@ def deterministic_section_generator(
             hosts = _hosts_in(nodes); span = _timespan(nodes)
             heads = [_plain_headline(n.get("statement") or "", limit=110) for n in (firm or top)[:3]]
             heads = [h for h in heads if h]
-            lead = (f"The investigation covered {', '.join(hosts[:3])}" if hosts else "The investigation")
-            lead += f" over {span}" if span else ""
-            lead += (f" and established {len(firm)} well-supported finding(s) out of {len(nodes)}."
-                     if firm else f" and recorded {len(nodes)} finding(s), none yet firmly established.")
+            of_host = str(context.get("report_host") or "") if context.get("report_scope") == "host" else ""
+            if of_host:
+                # A host report speaks of its host's findings, never of the
+                # investigation: the slice is not the case.
+                lead = f"On {of_host}, {len(nodes)} finding(s) are recorded"
+                lead += f" over {span}" if span else ""
+                lead += (f"; {len(firm)} of them are well supported." if firm
+                         else "; none is firmly established yet.")
+            else:
+                lead = (f"The investigation covered {', '.join(hosts[:3])}" if hosts else "The investigation")
+                lead += f" over {span}" if span else ""
+                lead += (f" and established {len(firm)} well-supported finding(s) out of {len(nodes)}."
+                         if firm else f" and recorded {len(nodes)} finding(s), none yet firmly established.")
             lines.append(lead)
             if heads:
-                lines.append("What happened, in brief: " + "; ".join(heads) + ".")
+                lines.append(("What they state, in brief: " if of_host else "What happened, in brief: ")
+                             + "; ".join(heads) + ".")
             if conflicts:
                 lines.append(f"{len(conflicts)} finding(s) are in open conflict and are being re-examined.")
             lines.append("The Key Findings and Detailed Findings sections carry the technical detail.")
@@ -1028,7 +1103,9 @@ def deterministic_section_generator(
             lines.extend(hardening_references(case_dir, lang))
     else:
         # detailed_findings (and any unexpected section)
-        nodes = conclusions or claims
+        # Every bound finding gets its block, a claim beside the conclusions:
+        # the report prints both.
+        nodes = [*conclusions, *claims]
         if not nodes and not conflicts:
             lines.append(
                 "*No bound beliefs for this section in Current Investigation State.*"
@@ -1055,15 +1132,11 @@ def deterministic_section_generator(
             lines.append("")
             lines.append((n.get("statement") or "").strip() or "(none)")
             lines.append("")
-            lines.append(f"**{t('assessment', lang)}**")
-            lines.append("")
+            # The recorded reasoning, whole; a finding without one gets no
+            # Assessment block (a sentence put here would be parsed and
+            # printed as the finding's assessment).
             if n.get("reasoning"):
-                lines.append(str(n["reasoning"])[:800])
-            else:
-                lines.append(
-                    "See claim graph reasoning; assessment not separately recorded."
-                )
-            lines.append("")
+                lines += [f"**{t('assessment', lang)}**", "", str(n["reasoning"]), ""]
             lines.append(f"**{t('confidence', lang)}:** {conf}")
             lines.append("")
             tactics = n.get("tactics") or []
@@ -1078,7 +1151,7 @@ def deterministic_section_generator(
             pack = resolved.get(nid) if isinstance(resolved, dict) else None
             if pack:
                 from core.evidence_resolver import format_evidence_markdown
-                lines.append(format_evidence_markdown(pack).rstrip())
+                lines.append(format_evidence_markdown(pack, language=lang).rstrip())
             else:
                 evid = n.get("evidence") or []
                 if evid:
@@ -1133,6 +1206,234 @@ def _trace(method: str, *args: Any, **kwargs: Any) -> None:
         pass
 
 
+class NarrativeNotWritten(RuntimeError):
+    """The provider answered a narrative call with no usable text: it
+    declined the request (``declined``), sent nothing (``no_reply``) or was
+    cut at the completion limit (``not_completed``). The answer says
+    nothing about whether the provider can be reached."""
+
+    def __init__(self, why: str, detail: str):
+        super().__init__(detail)
+        self.why = why
+
+
+# Why a narrative was not written by the model: the three classes above, a
+# finished reply that could not be stored for the finding asked (it heads
+# another or a second finding, or holds no Summary or Assessment), a unit
+# left unasked after one that ended the asking, a provider that could not
+# be used (transport, auth, configuration, cooldown), a stopping run.
+NARRATIVE_WHYS = ("declined", "no_reply", "not_completed", "unusable", "not_asked", "provider_unavailable",
+                  "stop_requested")
+
+
+def _attempt(context: dict[str, Any], manifest_section: dict[str, Any]) -> tuple[str, dict[str, str] | None]:
+    """One narrative call under the fallback ladder: (prose, None) when the
+    model wrote it, else ("", {why, detail}). A stopping run and a provider
+    in its cooldown answer at once, with no call. A call the provider
+    answered without a usable section and one that outran its budget arm
+    no cooldown (the next call is another request and may be answered);
+    every other failure does, so the remaining sections do not each wait
+    out a network timeout."""
+    import time as _time
+    if HURRY.is_set():
+        return "", {"why": "stop_requested", "detail": "stop requested during report writing"}
+    if _time.monotonic() < _PROVIDER_DOWN_UNTIL[0]:
+        return "", {"why": "provider_unavailable", "detail": "provider unavailable (cooldown)"}
+    try:
+        prose = default_llm_section_generator(context, manifest_section)
+    except NarrativeNotWritten as e:
+        return "", {"why": e.why, "detail": " ".join(str(e).split())[:200]}
+    except TimeoutError as e:
+        return "", {"why": "not_completed", "detail": f"{type(e).__name__}: {str(e)[:200]}"}
+    except Exception as e:  # noqa: BLE001
+        _PROVIDER_DOWN_UNTIL[0] = _time.monotonic() + PROVIDER_COOLDOWN_SECONDS
+        return "", {"why": "provider_unavailable", "detail": f"{type(e).__name__}: {str(e)[:200]}"}
+    if not (prose or "").strip():
+        return "", {"why": "no_reply", "detail": "the generator returned no text"}
+    return prose, None
+
+
+def _written_narratives(prose: str) -> set[str]:
+    """The F-ids ``prose`` holds a narrative for: a block the report's
+    parser reads a summary or an assessment from. A heading alone is not
+    one."""
+    from core.report_assemble import parse_finding_narratives
+    return {fid for fid, nar in parse_finding_narratives(prose).items() if nar.get("summary") or nar.get("assessment")}
+
+
+def _narrative_units(context: dict[str, Any]) -> list[dict[str, Any]]:
+    """The context's findings Detailed Findings prints a narrative for, in
+    its order: those the assembler prints (core.report_assemble.
+    printed_findings: no open question, no folded twin or restated claim).
+    A context without a case counts every finding that is no open
+    question."""
+    nodes = {str(n.get("finding_id")): n
+             for n in [*(context.get("conclusions") or []), *(context.get("claims") or [])] if n.get("finding_id")}
+    from core.report_assemble import _is_open_question_claim, printed_findings
+    if context.get("case_dir"):
+        try:
+            printed = printed_findings(context["case_dir"], context.get("report_scope") or "case",
+                                       context.get("report_host") or "")[0]
+            return [nodes[fid] for fid in (str(f.get("finding_id")) for f in printed) if fid in nodes]
+        except Exception:  # noqa: BLE001 - the printed set unread: every finding of the context
+            pass
+    return [n for n in nodes.values() if not _is_open_question_claim(n)]
+
+
+_UNIT_HEADER_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]*(F-\d+)\b[^\n]*\n?")
+
+
+def _unit_block(node: dict[str, Any], reply: str) -> tuple[str, str]:
+    """(block, "") for the reply to a one-finding call, or ("", why not).
+    The block is stored under the finding it was asked for: its header is
+    written here (the reply's own title kept when its header names that
+    finding, no title when the reply gave none), so a reply without a
+    header line is kept and one that heads another or a second finding is
+    not stored under this one."""
+    fid = str(node.get("finding_id"))
+    heads = _UNIT_HEADER_RE.findall(reply)
+    if len(heads) > 1 or (heads and heads[0] != fid):
+        return "", "the reply heads " + ", ".join(dict.fromkeys(heads)) + f", asked for {fid} alone"
+    title = ""
+    if heads:
+        m = _UNIT_HEADER_RE.search(reply)
+        title = re.sub(r"^[\s—\-:·]+", "", m.group(0).split(fid, 1)[1]).strip()
+        reply = reply[:m.start()] + reply[m.end():]
+    # The model's title or none: a name written here by code would be read
+    # back, shown and kept as the title the report role gave the finding.
+    block = f"### {fid}" + (f" — {title}" if title else "") + f"\n\n{reply.strip()}\n"
+    if fid not in _written_narratives(block):
+        return "", "the reply holds no Summary or Assessment block"
+    return block, ""
+
+
+def _findings_narratives(context: dict[str, Any], manifest_section: dict[str, Any]) -> str:
+    """Detailed Findings, the finding being the unit of asking, of failing
+    and of what is recorded as not written. The section is asked whole in
+    one call; every printed finding that reply holds no narrative for is
+    then asked alone, once, and its block is put after the reply. A
+    section stored partly written (``stored_prose`` in the context) is not
+    asked whole again: only its missing findings are. A section of one
+    finding is that finding's own call and is not asked twice.
+
+    The asking goes on past a finding the provider declined or answered
+    without a narrative (the next finding is another request). It ends at
+    the first one whose call did not complete (no reply, cut, outran its
+    budget, provider or configuration failure, a stopping run): the rest
+    are recorded as not asked. Each finding without a narrative is named
+    in ``manifest_section["unwritten"]`` with why; the caller stores the
+    section as incomplete and the next projection asks for those again."""
+    prose = str(context.get("stored_prose") or "")
+    whole: dict[str, str] | None = None
+    # The whole call of a one-finding section is that finding's own call.
+    alone = not prose.strip() and len(context.get("conclusions") or []) + len(context.get("claims") or []) == 1
+    if not prose.strip():
+        prose, whole = _attempt(context, manifest_section)
+    units = _narrative_units(context)
+    written = _written_narratives(prose)
+    unwritten: dict[str, dict[str, str]] = {}
+    blocks: list[str] = []
+    # A whole call that found no usable provider, or a stopping run: no
+    # finding is asked, each carries that reason.
+    ended = whole if whole and whole["why"] in ("provider_unavailable", "stop_requested") else None
+    ended_at = ""
+    for node in units:
+        fid = str(node["finding_id"])
+        if fid in written:
+            continue
+        if ended is not None:
+            unwritten[fid] = ended if not ended_at else {
+                "why": "not_asked", "detail": f"the asking ended at {ended_at}: {ended['detail']}"[:240]}
+            continue
+        if alone:
+            reply, gap = prose, whole
+        else:
+            kind = "conclusions" if node in (context.get("conclusions") or []) else "claims"
+            reply, gap = _attempt({**context, "conclusions": [], "claims": [], kind: [node]}, manifest_section)
+        if gap is None:
+            block, problem = _unit_block(node, reply)
+            if block:
+                blocks.append(block)
+                prose = "" if alone else prose
+                continue
+            gap = {"why": "unusable", "detail": problem}
+        elif gap["why"] != "declined":
+            ended, ended_at = gap, fid
+        unwritten[fid] = gap
+    if blocks:
+        prose = (prose.rstrip() + "\n\n" if prose.strip() else "") + "\n".join(blocks)
+    if unwritten:
+        manifest_section["unwritten"] = unwritten
+        first = next(iter(unwritten.items()))
+        manifest_section["generator_error"] = (
+            f"{len(unwritten)} of {len(units)} finding narratives not written; {first[0]}: {first[1]['detail']}")
+    elif whole is not None and not prose.strip():
+        # Nothing to write a narrative for and no reply: the stub, named.
+        manifest_section["generator_error"] = whole["detail"]
+    if prose.strip():
+        manifest_section["generator"] = "llm"
+        return prose
+    manifest_section["generator"] = "deterministic_fallback"
+    return deterministic_section_generator(context, manifest_section)
+
+
+def _request_key(context: dict[str, Any]) -> str:
+    """sha256 of the exact request a narrative section is asked with: the
+    system and user text (every belief the section is shown is in it), the
+    provider and the model. "" when it cannot be built."""
+    try:
+        from core import providers
+        system, user, _c, _n = _section_request(context)
+        provider = providers.resolve(providers.role_name("ATLAS_REPORT_PROVIDER", "ATLAS_AGENT_PROVIDER"))
+        asked = "\0".join((GENERATOR_VERSION, str(getattr(provider, "name", "")),
+                           str(getattr(provider, "model", "")), system, user))
+        return hashlib.sha256(asked.encode("utf-8")).hexdigest()
+    except Exception:  # noqa: BLE001 - no key: the section is asked
+        return ""
+
+
+def _kept_path(context: dict[str, Any]) -> Path:
+    slot = "__".join((str(context.get("report_scope") or "case"), str(context.get("report_host") or ""),
+                      str(context.get("section_id") or "")))
+    return projection_dir(context["case_dir"]) / "narratives" / (re.sub(r"[^\w.\-]+", "_", slot) + ".json")
+
+
+def _kept_narrative(context: dict[str, Any], key: str) -> str:
+    """The narrative the model wrote for this deliverable's section when it
+    was last asked this very request, "" otherwise. One file per
+    (scope, host, section): the section store holds one deliverable at a
+    time, and writing the reports of N hosts in a row would ask every
+    unchanged section again. A request that differs in one character (a
+    belief moved, the prompt or the model changed) is another key, so no
+    text outlives what it was written from. A kept Detailed Findings that
+    lacks a narrative for a finding now printed is not used."""
+    try:
+        body = json.loads(_kept_path(context).read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError):
+        return ""
+    prose = str(body.get("prose") or "") if body.get("request_sha256") == key else ""
+    if prose and context.get("section_id") == "detailed_findings":
+        written = _written_narratives(prose)
+        if any(str(n.get("finding_id")) not in written for n in _narrative_units(context)):
+            return ""
+    return prose
+
+
+def _keep_narrative(context: dict[str, Any], key: str, prose: str) -> None:
+    try:
+        path = _kept_path(context)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.write_text(json.dumps({
+            "id": context.get("section_id"), "prose": prose, "format": "dfir_notes",
+            "generated_at": _utcnow(), "generator_version": GENERATOR_VERSION,
+            "report_scope": context.get("report_scope"), "report_host": context.get("report_host"),
+            "request_sha256": key}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass    # not kept: the next projection asks again
+
+
 def resilient_section_generator(
     context: dict[str, Any],
     manifest_section: dict[str, Any],
@@ -1142,6 +1443,11 @@ def resilient_section_generator(
     Structural (never LLM-authored as final truth): key_findings, timeline,
     scope_evidence, appendix — these are rebuilt at assemble time anyway, but
     we still store deterministic stubs for section status.
+
+    What the model did not write is named in ``manifest_section["unwritten"]``
+    (per finding for Detailed Findings, ``"*"`` for a whole section), each
+    with why and the provider's or the failure's own detail; the
+    deterministic text stands in and the section is stored as incomplete.
     """
     sid = context.get("section_id") or ""
     # Recommendations are a projection of recorded recommendation nodes,
@@ -1149,42 +1455,37 @@ def resilient_section_generator(
     if sid in ("key_findings", "timeline", "scope_evidence", "appendix",
                "recommendations"):
         return deterministic_section_generator(context, manifest_section)
-    import time as _time
-    if HURRY.is_set():
-        manifest_section["generator"] = "deterministic_fallback"
-        manifest_section["generator_error"] = "stop requested during report writing"
-        return deterministic_section_generator(context, manifest_section)
-    if _time.monotonic() < _PROVIDER_DOWN_UNTIL[0]:
-        # The provider failed a moment ago; eight sections each waiting out a
-        # network timeout would hold a stopping run for a quarter of an hour.
-        manifest_section["generator"] = "deterministic_fallback"
-        manifest_section["generator_error"] = "provider unavailable (cooldown)"
-        return deterministic_section_generator(context, manifest_section)
-    try:
-        prose = default_llm_section_generator(context, manifest_section)
-    except TimeoutError as e:
-        # A section that outran its budget says nothing about the provider:
-        # the next section is smaller and may well be answered. Arming the
-        # cooldown here would let one long section stub the whole report.
-        import sys
-        manifest_section["generator"] = "deterministic_fallback"
-        manifest_section["generator_error"] = f"{type(e).__name__}: {str(e)[:200]}"
-        print(f"[Atlas WARN] report section {sid}: generation outran its "
-              f"budget; deterministic fallback used", file=sys.stderr)
-        return deterministic_section_generator(context, manifest_section)
-    except Exception as e:  # noqa: BLE001
-        _PROVIDER_DOWN_UNTIL[0] = _time.monotonic() + PROVIDER_COOLDOWN_SECONDS
-        # Ship the deterministic stub, but say so: a bullet-list executive
-        # summary must not pass as written prose without anyone knowing.
-        import sys
-        manifest_section["generator"] = "deterministic_fallback"
-        manifest_section["generator_error"] = f"{type(e).__name__}: {str(e)[:200]}"
-        print(f"[Atlas WARN] report section {sid}: LLM generator failed "
-              f"({type(e).__name__}: {str(e)[:120]}); deterministic fallback used",
-              file=sys.stderr)
-        return deterministic_section_generator(context, manifest_section)
-    manifest_section["generator"] = "llm"
+    import sys
+    manifest_section.pop("unwritten", None)
     manifest_section.pop("generator_error", None)
+    # The same request answered before for this deliverable: its text, with
+    # no call (before a stopping run or a provider cooldown is looked at).
+    # Only text the model wrote in full is kept; a forced regeneration asks.
+    key = _request_key(context) if context.get("case_dir") and not context.get("force_regenerate") else ""
+    kept = _kept_narrative(context, key) if key else ""
+    if kept:
+        manifest_section["generator"] = "llm"
+        return kept
+    if sid == "detailed_findings":
+        prose = _findings_narratives(context, manifest_section)
+    else:
+        prose, gap = _attempt(context, manifest_section)
+        if gap is None:
+            manifest_section["generator"] = "llm"
+        else:
+            # Ship the deterministic stub, but say so: a bullet-list executive
+            # summary must not pass as written prose without anyone knowing.
+            manifest_section["generator"] = "deterministic_fallback"
+            manifest_section["generator_error"] = gap["detail"]
+            manifest_section["unwritten"] = {"*": gap}
+            prose = deterministic_section_generator(context, manifest_section)
+    if key and manifest_section.get("generator") == "llm" and not manifest_section.get("unwritten") \
+            and not manifest_section.get("generator_error"):
+        _keep_narrative(context, key, prose)
+    if manifest_section.get("unwritten"):
+        print(f"[Atlas WARN] report section {sid}: not written by the model in full "
+              f"({str(manifest_section.get('generator_error'))[:160]}); the recorded text stands in",
+              file=sys.stderr)
     return prose
 
 
@@ -1199,20 +1500,37 @@ def technical_depth(text: str) -> list[str]:
     return [m.group(0) for m in _TECHNICAL_RE.finditer(text or "")]
 
 
-def default_llm_section_generator(
-    context: dict[str, Any],
-    manifest_section: dict[str, Any],
-) -> str:
-    """AI-write narrative fields only (never raw evidence provenance)."""
-    from core import providers
+def _open_points_input(context: dict[str, Any]) -> str:
+    """The summary prompt's list of the review points still open (blocker
+    items on; core.work_order.open_points), its host's own in a host
+    report: each is to be stated as not established, never as a finding.
+    "" when none is open."""
+    try:
+        from core.deferred_intents import blocker_items_on
+        if not blocker_items_on():
+            return ""
+        from core.execution_log import log as _plog
+        from core.work_order import open_points, over_note
+        host = str(context.get("report_host") or "") if context.get("report_scope") == "host" else ""
+        rows = open_points(_plog, str(context.get("case_dir") or ""), host=host)
+    except Exception:  # noqa: BLE001 - no list, no line
+        return ""
+    if not rows:
+        return ""
+    return ("\nNot established (a review named each and no evidence settled it): say in the uncertainty part that "
+            "each is not established; never state one as a finding or as what happened:\n"
+            + "\n".join(f"- {' '.join(p['text'].split())[:240]}{over_note(p.get('over') or [])}" for p in rows[:8]) + "\n")
+
+
+def _section_request(context: dict[str, Any]) -> tuple[str, str, int, int]:
+    """The request one narrative section is asked with: (system text, user
+    text, claims sent, conclusions sent). Built apart from the asking so
+    the same text is what is sent and what a kept narrative is keyed on
+    (_request_key)."""
     from core.report_i18n import language_instruction
 
     lang = context.get("report_language") or "en"
     sid = context.get("section_id") or ""
-
-    # Structural sections must not be LLM-authored
-    if sid in ("key_findings", "timeline", "scope_evidence", "appendix"):
-        return deterministic_section_generator(context, manifest_section)
 
     system = (
         "You are a DFIR investigator writing narrative sections of a forensic "
@@ -1221,10 +1539,15 @@ def default_llm_section_generator(
         "NEVER invent events, timestamps, users, hosts, IPs, source files, "
         "line numbers, RecordRefs, Event IDs, commands, or processes. "
         "NEVER write Supporting Evidence blocks, raw log lines, or Attack "
-        "Timeline tables — those are injected deterministically by code."
+        "Timeline tables — those are injected deterministically by code. "
+        "A belief's confidence field and its tier_note are instructions to "
+        "you, never report content: write each point at the belief's tier, "
+        "and say nothing about how a statement is worded, about a tier_note "
+        "or about a grading rule."
     )
 
     def _slim(nodes: list) -> list:
+        from core.tier_words import above, said
         out = []
         for n in nodes:
             out.append({
@@ -1235,6 +1558,13 @@ def default_llm_section_generator(
                 )},
                 **{k: n[k] for k in _CITATION_FIELDS if n.get(k) is not None},
             })
+            # A statement worded above the tier its belief is recorded at
+            # (the tier moves after the statement is written): the one datum
+            # that binds the word to the belief for every narrative section.
+            words = above(str(n.get("statement") or ""), str(n.get("confidence") or ""))
+            if words:
+                out[-1]["tier_note"] = (f"its statement says {said(words)}; its confidence field, "
+                                        f"{str(n.get('confidence')).upper()}, is its grade")
         return out
 
     claims = _slim(context.get("claims") or [])
@@ -1257,33 +1587,68 @@ def default_llm_section_generator(
             f"**Confidence:** <tier>\n\n"
             f"Do NOT include Supporting Evidence, Trace, MITRE tables, or "
             f"raw events. Do NOT invent facts beyond the provided statements "
-            f"and reasoning.\n\n"
+            f"and reasoning. Grade each finding by its confidence field and word "
+            f"its Summary and Assessment at that tier (LIKELY: likely, not confirmed; "
+            f"SUSPECTED: suspected or possible, not likely): a tier word in its statement (a tier_note "
+            f"marks one) does not raise it.\n\n"
             f"Conclusions:\n{json.dumps(conclusions, indent=2)}\n\n"
             f"Claims:\n{json.dumps(claims, indent=2)}\n"
         )
     elif sid == "exec_summary":
-        stated = engagement_lines(context.get("engagement") or {})
+        block = context.get("engagement") or {}
+        # A host report's summary is about its host. The brief's question and
+        # requests are the case's, answered by code from every host: the host
+        # prompt carries neither and asks for no ruling on them, and what the
+        # slice does not state is left out, never ruled "not established".
+        of_host = context.get("report_scope") == "host"
+        stated = engagement_lines({**block, "question": "", "requests": []} if of_host else block)
+        if of_host:
+            asked = (
+                f"Write the summary of the HOST report for {context.get('report_host') or 'this host'}, "
+                "for MANAGEMENT: a brief, plain-language account of what the findings "
+                "recorded for this host establish about it, for readers who will not "
+                "read the rest. Take the room a clear account needs — a few short "
+                "paragraphs, never a forced summary: (1) what the findings establish "
+                "about this host and when, in one or two sentences; (2) what on it "
+                "they affected, as far as they say — data, accounts, people; (3) what "
+                "is still uncertain on it: what they leave open (their gaps). Say "
+                "nothing about the case as a "
+                "whole and do not answer the brief's questions: those are answered "
+                "from every host by code, below this summary and in the case report. "
+                "Name another host only as a finding listed below states it. "
+                f"The brief's frame, field by field; describe the host in it and in nothing more:\n{stated}\n"
+                "How an account, a system or a person was used, by whom, and "
+                "whether it was compromised, misused or attacked is said only where "
+                "a Conclusion or Claim below states it; otherwise leave it out: what "
+                "this host's findings leave open is their gaps. ")
+        else:
+            asked = (
+                f"Write the Executive Summary for MANAGEMENT: a brief, plain-language "
+                f"account of what the findings establish, for readers who will not "
+                f"read the rest. Take the room a clear account needs — a few short "
+                f"paragraphs, never a forced summary: (1) what happened and when, in "
+                f"one or two sentences; (2) what it affected, as far as the findings "
+                f"say — systems by their role (the file server, the web server), "
+                f"data, accounts, people; (3) what is still uncertain. "
+                + f"The brief's frame, field by field; describe the case in it and in nothing more:\n{stated}\n"
+                + "How an account, a system or a person was used, by whom, and "
+                "whether it was compromised, misused or attacked is said only where "
+                "a Conclusion or Claim below states it; otherwise say that it is not "
+                "established. ")
         user = (
-            f"Write the Executive Summary for MANAGEMENT: a brief, plain-language "
-            f"account of what the findings establish, for readers who will not "
-            f"read the rest. Take the room a clear account needs — a few short "
-            f"paragraphs, never a forced summary: (1) what happened and when, in "
-            f"one or two sentences; (2) what it affected, as far as the findings "
-            f"say — systems by their role (the file server, the web server), "
-            f"data, accounts, people; (3) what is still uncertain. "
-            + f"The brief's frame, field by field; describe the case in it and in nothing more:\n{stated}\n"
-            + "How an account, a system or a person was used, by whom, and "
-            "whether it was compromised, misused or attacked is said only where "
-            "a Conclusion or Claim below states it; otherwise say that it is not "
-            "established. Write no next steps and no recommendations: they are "
+            asked
+            + "Write no next steps and no recommendations: they are "
             "listed by code from the recorded response plan, under this summary. "
             f"NO technical depth: no event ids, log names, tool names, file paths, "
             f"hashes, SIDs, IP addresses, record numbers, extensions or F-id "
             f"citations — all of that belongs in Detailed Findings. State "
-            f"confidence in words (confirmed, likely, unclear). Language: {lang}.\n\n"
+            f"confidence in words, by each belief's confidence field (CONFIRMED: "
+            f"confirmed; LIKELY: likely; SUSPECTED: suspected; UNCONFIRMED: unconfirmed), never "
+            f"by a tier word in its statement (a tier_note marks one). Language: {lang}.\n\n"
             f"Conclusions:\n{json.dumps(conclusions, indent=2)}\n\n"
             f"Claims:\n{json.dumps(claims, indent=2)}\n\n"
             f"Conflicts:\n{json.dumps(context.get('conflicts'), indent=2)}\n"
+            + _open_points_input(context)
         )
     elif sid == "gaps":
         user = (
@@ -1295,7 +1660,11 @@ def default_llm_section_generator(
             f"synthesize real limitations from: (1) each claim's gaps[] field, "
             f"(2) UNCONFIRMED / evidence-gap statements, (3) missing artifact "
             f"categories named in the statements. Cite F-ids / claim ids. "
-            f"Do not invent an empty investigation.\n\n"
+            f"Do not invent an empty investigation. Write no recommendations "
+            f"and no next steps: what is to be done about a gap is listed by "
+            f"code in the Recommendations section. A missing record is named "
+            f"as what the findings lack, never as a step to take or as what "
+            f"should be done.\n\n"
             f"Style: {context.get('style')}\n\n"
             f"Conclusions:\n{json.dumps(conclusions, indent=2)}\n\n"
             f"Claims:\n{json.dumps(claims, indent=2)}\n\n"
@@ -1314,6 +1683,23 @@ def default_llm_section_generator(
             "Write narrative Markdown for this section only. No Supporting "
             "Evidence blocks and no invented raw events."
         )
+    return system, user, len(claims), len(conclusions)
+
+
+def default_llm_section_generator(
+    context: dict[str, Any],
+    manifest_section: dict[str, Any],
+) -> str:
+    """AI-write narrative fields only (never raw evidence provenance)."""
+    from core import providers
+
+    sid = context.get("section_id") or ""
+
+    # Structural sections must not be LLM-authored
+    if sid in ("key_findings", "timeline", "scope_evidence", "appendix"):
+        return deterministic_section_generator(context, manifest_section)
+
+    system, user, n_claims, n_conclusions = _section_request(context)
 
     # Resolved through the registry so this path cannot drift onto a different
     # provider than the rest of the run.
@@ -1346,14 +1732,24 @@ def default_llm_section_generator(
             # model embroiders. Dropped automatically for an endpoint that
             # refuses the field.
             temperature=0.2)
-        text = resp.content.strip()
+        text = (resp.content or "").strip()
+        refusal = getattr(resp, "refusal", None)
+        if refusal is not None or resp.finish_reason == "refusal":
+            # The provider declined: its category and explanation (its own
+            # free text, bounded) go to the trace and the manifest. Read
+            # before the empty check, which would name it an empty reply.
+            given = {k: " ".join(str(v).split())[:160] for k, v in (refusal or {}).items()
+                     if k in ("category", "explanation") and v}
+            raise NarrativeNotWritten("declined", "the provider declined the request" + (
+                " (" + "; ".join(f"{k}: {v}" for k, v in given.items()) + ")" if given else ""))
         if not text:
             # Empty after the ladder is a model that spent the budget
             # thinking. Raising hands the section to the caller's
             # deterministic fallback, which is a complete section.
-            raise RuntimeError(resp.starved_reason())
+            raise NarrativeNotWritten("no_reply", resp.starved_reason())
         if resp.finish_reason == "length":
-            raise RuntimeError(
+            raise NarrativeNotWritten(
+                "not_completed",
                 "section cut off at the completion limit; using the "
                 "deterministic section instead of half a sentence")
         return text
@@ -1371,7 +1767,7 @@ def default_llm_section_generator(
     def _call(user_text: str) -> str:
         _trace("record_call_initiated", label, provider.name,
                {"model": provider.model, "prompt_chars": len(user_text),
-                "claims": len(claims), "conclusions": len(conclusions)})
+                "claims": n_claims, "conclusions": n_conclusions})
         print(f"[Atlas] {label}: asking {provider.model} "
               f"({len(user_text)} chars, budget {REPORT_SECTION_TIMEOUT}s)",
               file=sys.stderr)
@@ -1396,13 +1792,23 @@ def default_llm_section_generator(
     prose = _call(user)
     if sid == "exec_summary":
         # A management summary that still quotes event ids or paths gets
-        # one rewrite naming what to leave out; the second draft stands.
+        # one rewrite naming what to leave out; the second draft stands. A
+        # rewrite that was not written leaves the first draft, which the
+        # model did write, and the section says why (a failure other than
+        # an unusable answer or the budget still arms the cooldown).
         tech = technical_depth(prose)
         if len(tech) > 2:
-            prose = _call(user + "\n\nYour previous draft contained technical detail that must "
-                         "not appear in a management summary: "
-                         + ", ".join(sorted(set(tech))[:12])
-                         + ". Rewrite it in plain language without any of these.")
+            try:
+                prose = _call(user + "\n\nYour previous draft contained technical detail that must "
+                              "not appear in a management summary: "
+                              + ", ".join(sorted(set(tech))[:12])
+                              + ". Rewrite it in plain language without any of these.")
+            except Exception as e:  # noqa: BLE001
+                if not isinstance(e, (NarrativeNotWritten, TimeoutError)):
+                    _PROVIDER_DOWN_UNTIL[0] = _time.monotonic() + PROVIDER_COOLDOWN_SECONDS
+                manifest_section["generator_error"] = (
+                    "plain-language rewrite not written, the first draft stands: "
+                    f"{type(e).__name__}: {' '.join(str(e).split())[:200]}")
     return prose
 
 
@@ -1415,7 +1821,15 @@ def regenerate_sections(
     report_scope: str = "case",
     report_host: str = "",
 ) -> dict[str, Any]:
-    """Regenerate section prose via AI (or injected/resilient generator)."""
+    """Regenerate section prose via AI (or injected/resilient generator).
+
+    A section the model did not write in full (the generator left
+    ``unwritten`` on it) is saved and stored as ``incomplete``: neither
+    current (the next projection asks again) nor stale (its body is this
+    state's). A Detailed Findings stored partly written for this very
+    deliverable and these very beliefs hands its prose to the generator,
+    which asks only for the findings still missing; for any other scope,
+    host or belief set the section is asked whole."""
     gen = generator or resilient_section_generator
     manifest = load_manifest(case_dir)
     raw_targets = section_ids or list(manifest.get("section_order") or [])
@@ -1437,12 +1851,22 @@ def regenerate_sections(
             report_scope=report_scope,
             report_host=report_host,
         )
+        if not only_stale:
+            ctx["force_regenerate"] = True      # no kept narrative: every section is asked
+        if (sid == "detailed_findings" and sec.get("status") == "incomplete" and sec.get("generator") == "llm"
+                and (sec.get("report_scope") or "") == ctx["report_scope"]
+                and (sec.get("report_host") or "").lower() == ctx["report_host"].lower()):
+            stored = _load_section_body(case_dir, sid)
+            if (stored.get("context_claim_ids") == ctx["claim_ids"]
+                    and stored.get("context_conclusion_ids") == ctx["conclusion_ids"]):
+                ctx["stored_prose"] = stored.get("prose") or ""
+        was_unwritten = sec.pop("unwritten", None)
         try:
             prose = gen(ctx, sec)
             if not prose.strip():
                 raise RuntimeError("generator returned empty prose")
             body = _save_section_body(case_dir, sid, prose, context=ctx)
-            sec["status"] = "current"
+            sec["status"] = "incomplete" if sec.get("unwritten") else "current"
             sec["content_sha256"] = body["content_sha256"]
             sec["generated_at"] = body["generated_at"]
             sec["generator_version"] = GENERATOR_VERSION
@@ -1457,21 +1881,96 @@ def regenerate_sections(
         except Exception as e:
             errors.append({"section_id": sid, "error": str(e)[:300]})
             sec["status"] = "stale"
+            if was_unwritten and not sec.get("unwritten"):
+                sec["unwritten"] = was_unwritten    # the stored body is still the one it describes
 
     save_manifest(case_dir, manifest)
+    # One entry per section: its summary line and the names of what is
+    # unwritten (F-ids, or "*" for the whole section), no per-finding text.
     fallbacks = [
-        {"section_id": sid, "error": manifest["sections"][sid].get("generator_error")}
+        {"section_id": sid, "error": manifest["sections"][sid].get("generator_error"),
+         **({"unwritten": list(manifest["sections"][sid]["unwritten"])}
+            if manifest["sections"][sid].get("unwritten") else {})}
         for sid in done
-        if manifest["sections"][sid].get("generator") == "deterministic_fallback"
+        if manifest["sections"][sid].get("unwritten")
+        or manifest["sections"][sid].get("generator") == "deterministic_fallback"
     ]
     return {
         "success": not errors or bool(done),
         "regenerated": done,
         "errors": errors,
-        # Narrative sections the model did not write: the deterministic stub
-        # stands in. Fix the provider and regenerate (force_regenerate_all).
+        # Narrative sections the model did not write, or not in full: the
+        # recorded text stands in and the section is stored incomplete, so
+        # the next projection of this deliverable asks for it again.
         "fallbacks": fallbacks,
     }
+
+
+def narrative_record(case_dir: str | os.PathLike) -> dict[str, Any]:
+    """What the model did not write in the report assembled last, as the
+    assembler recorded it beside the answer counts (core.report_assemble.
+    _narrative_gaps): the deliverable (scope, host), the findings printed
+    (``of``), the printed findings without a narrative and the sections
+    not written, each with why. {} when no assembly recorded one."""
+    try:
+        rec = json.loads((projection_dir(case_dir) / "answers.json").read_text(encoding="utf-8")).get("narratives")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return rec if isinstance(rec, dict) else {}
+
+
+def narrative_gap_note(record: dict[str, Any]) -> str:
+    """The one line the analyst model reads about a report whose narratives
+    the report role did not all write (the write tool's reply, the
+    pre-report check): what is missing in which deliverable and why, that
+    the report stands and says so itself, and that nothing follows from it
+    for the findings. "" when nothing is missing. The provider's own words
+    are folded to one line and bounded."""
+    from core.report_i18n import t
+
+    def _class(gap: dict) -> str:
+        why = str(gap.get("why") or "")
+        return why if why in NARRATIVE_WHYS else "not_completed"
+
+    def _detail(gap: dict) -> str:
+        return " ".join(str(gap.get("detail") or "").split())[:160]
+
+    def _why(fids: list[str], gaps: list[dict]) -> str:
+        # One group per why class, so the line does not grow with the
+        # findings: the detail when every gap of the class shares it, else
+        # the class and the first finding's detail.
+        cls, first = t(f"narr_why_{_class(gaps[0])}", "en"), _detail(gaps[0])
+        if all(_detail(g) == first for g in gaps):
+            return first or cls
+        return f"{cls} (first, {fids[0]}: {first})" if first else cls
+
+    # A ``stale`` gap (a block written for another statement, under a
+    # section that stays current) is not asked again by a later write, so
+    # this line, which says that is done, leaves it out; the report and the
+    # run's disclosure still name it.
+    unwritten = {k: g for k, g in (record.get("unwritten") or {}).items()
+                 if not (isinstance(g, dict) and g.get("stale"))}
+    sections = record.get("sections") or {}
+    what: list[str] = []
+    if unwritten:
+        groups: dict[str, tuple[list[str], list[dict]]] = {}
+        for fid, gap in unwritten.items():
+            fids, gaps = groups.setdefault(_class(gap), ([], []))
+            fids.append(str(fid))
+            gaps.append(gap)
+        what.append(f"the narratives of {len(unwritten)} of {record.get('of')} findings (" + "; ".join(
+            ", ".join(fids[:12]) + (f" and {len(fids) - 12} more" if len(fids) > 12 else "") + f": {_why(fids, gaps)}"
+            for fids, gaps in groups.values()) + ")")
+    what += [f"the section {sid} ({_why([sid], [gap])})" for sid, gap in sections.items()]
+    if not what:
+        return ""
+    scope, host = str(record.get("scope") or "case"), str(record.get("host") or "")
+    where = (f"the report of host {host}" if scope == "host" and host
+             else "the estate report" if scope == "estate" else "the case report")
+    return (f"Not written by the report role in {where}: " + "; ".join(what) + ". The report stands: it prints "
+            "the recorded statement and reasoning in their place and says so. Nothing is required for it: a later "
+            "write of this report asks the report role again for what is missing, on its own. Change no finding "
+            "for it.")
 
 
 def report_inputs_at_render() -> bool:
@@ -1596,6 +2095,17 @@ def assemble_report(
 
     Formats: ``markdown`` (default), ``html``, ``pdf``, ``json`` (manifest +
     section bodies). LaTeX is not offered.
+
+    The manifest's deliverable record: markdown, html and pdf move
+    ``last_assembled_*`` to the file written; the json export moves
+    nothing. Only the markdown file of a case report records a report
+    stage, bound to it in ``report_stage_path``: ``complete`` when no
+    section is stale or missing, else ``deterministic``. A section stored
+    ``incomplete`` (deterministic text in place of the model's) counts as
+    complete, which is the exit path's rule too. An html or pdf rendering
+    leaves the stage on the Markdown file it was recorded for, the file a
+    reader shows, and so does a host-scoped report: the stage slot is the
+    case report's.
     """
     fmt_n = (fmt or "markdown").lower().strip()
     if fmt_n in ("md", "markdown"):
@@ -1651,17 +2161,16 @@ def assemble_report(
         assert_output_safe(output_path)
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
         Path(output_path).write_text(text, encoding="utf-8")
-        manifest["last_assembled_at"] = _utcnow()
-        manifest["last_assembled_path"] = output_path
-        manifest["last_assembled_format"] = fmt_n
-        manifest["class_state_digest"] = _class_digest(case_dir)
-        save_manifest(case_dir, manifest)
+        # An export of the projection is not the report: the deliverable
+        # record and the class-state digest keep describing the report.
         return {
             "success": True,
             "output_path": output_path,
             "format": fmt_n,
             "bytes": len(text.encode("utf-8")),
             "stale_sections": stale,
+            "incomplete_sections": [sid for sid, sec in (manifest.get("sections") or {}).items()
+                                    if sec.get("status") == "incomplete"],
         }
 
     # The next steps and the indicator files are prepared before the report
@@ -1715,6 +2224,16 @@ def assemble_report(
     manifest["last_assembled_path"] = output_path
     manifest["last_assembled_format"] = fmt_n
     manifest["class_state_digest"] = _class_digest(case_dir)
+    if fmt_n == "markdown" and scope != "host":
+        # The stage of the file just written, read from the manifest as it
+        # is after the render (the render may regenerate or stale sections).
+        from core.report_exit import STAGE_COMPLETE, STAGE_DETERMINISTIC
+        pending = any(sec.get("status") in ("stale", "missing")
+                      for sec in (manifest.get("sections") or {}).values())
+        manifest["report_stage"] = STAGE_DETERMINISTIC if pending else STAGE_COMPLETE
+        manifest["report_stage_at"] = manifest["last_assembled_at"]
+        manifest["report_stage_reason"] = "assembled"
+        manifest["report_stage_path"] = output_path
     save_manifest(case_dir, manifest)
 
     return {
@@ -1725,6 +2244,11 @@ def assemble_report(
         "stale_sections": [
             sid for sid, s in (manifest.get("sections") or {}).items()
             if s.get("status") == "stale"
+        ],
+        # Sections the model did not write in full (regenerate_sections).
+        "incomplete_sections": [
+            sid for sid, s in (manifest.get("sections") or {}).items()
+            if s.get("status") == "incomplete"
         ],
     }
 

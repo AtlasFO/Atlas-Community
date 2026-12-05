@@ -298,7 +298,7 @@ def ssh_run_write(
         resolved = _resolve_host(host)
     except SSHConfigError as e:
         result["stderr"] = str(e)
-        result["cmd"] = f"ssh_write {host} -- {' '.join(remote_argv)}"
+        result["cmd"] = f"ssh_write {host} -- {shlex.join(remote_argv)}"
         _log_ssh_tool(result)
         return result
 

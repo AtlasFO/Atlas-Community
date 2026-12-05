@@ -23,6 +23,8 @@ def test_context_budget_compact_for_small_window(tmp_path, monkeypatch):
 
 
 def test_input_scale_refuses_winevt_directory(tmp_path, monkeypatch):
+    # A reader whose output enters the conversation (no output argument):
+    # the file count stands for context.
     monkeypatch.setenv("ATLAS_SHARD_ORDER_NEUTRAL", "0")   # the affinity rules' path
     from core.input_scale import check
 
@@ -32,8 +34,8 @@ def test_input_scale_refuses_winevt_directory(tmp_path, monkeypatch):
     (logs / "System.evtx").write_bytes(b"x" * 1000)
     (logs / "Diagnostic.evtx").write_bytes(b"x" * 5000)
     refusal = check(
-        "ez_ez_evtxecmd",
-        {"evtx_path": str(logs), "output_dir": str(tmp_path / "out")},
+        "misc_evtx_filter",
+        {"evtx_path": str(logs)},
         case_dir=str(tmp_path),
         available_tool_tokens=8000,
         max_dir_files=1,
@@ -44,6 +46,27 @@ def test_input_scale_refuses_winevt_directory(tmp_path, monkeypatch):
     # Security should rank at or near the top without focus text
     top = refusal["shards"][0]["path"]
     assert top.endswith("Security.evtx") or "Security" in top
+
+
+def test_a_directory_parse_written_to_disk_runs_and_is_compacted(tmp_path):
+    """EvtxECmd over a folder of logs writes one CSV: no text per file
+    enters the context, so the file count refuses nothing, filtered or not,
+    and the result is compacted to the artifact summary."""
+    from core.input_scale import check, should_force_artifact_only
+
+    logs = tmp_path / "winevt" / "Logs"
+    logs.mkdir(parents=True)
+    for i in range(54):
+        (logs / f"Channel-{i:02d}.evtx").write_bytes(b"ElfFile\x00" + bytes(64))
+    for args in ({"evtx_path": str(logs), "output_dir": str(tmp_path / "analysis" / "evtx")},
+                 {"evtx_path": str(logs), "event_ids": "4624,4625", "time_start": "2031-03-01"},
+                 {"evtx_path": str(logs)}):
+        assert check("ez_ez_evtxecmd", args, case_dir=str(tmp_path), available_tool_tokens=8000,
+                     max_dir_files=1) is None, args
+        assert should_force_artifact_only("ez_ez_evtxecmd", args, available_tool_tokens=8000) is True
+    # A reader whose output enters the conversation keeps the shard plan.
+    assert check("misc_evtx_filter", {"evtx_path": str(logs)}, case_dir=str(tmp_path),
+                 available_tool_tokens=8000, max_dir_files=1)["gate"] == "input_scale"
 
 
 def test_input_scale_allows_single_evtx(tmp_path):
@@ -532,3 +555,21 @@ def test_llm_rerank_is_off_unless_asked_and_runs_under_its_own_role(tmp_path, mo
     # One answer: the rank asks under the one-answer allowance (agent/llm.py).
     from agent.llm import ONE_ANSWER_MAX_TOKENS
     assert seen["role"] == "orchestrator_rank" and seen["max_tokens"] == ONE_ANSWER_MAX_TOKENS
+
+
+def test_every_bulk_parser_that_defaults_its_output_to_disk_declares_it():
+    """A bulk parser whose output folder defaults to the case's exports
+    writes to disk though a call names no output: its registration says so
+    (writes_output). The others take a required output argument (plaso's
+    storage file, the carvers' and Hayabusa's folder) or print by default
+    (an evtx dump or a chainsaw hunt without an output path)."""
+    from core.input_scale import is_bulk_parse_tool, writes_to_disk
+    from tools.tool_capabilities import registered_tool_schemas
+    for name, schema, _d, meta in registered_tool_schemas():
+        if not is_bulk_parse_tool(name):
+            continue
+        props = (schema or {}).get("properties") or {}
+        required = set((schema or {}).get("required") or [])
+        defaults_to_disk = "output_dir" in props and "output_dir" not in required
+        if defaults_to_disk:
+            assert (meta or {}).get("writes_output") and writes_to_disk(name, {}), name

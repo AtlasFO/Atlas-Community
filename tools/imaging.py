@@ -5,11 +5,11 @@ import os
 import shutil
 import tempfile
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core import run, output_safe, ensure_mount_point, VOL_TIMEOUT
 from core.paths import assert_output_safe
 
-mcp = FastMCP("imaging")
+mcp = ToolServer("imaging")
 
 
 # ── VMware VMDK snapshot chains ───────────────────────────────────────────────

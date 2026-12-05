@@ -118,10 +118,10 @@ flowchart LR
 ## Architectural pattern
 
 Architecturally, Atlas is primarily a **Custom MCP Server**:
-`server.py` exposes about 390 typed forensic tools across 39 namespaces over the Model
+`server.py` exposes its typed forensic tools, grouped in namespaces, over the Model
 Context Protocol, and the analyst model reaches its tools through that single
-boundary. The analyst's toolbox lists 387 of them in 38 namespaces: the
-grader's namespace and the tool that clears a case stay hidden from it. It
+boundary ([every tool and the count](tools.md)). The analyst's toolbox lists all but the
+grader's namespace and the tool that clears a case, which stay hidden from it. It
 is also a **Multi-Agent Framework** — three independently-backed models hold
 distinct roles (the analyst, the DAIR phase director, and the `reason.*`
 adversarial reviewer) and exchange structured directives. It is **not** a

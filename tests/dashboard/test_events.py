@@ -8,8 +8,20 @@ import threading
 import time
 
 import pytest
+from watchfiles import Change
 
-from dashboard.events import ChangeFeed
+from dashboard.events import ChangeFeed, _Filter
+
+
+def test_sqlite_sidecars_are_announced_only_when_a_commit_modifies_the_wal(tmp_path):
+    f, db = _Filter(), str(tmp_path / "CASE-A" / ".atlas" / "incident_map.db")
+    for change in (Change.added, Change.deleted):
+        assert not f(change, db + "-wal")           # a connection opened or closed, a read
+    for change in Change:
+        assert not f(change, db + "-shm") and not f(change, db + "-journal")
+    assert f(Change.modified, db + "-wal")           # a commit not yet checkpointed
+    assert f(Change.modified, db)                    # the checkpoint
+    assert f(Change.added, str(tmp_path / "CASE-A" / ".atlas" / "investigation_tasks.json"))
 
 
 class TestCasesFor:

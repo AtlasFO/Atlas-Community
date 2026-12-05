@@ -165,7 +165,9 @@ def test_citation_status_names_the_one_status():
     stmt = "dropper.exe was created at 2031-03-04 09:12"
     assert cs.citation_status(stmt, [shown], [], "", [shown, other], hosts=HOSTS) == ("cited", [], "")
     assert cs.citation_status(stmt, [other], [], "", [shown, other], hosts=HOSTS) == ("located", [30], "")
-    assert cs.citation_status(stmt, [other], [], "", [other], hosts=HOSTS) == ("not_shown", [], "")
+    # The detail of a not_shown status names what no output holds (citation_detail_text).
+    assert cs.citation_status(stmt, [other], [], "", [other], hosts=HOSTS) == (
+        "not_shown", [], "no tool output in the trace shows what it names (dropper.exe, 2031-03-04 09:12)")
     assert cs.citation_status(stmt, [reason], [], "", [other, reason], hosts=HOSTS) == ("own_words", [], "")
     assert cs.citation_status("the archive could not be opened", [other], [], "", [other], hosts=HOSTS) == ("not_checkable", [], "")
 
@@ -298,3 +300,23 @@ def test_an_event_id_header_after_summary_lines_keys_the_table_under_it():
     # The preamble's "records read: 4624" and the trailer are not event ids.
     pre = _call(28, "cat evidence/ws01/summary.txt", "records read: 4624\nevent id\tcount\n4625\t3\ndone 4624 ms\n")
     assert supports(stmt, [pre]) is False
+
+
+def test_a_native_records_note_is_not_what_its_call_printed():
+    """A flat native result's note is the tool's own words about the result:
+    no row shows what only it names, a quotation of it included; its data
+    fields stay rows."""
+    note = "copied from 198.51.100.77 as one file under several paths"
+    call = _call(40, "<py>:hash_hash_file", json.dumps({
+        "success": True, "file": "analysis/export/report.pdf", "description": "PE32 executable for MS Windows",
+        "sha256": "5f" * 32, "note": note}), args=json.dumps({"file": "analysis/export/report.pdf"}))
+    text = cs.call_output_text(call)
+    assert "198.51.100.77" not in text and "several paths" not in text and "5f" * 32 in text
+    assert cs.call_shows(cs.claim_terms("the file came from 198.51.100.77", HOSTS), call) is None
+    assert cs.call_shows(cs.claim_terms("the file has SHA256 " + "5f" * 32, HOSTS), call) is not None
+    quoted = cs.citation_status('The hash tool reports "one file under several paths".', [call], [], "", [call],
+                                hosts=HOSTS)
+    assert quoted[0] not in ("cited", "located")
+    shown = cs.citation_status('The hash tool reports "PE32 executable for MS Windows".', [call], [], "", [call],
+                               hosts=HOSTS)
+    assert shown[0] == "cited"

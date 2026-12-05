@@ -1,10 +1,11 @@
 """Tests for narrative timeline curation + storm aggregation."""
+import json
 from pathlib import Path
 
 from plugins.timeline_builder.aggregate import aggregate_storms
 from plugins.timeline_builder.curate import (
     curate_relevant_events,
-    focus_tokens_from_claims,
+    focus_sets_from_claims,
 )
 from plugins.timeline_builder.models import NormalizedTimelineEvent
 from plugins.timeline_builder.taxonomy import (
@@ -29,27 +30,32 @@ def _ev(**kw) -> NormalizedTimelineEvent:
     return NormalizedTimelineEvent(**defaults)
 
 
-def test_focus_tokens_from_claims(tmp_path: Path):
+def _graph(tmp_path: Path, nodes: dict) -> None:
     atlas = tmp_path / ".atlas"
-    atlas.mkdir()
-    (atlas / "claim_graph.json").write_text(
-        '''{"nodes": {
-          "C0001": {
-            "kind": "claim", "status": "new", "host": "WS01",
-            "statement": "User jdoe1 connected via USB storage device serial 0A1B2C3D from 10.0.0.24",
-            "evidence": [{"locator": "MAC 00:00:5e:00:53:01 on RoeJohn note"}]
-          }
-        }}''',
-        encoding="utf-8",
-    )
-    toks = focus_tokens_from_claims(tmp_path)
-    assert "ws01" in toks
-    assert "jdoe1" in toks
-    assert "10.0.0.24" in toks
-    assert "0a1b2c3d" in toks
-    assert "roejohn" in toks
-    assert "00:00:5e:00:53:01" in toks
-    assert "connected" not in toks
+    atlas.mkdir(exist_ok=True)
+    (atlas / "claim_graph.json").write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+
+
+def test_focus_sets_from_claims(tmp_path: Path):
+    """Principals are the claim's typed rows, and from its untyped text
+    only the kinds with an investigative handle. A CamelCase word or a
+    letter-digit word in prose is no account any more: the account comes
+    from its typed row."""
+    _graph(tmp_path, {"C0001": {
+        "kind": "claim", "status": "new", "host": "WS01",
+        "statement": ("User jdoe1 connected via USB storage device serial 0A1B2C3D from 10.0.0.24 "
+                      "and 203.0.113.24, adapter 00:00:5e:00:53:01, between 12:14:23-12:16:00"),
+        "indicators": [{"type": "account", "value": "CORP\\jdoe1", "side": "subject"},
+                       {"type": "ip", "value": "10.0.0.24", "side": "subject"},
+                       {"type": "account", "value": "svc-desk", "side": "third_party"}],
+        "evidence": [{"locator": "MAC 00:00:5e:00:53:02 on RoeJohn note, PayloadData1 RemoteHost"}]}})
+    hosts, principals = focus_sets_from_claims(tmp_path)
+    assert hosts == {"WS01"}
+    assert {"account:CORP\\jdoe1", "ip:10.0.0.24", "ip:203.0.113.24", "serial:0a1b2c3d",
+            "mac:00:00:5e:00:53:01"} <= principals
+    assert not any("svc-desk" in p or "roejohn" in p.lower() or "payloaddata" in p.lower()
+                   or "remotehost" in p.lower() or "connected" in p or "53:02" in p or "12:14" in p
+                   for p in principals)
 
 
 def test_taxonomy_classes_from_narrative():
@@ -72,7 +78,6 @@ def test_classify_prefetch_hint():
 
 
 def test_curate_keeps_findings_and_focus_drops_noise():
-    focus = {"ws01", "jdoe1"}
     events = [
         _ev(
             event_type="investigation_finding",
@@ -114,7 +119,7 @@ def test_curate_keeps_findings_and_focus_drops_noise():
         ),
     ]
     out, stats = curate_relevant_events(
-        events, focus_tokens=focus, aggregate=False)
+        events, focus_hosts={"WS01"}, focus_principals={"account:jdoe1"}, aggregate=False)
     titles = [e.title for e in out]
     assert "Finding C0001 (LIKELY)" in titles
     assert any(e.user == "jdoe1" for e in out)
@@ -138,14 +143,13 @@ def test_curate_without_focus_drops_bulk_noise():
         ),
     ]
     out, stats = curate_relevant_events(
-        events, focus_tokens=set(), max_unmatched_noise=0, aggregate=False)
+        events, max_unmatched_noise=0, aggregate=False)
     assert any(e.title == "User logged on" for e in out)
     assert not any(e.event_type == "process_execution" for e in out)
     assert stats["dropped"] >= 1
 
 
 def test_curate_auth_on_focus_host_kept():
-    focus = {"ws01", "jdoe1"}
     events = [
         _ev(
             event_type="successful_logon",
@@ -170,7 +174,7 @@ def test_curate_auth_on_focus_host_kept():
         ),
     ]
     out, stats = curate_relevant_events(
-        events, focus_tokens=focus, aggregate=False)
+        events, focus_hosts={"WS01"}, focus_principals={"account:jdoe1"}, aggregate=False)
     assert len(out) == 1
     assert out[0].user == "jdoe1"
     assert stats["dropped"] == 2
@@ -235,7 +239,6 @@ def test_aggregate_failed_logon_storm():
 
 
 def test_curate_aggregates_then_keeps_principal_storm():
-    focus = {"dc01", "user1", "user2"}
     events = [
         _ev(
             timestamp=f"2031-02-04 12:00:{i:02d}",
@@ -249,7 +252,7 @@ def test_curate_aggregates_then_keeps_principal_storm():
         for i in range(30)
     ]
     out, stats = curate_relevant_events(
-        events, focus_tokens=focus, aggregate=True,
+        events, focus_hosts={"DC01"}, focus_principals={"account:user1", "account:user2"}, aggregate=True,
         aggregate_min_group=8, aggregate_bucket_seconds=3600)
     assert any((e.facts or {}).get("aggregated") for e in out) or len(out) < 30
     assert stats["aggregate"]["enabled"] is True

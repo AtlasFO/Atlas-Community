@@ -385,6 +385,8 @@ def run_item(agent, spec: ItemSpec, *, role: str = "analyst", turn: int = 0,
                     run.refused_off_list += 1
                     result = _OFF_LIST.format(tool=tc.name, tools=", ".join(sorted(allowed - {spec.submit_name})),
                                               submit=spec.submit_name)
+                    # run_status's refused-call log (loop.Agent._refusals); a fake agent keeps none.
+                    getattr(agent, "_refusals", []).append(result[:200])
                 else:
                     out = agent._call_once(tc.name, tc.arguments or {}, turn=turn, tool_call_id=tc.id,
                                            in_context=lambda _id: False, budget_free=True)

@@ -27,7 +27,7 @@ def _vals(entries, case_dir=None):
 
 # the blocker asks for a ruling, and a disposition is one.
 
-def _check(tmp_path, texts, extra=()):
+def _check(tmp_path, texts, extra=(), cite=True):
     from core.execution_log import ExecutionLog
     from tools.reasoning import reason_pre_report_check
     inst = ExecutionLog()
@@ -35,10 +35,9 @@ def _check(tmp_path, texts, extra=()):
     inst.record_dair_call("Triage", "", False, "", "", "stay", "")
     for name in ("reason_plan", "reason_hypothesize", "reason_synthesize"):
         inst.record_reason_call(name, True, "ok", {})
-    for t in texts:
-        inst.record_tool_call("tshark -r capture", True, False, 0, 0, stdout_excerpt=t)
+    cids = [inst.record_tool_call("tshark -r capture", True, False, 0, 0, stdout_excerpt=t) for t in texts]
     for content in extra:
-        inst.record_agent_message(content, [], kind="disposition")
+        inst.record_agent_message(content, cids[:1] if cite else [], kind="disposition", rules_out=_listing(content))
     with patch("core.execution_log.log", inst), patch.object(inst, "case_dir", return_value=str(tmp_path)), \
             patch("core.coverage_ledger.ready_for_degraded_exit", return_value=True):
         return [i for i in reason_pre_report_check()["blocking_issues"] if "Indicators recur" in i]
@@ -49,30 +48,67 @@ def test_the_blocker_names_the_disposition_route_and_one_disposition_clears_it(t
     (issue,) = _check(tmp_path, texts)
     assert "Rule the rest out in one disposition" in issue and "rules them benign" not in issue
     assert "Record a finding for each that bears on the case" in issue
+    said = "203.0.113.9 and update.example.com are the vendor's update service: no indicator"
     (tmp_path / "b").mkdir()
-    assert not _check(tmp_path / "b", texts, extra=[
-        "203.0.113.9 and update.example.com are the vendor's update service: no indicator"])
+    assert not _check(tmp_path / "b", texts, extra=[said])
+    # Cited no call that showed them, it rules on nothing, and the blocker
+    # says so for each value, with a call that does show it.
+    (tmp_path / "c").mkdir()
+    (blind,) = _check(tmp_path / "c", texts, extra=[said], cite=False)
+    assert "203.0.113.9 (ip; disposition call 8 cites no call that showed or searched it; call 5 shows it)" in blind
+    assert "citing in input_call_ids the calls that showed or searched it" in blind
 
 
 def test_the_limitations_list_what_only_a_disposition_ruled_out():
     seen = [_tc(i, "logon from 203.0.113.9 and 203.0.113.44") for i in (1, 2, 3)]
-    ruled = {"type": "investigation_narration", "kind": "disposition", "call_id": 9,
-             "content": "203.0.113.9 is the site's own VPN gateway: no indicator"}
+    ruled = _rd(9, "203.0.113.9 is the site's own VPN gateway: no indicator", [2])
     finding = {"type": "finding", "call_id": 10, "description": "The intruder logged on from 203.0.113.44."}
     out = ruled_out_without_finding(seen + [ruled, finding])
     assert out == [{"value": "203.0.113.9", "kind": "ip", "calls": 3, "disposition": 9,
-                    "reason": "203.0.113.9 is the site's own VPN gateway: no indicator"}]
+                    "reason": "203.0.113.9 is the site's own VPN gateway: no indicator",
+                    "grounded": True, "rests_on": []}]
 
 
 def test_the_report_states_the_line(tmp_path, monkeypatch):
     from core.investigation_exit import open_limit_lines
     entries = [_tc(i, "logon from 203.0.113.9") for i in (1, 2, 3)] + [
-        {"type": "investigation_narration", "kind": "disposition", "call_id": 9,
-         "content": "203.0.113.9 is the site's own VPN gateway"}]
+        _rd(9, "203.0.113.9 is the site's own VPN gateway", [1])]
     monkeypatch.setattr("core.execution_log.trace_entries", lambda case_dir: entries)
     lines = [x for x in open_limit_lines(tmp_path) if x.startswith("Recurring values ruled out")]
     assert lines == ["Recurring values ruled out without a finding (1): 203.0.113.9 (ip) - disposition call 9: "
                      "203.0.113.9 is the site's own VPN gateway"]
+
+
+def test_the_line_says_a_clause_once_for_every_value_it_rules_out(tmp_path, monkeypatch):
+    from core.investigation_exit import open_limit_lines
+    entries = [_tc(i, "logon from 203.0.113.9 and 203.0.113.44, then 203.0.113.80") for i in (1, 2, 3)] + [
+        _rd(9, "203.0.113.9 and 203.0.113.44 are the site's own VPN gateways. 203.0.113.80 is the scanner.", [1]),
+        _rd(11, "203.0.113.80: benign", [2])]
+    monkeypatch.setattr("core.execution_log.trace_entries", lambda case_dir: entries)
+    (line,) = [x for x in open_limit_lines(tmp_path) if x.startswith("Recurring values ruled out")]
+    head, body = line.split(": ", 1)
+    assert head == "Recurring values ruled out without a finding (3)"
+    groups = dict(g.split(" - disposition call 9: ") for g in body.split("; "))       # the first ruling of each value
+    assert {frozenset(values.split(", ")): clause for values, clause in groups.items()} == {
+        frozenset({"203.0.113.9 (ip)", "203.0.113.44 (ip)"}): "203.0.113.9 and 203.0.113.44 are the site's own VPN gateways.",
+        frozenset({"203.0.113.80 (ip)"}): "203.0.113.80 is the scanner."}
+
+
+def test_a_long_clause_is_cut_at_a_word_end_and_never_down_to_nothing():
+    from core.investigation_exit import RULED_OUT_CLAUSE_CHARS, _ruled_out_line
+    head = "Recurring values ruled out without a finding (1): "
+    prose = "203.0.113.9 is the gateway of the branch office " + "and carries its backup traffic " * 12
+    row = {"value": "203.0.113.9", "kind": "ip", "calls": 3, "disposition": 9, "reason": prose.strip()}
+    clause = _ruled_out_line([row]).removeprefix(head + "203.0.113.9 (ip) - disposition call 9: ")
+    assert clause.endswith(" ...") and len(clause) <= RULED_OUT_CLAUSE_CHARS
+    assert prose.startswith(clause[:-4] + " ")                                 # a whole word before the cut
+    # A clause that is one word longer than the room (a URL) keeps its head.
+    url = "https://files.example.com/" + "a" * 200
+    for reason in (url, f"see {url} for the vendor's notice"):
+        line = _ruled_out_line([{"value": url, "kind": "url", "calls": 3, "disposition": 9, "reason": reason}])
+        clause = line.removeprefix(head + f"{url} (url) - disposition call 9: ")
+        assert "https://files.example.com/aaaa" in clause and clause.endswith("a...")
+        assert len(clause) <= RULED_OUT_CLAUSE_CHARS
 
 
 # the head of an OID or a version string is no address; ip.port is.
@@ -166,18 +202,18 @@ def test_a_file_name_or_a_private_address_is_mentioned_never_demanded():
 def test_the_audit_lists_only_demandable_kinds_with_the_clause_that_names_each():
     rows = [_tc(i, "svchost.exe beacon to 203.0.113.77") for i in (1, 2, 3)]
     reason = "svchost.exe is the Windows service host. 203.0.113.77 is the scanner the site runs; " + "x" * 200
-    ruled = {"type": "investigation_narration", "kind": "disposition", "call_id": 9, "content": reason}
+    ruled = _rd(9, reason)
     out = ruled_out_without_finding(rows + [ruled])
     assert [d["value"] for d in out] == ["203.0.113.77"]
     assert out[0]["reason"].startswith("203.0.113.77 is the scanner the site runs;") and len(out[0]["reason"]) <= 160
 
 
-def test_one_scan_serves_a_trace_version_and_a_new_call_reads_again():
-    from core.ioc_pivots import _seen_by_calls
+def test_one_extraction_serves_a_trace_version_and_a_new_call_reads_again(tmp_path):
+    from core.ioc_pivots import _extracted_by_calls
     rows = [_tc(i, "beacon to 203.0.113.9") for i in (1, 2, 3)]
-    first = _seen_by_calls(rows)
-    assert _seen_by_calls(list(rows)) is first
-    assert _seen_by_calls(rows + [_tc(4, "beacon to 203.0.113.10")]) is not first
+    first = _extracted_by_calls(rows, tmp_path)
+    assert _extracted_by_calls(list(rows), tmp_path) is first
+    assert _extracted_by_calls(rows + [_tc(4, "beacon to 203.0.113.10")], tmp_path) is not first
 
 
 def test_private_addresses_never_hide_an_outside_one():
@@ -190,15 +226,210 @@ def test_private_addresses_never_hide_an_outside_one():
     assert unrecorded_demand(unrecorded_evidence_indicators(only_low, None, min_calls=3))[0] == []
 
 
-def test_a_changed_mount_plan_is_read_again_for_an_unchanged_trace(tmp_path):
-    import os
-    from core.ioc_pivots import _seen_by_calls
+# what the case holds changes without a tool call; an unchanged trace reads it again.
+
+def test_a_mount_plan_digest_added_after_the_first_scan_is_dropped(tmp_path):
+    image = hashlib.md5(b"plan image").hexdigest()
     (tmp_path / ".atlas").mkdir()
     plan = tmp_path / ".atlas" / "mount_plan.json"
     plan.write_text(json.dumps({"images": []}))
-    rows = [_tc(i, "beacon to 203.0.113.9") for i in (1, 2, 3)]
-    first = _seen_by_calls(rows, tmp_path)
-    assert _seen_by_calls(rows, tmp_path) is first
-    stamp = plan.stat().st_mtime_ns + 1_000_000_000
-    os.utime(plan, ns=(stamp, stamp))
-    assert _seen_by_calls(rows, tmp_path) is not first
+    rows = [_tc(i, f"MD5: {image}") for i in (1, 2, 3)]
+    assert image in _vals(rows, tmp_path)
+    plan.write_text(json.dumps({"images": [
+        {"path": "evidence/corp-ws01.E01", "hash_preflight": {"success": True, "acquisition_hashes": {"md5": image}}}]}))
+    assert image not in _vals(rows, tmp_path)
+
+
+def test_a_container_the_ledger_takes_in_after_the_first_scan_loses_its_digest(tmp_path):
+    memory = hashlib.sha256(b"ledger image").hexdigest()
+    (tmp_path / ".atlas").mkdir()
+    (tmp_path / ".atlas" / "evidence_catalog.json").write_text(json.dumps({"units": {
+        "m1": {"path": "evidence/corp-ws01.mem", "content_sha256": memory, "fingerprint_mode": "full"}}}))
+    rows = [_tc(i, f"SHA256: {memory}") for i in (1, 2, 3)]
+    assert memory in _vals(rows, tmp_path)
+    (tmp_path / ".atlas" / "coverage_ledger.json").write_text(json.dumps({"units": {
+        "m1": {"id": "m1", "path": "evidence/corp-ws01.mem", "kind": "container"}}}))
+    assert memory not in _vals(rows, tmp_path)
+
+
+def test_a_case_file_written_after_the_first_scan_is_dropped(tmp_path):
+    from core.ioc_pivots import _seen_by_calls
+    rows = [_tc(i, "stager.dll beacon to 203.0.113.9") for i in (1, 2, 3)]
+    assert "file:stager.dll" in _seen_by_calls(rows, tmp_path)
+    (tmp_path / "analysis").mkdir()
+    (tmp_path / "analysis" / "stager.dll").write_bytes(b"MZ")
+    assert set(_seen_by_calls(rows, tmp_path)) == {"ip:203.0.113.9"}
+
+
+def test_the_own_dashboard_url_written_after_the_first_scan_is_dropped(tmp_path):
+    from core.ioc_pivots import _seen_by_calls
+    url = "https://dash.example.com/case/CASE-A"
+    rows = [_tc(i, f"open {url} then beacon to 203.0.113.9") for i in (1, 2, 3)]
+    assert url.casefold() in _vals(rows, tmp_path)
+    (tmp_path / "analysis").mkdir()
+    (tmp_path / "analysis" / "dashboard.url").write_text(url + "\n")
+    assert set(_seen_by_calls(rows, tmp_path)) == {"ip:203.0.113.9"}
+
+
+def test_the_same_rows_in_two_cases_drop_a_case_file_only_where_it_is_one(tmp_path):
+    from core.ioc_pivots import _seen_by_calls
+    held, other = tmp_path / "case-a", tmp_path / "case-b"
+    (held / "evidence").mkdir(parents=True)
+    other.mkdir()
+    (held / "evidence" / "stager.dll").write_bytes(b"MZ")
+    rows = [_tc(i, "stager.dll beacon to 203.0.113.9") for i in (1, 2, 3)]
+    assert "file:stager.dll" not in _seen_by_calls(rows, held)
+    assert "file:stager.dll" in _seen_by_calls(rows, other)
+    assert "file:stager.dll" not in _seen_by_calls(rows, held)
+
+
+# ── grounded rulings, their marks, and the findings a ruled row sits beside ──
+
+def _listing(content):
+    """A disposition's rules_out listing every value its text names: these
+    fixtures rule out what they name (the listing itself is pinned in
+    test_unrecorded_indicators)."""
+    from core.ioc_pivots import ioc_value
+    return [{"value": ioc_value(e), "side": "third_party"} for e in sorted(extract(content))]
+
+
+def _rd(cid, content, cites=()):
+    return {"type": "investigation_narration", "kind": "disposition", "call_id": cid,
+            "content": content, "input_call_ids": list(cites), "rules_out": _listing(content)}
+
+
+def test_the_limitations_row_prefers_a_grounded_ruling_and_says_when_none_is():
+    seen = [_tc(i, "logon from 203.0.113.9") for i in (1, 2, 3)]
+    blind, cited = _rd(9, "203.0.113.9 is the site's VPN gateway"), _rd(11, "203.0.113.9: the VPN gateway", [3])
+    (row,) = ruled_out_without_finding(seen + [blind, cited])
+    assert (row["disposition"], row["grounded"], row["reason"]) == (11, True, "203.0.113.9: the VPN gateway")
+    (row,) = ruled_out_without_finding(seen + [blind])
+    assert (row["disposition"], row["grounded"]) == (9, False)
+    # The ungrounded value stays demanded, so the blocker still asks for it.
+    assert "203.0.113.9" in _vals(seen + [blind]) and "203.0.113.9" not in _vals(seen + [cited])
+
+
+def test_the_line_marks_each_value_its_ruling_did_not_ground():
+    from core.investigation_exit import _ruled_out_line
+    rows = [_tc(1, "logon from 203.0.113.9"), _tc(2, "logon from 203.0.113.9"),
+            _tc(3, "logon from 203.0.113.9 and 203.0.113.44"), _tc(4, "203.0.113.44 seen"), _tc(5, "203.0.113.44 again")]
+    said = "203.0.113.9 and 203.0.113.44 are the site's VPN gateways."
+    # One clause, one value its cited call shows and one it does not: two groups.
+    line = _ruled_out_line(ruled_out_without_finding(rows + [_rd(9, said, [1])]))
+    assert line == ("Recurring values ruled out without a finding (2): 203.0.113.9 (ip) - disposition call 9: "
+                    f"{said}; 203.0.113.44 (ip) - disposition call 9: {said} (cites no call that showed or searched it)")
+    two = _ruled_out_line(ruled_out_without_finding(rows + [_rd(9, said)]))
+    assert two.endswith(f"203.0.113.44 (ip) - disposition call 9: {said} (cites no call that showed or searched them)")
+
+
+def test_a_ruled_value_on_a_row_a_finding_rests_on_is_said_never_blocked():
+    rows = [_tc(1, "logon from 203.0.113.9 ran C:\\Temp\\evil.exe"), _tc(2, "203.0.113.9 vpn"),
+            _tc(3, "203.0.113.9 vpn")]
+    finding = {"type": "finding", "call_id": 10, "claim_id": "C0007", "input_call_ids": [1],
+               "description": "The intruder ran C:\\Temp\\evil.exe on CORP-WS01."}
+    ruling = _rd(9, "203.0.113.9 is the site's VPN gateway", [2])
+    (row,) = ruled_out_without_finding(rows + [finding, ruling])
+    assert row["rests_on"] == ["C0007"]
+    from core.investigation_exit import _ruled_out_line
+    assert "203.0.113.9 (ip; rows C0007 cites hold it) - disposition call 9:" in _ruled_out_line([row])
+    # The values in different rows of the cited call: no conflict.
+    apart = [_tc(1, "ran C:\\Temp\\evil.exe\nvpn session from 203.0.113.9")] + rows[1:]
+    assert ruled_out_without_finding(apart + [finding, ruling])[0]["rests_on"] == []
+    # Never a demand: the ruling still clears the blocker.
+    assert "203.0.113.9" not in _vals(rows + [finding, ruling])
+
+
+# a DOMAIN\user-shaped pair inside a path cell names folders, never an account.
+
+_FRAG = "Kestrel Field Notes\\fieldwork"     # a folder with a space, then a subfolder
+_FRAG_ACCOUNT = "account:notes/fieldwork"
+
+
+def _seen3(record_or_text):
+    from core.ioc_pivots import _seen_by_calls
+    text = record_or_text if isinstance(record_or_text, str) else json.dumps(record_or_text)
+    return {k: len(v) for k, v in _seen_by_calls([_tc(i, text) for i in (1, 2, 3)]).items()}
+
+
+def test_a_path_cell_yields_no_account_and_the_records_account_column_does():
+    seen = _seen3({"CommonPath": _FRAG, "UserName": "CORP\\jane.doe"})
+    assert seen.get("account:corp/jane.doe") == 3 and _FRAG_ACCOUNT not in seen
+    seen = _seen3({"columns": ["Path", "User"], "rows": [[_FRAG, "CORP\\jdoe"]]})
+    assert seen.get("account:corp/jdoe") == 3 and _FRAG_ACCOUNT not in seen
+    assert _FRAG_ACCOUNT not in _seen3({"Event": {"ParentPath": _FRAG}})
+    for key in ("TargetFilename", "WorkingDirectory"):
+        assert _FRAG_ACCOUNT not in _seen3({key: _FRAG}), key
+    assert _FRAG_ACCOUNT not in _seen3({"FilesLoaded": [_FRAG, "C:\\Windows\\System32\\kernel32.dll"]})
+
+
+def test_a_path_cells_other_values_stay():
+    seen = _seen3({"Path": "http://203.0.113.7/" + _FRAG})
+    assert seen.get("url:http://203.0.113.7/kestrel") == 3 and _FRAG_ACCOUNT not in seen
+    for name in ("report.docx", "kupdate.exe"):
+        seen = _seen3({"FullPath": "C:\\Program Files\\Kestrel Tools\\" + name})
+        assert seen.get("file:" + name) == 3, name
+
+
+def test_a_column_that_is_no_path_column_keeps_its_account():
+    for record in ({"FileOwner": "CORP\\jdoe"}, {"Direction": "CORP\\jdoe"}, {"Profile": "CORP\\jdoe"},
+                   {"FileAuthor": "CORP\\jdoe"}, {"FileCreator": "CORP\\jdoe"}, {"FILE-SRV02": "logon by CORP\\jdoe"}, {"C:\\Users\\Public\\notes.txt": "CORP\\jdoe"}):
+        assert _seen3(record).get("account:corp/jdoe") == 3, record
+    assert _seen3({"PayloadData1": "Target: CORP\\svc_backup"}).get("account:corp/svc_backup") == 3
+
+
+def test_a_cut_excerpts_last_record_is_read_as_a_record():
+    from core.execution_log import TRACE_EXCERPT_CHARS
+    from core.indicators import CutRow, _rows_of
+    recs = [{"CommonPath": _FRAG, "UserName": "CORP\\jane.doe"} for _ in range(60)]
+    base = json.dumps({"note": "", "results": recs})
+    assert len(base) > TRACE_EXCERPT_CHARS
+    at = base.rfind('"UserName"', 0, TRACE_EXCERPT_CHARS - 40) + len('"UserName": "CORP\\\\ja')
+    text = json.dumps({"note": "x" * (TRACE_EXCERPT_CHARS - at), "results": recs})[:TRACE_EXCERPT_CHARS]
+    rows, _ = _rows_of(_tc(1, text), text, windowed=True)
+    assert isinstance(rows[-1], CutRow) and "fieldwork" in rows[-1] and "jane.doe" not in rows[-1]
+    seen = _seen3(text)
+    assert seen.get("account:corp/jane.doe") == 3 and _FRAG_ACCOUNT not in seen
+
+
+def test_a_path_labelled_text_line_loses_the_pair_a_prose_line_keeps_its_account():
+    """Ceiling: a path-labelled line also loses an account its value names
+    in prose; prose that names a path ("Found key <path>") keeps shape typing."""
+    seen = _seen3({"lines": ["Common path: " + _FRAG, "logon by CORP\\jdoe",
+                             "Kestrel Notes/files: logon by CORP\\svc_scan"]})
+    assert seen.get("account:corp/jdoe") == 3 and _FRAG_ACCOUNT not in seen
+    # A grep line "<dir>/<file>: text" is no label: its account stays.
+    assert seen.get("account:corp/svc_scan") == 3
+
+
+def test_an_own_line_inside_a_list_member_is_left_out_and_the_other_line_read():
+    from core.indicators import rows_text, scan_rows_text
+    from core.ioc_pivots import _call_entities
+    text = json.dumps({"lines": ["Scan by CORP\\svc_scan\nWorking directory: " + _FRAG
+                                 + "\nlogon by CORP\\jane.doe"]})
+    e = _tc(1, text)
+    drop = frozenset({"Scan by CORP\\svc_scan"})
+    printed, edited = scan_rows_text(e, text, drop=drop)
+    assert printed == rows_text(e, text=text, windowed=True)
+    assert edited is not None and "svc_scan" not in edited and edited.startswith("Working directory:")
+    # Own line out, path line edited, other line read.
+    assert {x for x in _call_entities(e, drop) if x.startswith("account:")} == {"account:corp/jane.doe"}
+
+
+def test_path_fragments_never_make_the_account_kind_dense():
+    from core.ioc_pivots import unrecorded_demand
+    recs = [{"Path": f"Kestrel Shelf{c}\\fieldwork"} for c in "abcdefghijklm"] + [{"UserName": "CORP\\jane.doe"}]
+    rows = [_tc(i, json.dumps({"results": recs})) for i in (1, 2, 3)]
+    demand, _bulk = unrecorded_demand(unrecorded_evidence_indicators(rows, None, min_calls=3))
+    assert [d["value"] for d in demand] == ["corp/jane.doe"]
+
+
+def test_calls_with_no_path_role_pair_are_read_as_before():
+    from core.indicators import scan_rows_text
+    texts = [json.dumps({"UserName": "CORP\\jdoe", "SourceAddress": "203.0.113.9",
+                         "Image": "C:\\Windows\\System32\\cmd.exe"}),
+             "logon by CORP\\jdoe from 203.0.113.9"]
+    assert all(scan_rows_text(_tc(1, t), t)[1] is None for t in texts)
+    from core.ioc_pivots import _seen_by_calls
+    rows = [_tc(i, t) for i, t in enumerate(texts * 3, 1)]
+    assert {k: len(v) for k, v in _seen_by_calls(rows).items()} == {
+        "account:corp/jdoe": 6, "ip:203.0.113.9": 6, "file:cmd.exe": 3}

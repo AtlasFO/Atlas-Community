@@ -140,20 +140,76 @@ def read_objective(case_dir: str | os.PathLike | None, *,
 LEGACY_ACTIVITY_PREFIX = "\u23f5 "
 
 
-def pid_alive(pid) -> bool:
-    if not pid:
-        return False
+def proc_state(pid) -> tuple[str, str] | None:
+    """(kernel start time, state letter) of ``pid`` from /proc/<pid>/stat;
+    None when /proc holds no entry for it (the process is gone, there is no
+    procfs, or the entry is hidden from this user), ("", "") when the entry
+    cannot be read."""
     try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return ("", "")
+    fields = data.rsplit(")", 1)[-1].split()
+    return (fields[19] if len(fields) > 19 else "", fields[0] if fields else "")
+
+
+def own_process() -> dict:
+    """This process as a record names it: ``{"pid", "pid_start"}``. Read at
+    every call, never kept: a forked child has its own pid and start."""
+    pid = os.getpid()
+    return {"pid": pid, "pid_start": (proc_state(pid) or ("", ""))[0]}
+
+
+def pid_alive(pid, start="") -> bool:
+    """Whether the process a record names is still there: the one liveness
+    test for a recorded pid (run record, trace beacon, job supervisor, batch
+    owner).
+
+    A pid names a slot the kernel gives to the next process, so a record
+    that means one process names it by pid and kernel start time
+    (own_process). The contract:
+
+    - the signal probe runs first: no pid above 0, or no such process, is
+      dead; a process of another user (EPERM) exists;
+    - then /proc is asked (proc_state): a zombie is dead (it exited, its
+      parent has not reaped it), and a recorded ``start`` that differs from
+      the slot's start is another process;
+    - when /proc does not answer after a successful probe (None or
+      ("", "")), the probe's answer stands;
+    - with no ``start`` recorded only the zombie test is added to the
+      probe.
+
+    So a doubt never makes a live process read dead.
+
+    Limits: the start time is clock ticks since boot, so a pid reused at
+    the same tick after a reboot passes as the recorded process; and a
+    reader in another time namespace than the writer (CLONE_NEWTIME shifts
+    the field) would read a live process as dead. Neither occurs where
+    Atlas runs: writer and reader share one host and one namespace, and no
+    boot id is recorded to close the first.
+    """
+    try:
+        pid = int(pid)
     except (TypeError, ValueError):
         return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
     except OSError:
-        # Exists but owned by another user (EPERM) or some other transient
-        # signal error — something is there, so don't report the run dead.
+        pass        # EPERM: it exists and belongs to another user
+    state = proc_state(pid)
+    if not state or state == ("", ""):
         return True
-    return True
+    now_start, letter = state
+    if letter == "Z":
+        return False
+    return not start or not now_start or now_start == str(start)
 
 
 def run_status(case_dir: str | os.PathLike) -> dict:
@@ -172,16 +228,18 @@ def run_process_alive(case_dir: str | os.PathLike) -> bool:
     Process liveness, not "did something write to disk recently" — a long
     tool call (img_vmdk_export_raw's qemu-img convert, which can run for
     hours) writes nothing to the transcript or the trace and only refreshes
-    run_status.json at tool start/end, not while it's running. Checking the
-    recorded pid instead means a run showing "in progress" here matches
-    reality regardless of how long the current tool call has been running,
-    and works the same whether the run was started via the dashboard or
-    the bare CLI (dashboard/run_manager.py's own Popen-based liveness check
-    only knows about runs it started itself)."""
+    run_status.json at tool start/end, not while it's running. The record
+    names its process by pid and kernel start time (``pid``, ``pid_start``,
+    own_process), and the run is alive while that process is (pid_alive):
+    a pid the kernel has since given to another process is not the run. So
+    "in progress" matches reality however long the current tool call has
+    been running, and the same whether the run was started via the
+    dashboard or the bare CLI (dashboard/run_manager.py's own Popen-based
+    liveness check only knows about runs it started itself)."""
     status = run_status(case_dir)
     if status.get("stopped_reason") != "running":
         return False
-    return pid_alive(status.get("pid"))
+    return pid_alive(status.get("pid"), status.get("pid_start"))
 
 
 def transcript_fresh(case_dir: str | os.PathLike, window_seconds: int) -> bool:
@@ -275,10 +333,10 @@ def live_runs() -> list[str]:
             with open(os.path.join(folder, name), encoding="utf-8") as f:
                 beacon = json.load(f)
             path = str(beacon.get("path") or "")
-            pid = beacon.get("pid")
+            pid, start = beacon.get("pid"), beacon.get("pid_start")
         except (OSError, ValueError, AttributeError):
             continue
-        if not path or not pid_alive(pid):
+        if not path or not pid_alive(pid, start):
             continue
         case = execution_log.case_dir_for_trace(path)
         if case not in out and run_process_alive(case):

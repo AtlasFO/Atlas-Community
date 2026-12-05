@@ -37,13 +37,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 import yaml
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import output_safe, ssh_exec
 from response import gates as response_gates
 from response import policy
 
-mcp = FastMCP("respond")
+mcp = ToolServer("respond")
 
 CASES_ROOT = Path(os.environ.get("ATLAS_CASES_ROOT") or os.path.expanduser("~/cases"))
 RECIPES_DIR = Path(__file__).resolve().parent.parent / "response" / "recipes"

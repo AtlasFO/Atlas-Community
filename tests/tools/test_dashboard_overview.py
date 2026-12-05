@@ -205,6 +205,18 @@ class TestAnswerDerivation:
                                    "related_claim_ids": []}, GRAPH)
         assert a["has_answer"] is False
 
+    def test_the_answer_names_the_language_it_is_written_in(self, tmp_path):
+        """The card marks the summary with the report's language, apart
+        from the page's own."""
+        from core.case_config import set_report_language
+        case = _seed_full_case(tmp_path, "case-a", "CASE-A", "Did jane.doe sign in to CORP-WS01?",
+                               "jane.doe signed in to CORP-WS01.")
+        answer = lambda: rm.questions_projection(str(case))["questions"][0]["answer"]  # noqa: E731
+        assert answer()["language"] == "en"
+        set_report_language(case, "de")
+        assert answer()["language"] == "de"
+        assert answer()["has_answer"] is True
+
 
 class TestStatusLanguage:
     """Investigators see the filled/half/open circle progression and words —
@@ -763,6 +775,17 @@ class TestSharedShell:
         assert 'id="report-select"' in body
         assert "report_bundle" not in body
         assert "Download all reports" not in body
+
+    def test_report_page_shows_the_stage_note_only_with_the_file_it_is_about(self):
+        """The server computes the stage label for report.path alone, and
+        the picker can show any listed file (a ?file= link, a pick in the
+        select): the note is hidden unless the selected file is that one,
+        at first render and at every pick."""
+        body = (DASH_SRC / "report.html").read_text(encoding="utf-8")
+        assert "stageEl.hidden = pick.value !== stagePath" in body
+        assert body.count("syncStage();") == 2
+        shell_call = body.split("renderShell(cd, files, want,", 1)[1].split(";", 1)[0]
+        assert "ov.report.report_label" in shell_call and "ov.report.path" in shell_call
 
     def test_timeline_tab_gated_in_shell_and_page(self):
         shell = (DASH_SRC / "assets" / "shell.js").read_text(encoding="utf-8")

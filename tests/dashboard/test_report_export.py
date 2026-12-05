@@ -69,6 +69,22 @@ class TestFormats:
         assert _call(ctx, format="md").body == raw
         assert _call(ctx, format="html").status_code == 200
 
+    def test_html_the_parser_cannot_take_still_downloads(self, ctx, monkeypatch):
+        """A report the Markdown parser fails on is served as its text,
+        escaped, under a note; the download does not fail."""
+        pytest.importorskip("markdown")
+        from agent import report
+
+        class Parser:
+            def convert(self, text):
+                raise RecursionError("maximum recursion depth exceeded")
+        monkeypatch.setattr(report, "_parser", lambda module: Parser())
+        r = _call(ctx, format="html")
+        assert r.status_code == 200 and r.media_type == "text/html"
+        page = r.body.decode("utf-8")
+        assert report._PLAIN_NOTE in page
+        assert "<pre># DEMO-1 Investigation Report\n\nA finding on `HOST-1`" in page
+
     def test_a_name_outside_latin1_gets_the_rfc6266_header(self, ctx, tmp_path):
         """Header values are Latin-1 on the wire. A host named in another
         script still downloads, its name carried by filename*=."""

@@ -76,6 +76,9 @@ class Profile:
     # Whether the provider's input-tokens-per-minute limit counts the tokens
     # read from its prompt cache; Atlas's own pacing counts what it counts.
     rate_limit_counts_cache_reads: bool = True
+    # How long the vendor's prompt-cache entry lives after its last use, in
+    # seconds (0: not stated, the analyst's keep-warm never arms).
+    cache_lifetime_seconds: int = 0
     # How many tool schemas one request may carry, where the provider says
     # (None: Atlas's common cap applies).
     max_tools: int | None = None
@@ -103,6 +106,7 @@ class Profile:
             send_temperature=request.get("temperature", True),
             tool_choice_rejected=tuple(request.get("tool_choice_rejected") or ()),
             rate_limit_counts_cache_reads=request.get("rate_limit_counts_cache_reads", True),
+            cache_lifetime_seconds=int(request.get("cache_lifetime_seconds") or 0),
             max_tools=request.get("max_tools"),
             control=reasoning.get("control", "reasoning_effort"), levels=dict(reasoning.get("levels") or {}),
             echo_fields=tuple(reasoning.get("echo_fields") or ()), models=dict(data.get("models") or {}),
@@ -122,6 +126,8 @@ class Profile:
                           tool_choice_rejected=tuple(request.get("tool_choice_rejected", out.tool_choice_rejected)),
                           rate_limit_counts_cache_reads=request.get("rate_limit_counts_cache_reads",
                                                                     out.rate_limit_counts_cache_reads),
+                          cache_lifetime_seconds=int(request.get("cache_lifetime_seconds",
+                                                                 out.cache_lifetime_seconds) or 0),
                           max_tools=request.get("max_tools", out.max_tools),
                           control=reasoning.get("control", out.control),
                           levels={**out.levels, **(reasoning.get("levels") or {})},

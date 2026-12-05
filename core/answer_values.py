@@ -3,13 +3,15 @@
 A request part asks for one kind of thing: a date, an address, an account,
 a host, a file, a hash, a time zone, an operating system, a name, a count.
 This module names those kinds (``TYPES``), reads the kind a part's wording
-asks for (``type_for``, a word table ordered from the most specific word to
-the least), recognises values of each kind in prose (``values``), and binds
-a value to a part by the clause that carries the part's own qualifying words
-(``bind``): "delivery IP is 203.0.113.10; C2 IP is 198.51.100.20" answers a
-delivery part and a C2 part each with its own address, and a comma-joined
-"IP address 203.0.113.30, NIC MAC 02005e000153" gives each part the value
-nearest its qualifier.
+asks for (``type_for``: the kind word that heads the phrase the part asks
+about, from a word table ordered from the most specific word to the least),
+recognises values of each kind in prose (``values``), and binds a value to a
+part by the clause that carries the part's own qualifying words (``bind``):
+"delivery IP is 203.0.113.10; C2 IP is 198.51.100.20" answers a delivery
+part and a C2 part each with its own address, and a comma-joined "IP address
+203.0.113.30, NIC MAC 02005e000153" gives each part the value nearest its
+qualifier. A part that asks for several of a kind (``asks_many``) takes the
+values listed together with the one it settles on.
 
 ``core.entities.extract`` stays the citation extractor: it returns nothing
 for bare hostnames, quoted accounts, date-only values or domains in prose,
@@ -17,9 +19,12 @@ which are the forms an answer takes.
 """
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
 from typing import Iterable
+
+from core.ioc_catalog import paired_quotes
 
 TYPES = (
     "datetime", "count", "ip", "mac", "domain", "email", "account", "host", "path", "hash",
@@ -27,17 +32,23 @@ TYPES = (
 )
 VALUE_TYPES = frozenset(TYPES) - {"relation", "yes_no", "narrative"}
 
+# A part that opens with one of these asks whether something holds.
+_YES_NO_OPEN = (r"^(?:whether|is|are|was|were|did|does|has|have|had|can|could|any|ob|ist|sind|war|"
+                r"waren|wurde|wurden|gab|gibt|hat|haben)\b")
+
 # The words a part uses to say what kind of thing it asks for, from the
 # most specific to the least: "MAC" before "address", "SMTP address" before
 # "address", "install date" before "when". A bare "address" names no type.
+# Within a row a compound stands before the bare word it starts with, so the
+# match covers the whole compound ("mail identities").
 _TYPE_WORDS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(rx, re.I), kind) for rx, kind in (
         (r"\bmac(?:s|-adress\w*|\s+address(?:es)?)?\b", "mac"),
-        (r"\b(?:smtp|e-?mail|mail|web-?mail)(?:\s+address(?:es)?)?\b|\bmail\s+identit|e-?mail-?adress", "email"),
+        (r"\bmail\s+identit\w*|\b(?:smtp|e-?mail|mail|web-?mail)(?:\s+address(?:es)?)?\b|e-?mail-?adress", "email"),
         (r"\bip(?:v[46])?(?:\s+address(?:es)?)?\b|\bip-adress", "ip"),
         (r"\b(?:domains?|urls?|web\s*sites?|sites?|dom[aä]nen?)\b", "domain"),
         (r"\b(?:serial(?:\s+numbers?)?s?|guids?|volume\s+serials?|seriennummern?)\b", "identifier"),
-        (r"\b(?:time\s*zones?|utc\s+offset|zeitzone)\b", "zone"),
+        (r"\b(?:time\s*zones?(?:\s+offset)?|utc\s+offset|zeitzone)\b", "zone"),
         # A date of an installation, a shutdown, a logon or a boot is a date
         # even when the part also names the operating system it belongs to.
         (r"\b(?:install(?:ation)?\s+date|last\s+shutdown|last\s+logon|last\s+boot)\b", "datetime"),
@@ -54,8 +65,7 @@ _TYPE_WORDS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
          r"executables?|binar(?:y|ies)|artefacts?|artifacts?)\b", "path"),
         (r"\b(?:prove|link|connect|correlat\w*|relat\w*|match|tie|beleg\w*|verkn[üu]pf\w*|"
          r"verbind\w*|korrelier\w*)\b", "relation"),
-        (r"^(?:whether|is|are|was|were|did|does|has|have|had|can|could|any|ob|ist|sind|war|"
-         r"waren|wurde|wurden|gab|gibt|hat|haben)\b", "yes_no"),
+        (_YES_NO_OPEN, "yes_no"),
         (r"\b(?:who|whom|whose|names?|vendors?|famil(?:y|ies)|tools?|vectors?|methods?|"
          r"programs?|process(?:es)?|services?|wer|wessen)\b", "name"),
         (r"\b(?:which|list|all|every|welche[rs]?|liste|alle|histor(?:y|ies)|search(?:es)?|quer(?:y|ies)|"
@@ -191,18 +201,417 @@ def _overlap(qual: set[str], words: set[str], core: set[str] | frozenset[str] = 
 _RELATIVE_TAIL_RE = re.compile(r"(?i)\s+(?:that|which|whose|where|who|whom)\s+.*$")
 
 
-def type_for(part_text: str) -> str | None:
-    """The kind of value ``part_text`` asks for, or None when its words name
-    no kind (a bare "address", a phrase with no kind word). The part's head
-    names it before a relative clause that describes it: "the artefact that
-    binds the account" asks for an artefact, not an account."""
-    text = " ".join(str(part_text or "").split())
-    head = _RELATIVE_TAIL_RE.sub("", text)
-    for candidate in dict.fromkeys((head, text)):
+# ── the phrase a part asks for ────────────────────────────────────────────
+#
+# The kind a part asks for is named by the head of the phrase it asks about,
+# not by any kind word in it: "which mail server relayed the message" asks
+# for a server, "which hosts contacted the C2 domain" for hosts, "which hash
+# algorithms were used" for algorithms, which no kind names. The sets below
+# are closed word classes of English and German grammar (function words and
+# verb forms; no case or domain knowledge). They mark where the asked phrase
+# starts and where it ends.
+_AUX = frozenset("""is are was were be been being am do does did has have had can could will would shall
+should may might must ist sind war waren wurde wurden wird werden hat haben hatte hatten kann können konnte
+konnten muss müssen musste mussten soll sollen sollte sollten darf dürfen""".split())
+_DET = frozenset("""the a an its their his her our your this that these those each every all any some both no
+one two three several der die das den dem des ein eine einen einem eines jede jeder jedes jeden alle beide""".split())
+_WH_DET = frozenset("which what welche welcher welches welchen welchem".split())
+# A question adverb asks for a place, a manner or a reason: no phrase, no kind.
+_WH_ADVERB = frozenset("where how why wo wie warum weshalb wieso woher wohin".split())
+# Prepositions and relativizers: what follows describes the phrase. The
+# single-word prepositions of English and German are a closed class of
+# grammar. Left out are the words that mostly play another part where a
+# phrase is read: a conjunction or a verb ("as", "like", "but", "save"), a
+# modifier before its noun ("past", "following", "next"), a verb's particle
+# ("up", "down", "off", "out"), and German "an", the English article.
+_TAIL_WORDS = frozenset("""that which whose where who whom against during on in to of for from with by at per
+into via than about above across after along alongside among amongst around before behind below beneath beside
+besides between beyond concerning despite except excluding including inside near onto outside over regarding
+since through throughout toward towards under until upon within without
+von bei auf aus nach über unter mit für gegen während zu im am vom zum zur durch vor hinter neben zwischen seit
+bis ohne um innerhalb außerhalb oberhalb unterhalb wegen trotz entlang ins ans beim""".split())
+_CONJ = frozenset("and or but nor und oder sowie aber".split())
+# Past forms no "-ed" marks, of verbs whose form is no everyday noun and
+# no modifier before one ("sent mail" is why "sent" is not here): after the
+# phrase's first word such a form is the verb.
+_IRREGULAR_PAST = frozenset("""ran gave took made held wrote began got went came kept left knew became
+brought chose stole told broke drew grew threw hid gab nahm schrieb kam ging fand hielt lief begann
+stahl""".split())
+# "the name of the account", "a list of hosts": the of-phrase is what is asked.
+_TRANSPARENT = frozenset("name names list lists liste set".split())
+# A partitive: selecting words, a link, then the set selected from ("one of
+# the hosts", "which of the hosts", "einer der Hosts"). How many are asked
+# is the selecting words' number, not the set's. ``_ONE`` holds the forms
+# that are singular; a wh-determiner with no number of its own takes it
+# from the verb, whose singular auxiliaries are ``_AUX_ONE``.
+_PART_LINK = frozenset("of von der".split())
+_ONE = frozenset("one einer eine eines einem einen welcher welches welchem welchen".split())
+_AUX_ONE = frozenset("is was has does ist war wurde wird hat hatte kann konnte muss musste soll sollte darf".split())
+_RELATIVIZER = frozenset("that which whose where who whom".split())
+# A head that takes its kind from the kind word before it: "file name",
+# "build number", "time zone setting". The noun says that an attribute is
+# asked, the kind word which one. The plural of the last three names a set
+# of things ("the user settings") and takes no kind.
+_GENERIC = frozenset("name names number numbers value values setting configuration information".split())
+# The verbs a brief opens an instruction with, a phrasal one with its
+# particle ("find out", "search for"): a closed list of instruction English.
+# What follows the verb is what is asked. "document" is the verb only
+# before a determiner or a question word; elsewhere it is the noun.
+LEAD_VERB_RE = re.compile(
+    r"(?i)^(?:locate|identify|determine|recover|establish|reconstruct|characteri[sz]e|list|name|"
+    r"find(?:\s+out)?|search\s+for|look\s+(?:for|at|into)|report\s+on|extract|show|assess|describe|"
+    r"explain|check|verify|confirm|bound|use|and|then|document(?=\s+(?:the|an?|all|each|every|any|"
+    r"which|what|how|when|where|who|whether)\b))\b\s*")
+# A token written as a value or a name, not as a word of the sentence: a
+# capital first, a digit beside a letter, an inner dot, a slash, an
+# underscore, an @. A bare number counts or numbers the noun before it.
+_VALUE_SHAPE_RE = re.compile(r"(?i:[a-z]\d|\d[a-z])|^[A-ZÄÖÜ]|\w\.\w|[/\\_@]")
+_COUNT_OPEN_RE = re.compile(r"(?i)^(?:how\s+many|how\s+much|wie\s*viele|(?:the\s+)?(?:number|count)\s+of|"
+                            r"(?:die\s+)?anzahl)\b")
+_YES_NO_OPEN_RE = re.compile(_YES_NO_OPEN, re.I)
+_WHO_OPEN_RE = re.compile(r"(?i)^(?:who|whom|whose|wer|wem|wen|wessen)\b")
+# The rows that name a kind of value: what a phrase's head can be.
+_VALUE_WORDS = tuple((i, rx, kind) for i, (rx, kind) in enumerate(_TYPE_WORDS)
+                     if kind not in ("relation", "yes_no", "list"))
+_PLURAL_FORMS = frozenset({"konten", "dateien", "pfade", "domänen", "seriennummern", "prüfsummen",
+                           "zugangsdaten", "suchanfragen"})
+
+
+def _word(token: str) -> str:
+    return re.sub(r"(?:'s|’s)$", "", token.strip(".,;:?!()\"'“”‘’").casefold())
+
+
+def _plural(token: str) -> bool:
+    """A plural form by its ending: "-s", but not "-ss", "-us" or "-is"
+    ("address", "status", "analysis"); the German forms are the table's."""
+    w = _word(token)
+    return (len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is"))) or w in _PLURAL_FORMS
+
+
+def _s_form(token: str) -> bool:
+    """A lower-case "-s" form: a present-tense verb or a plural noun. A
+    capital marks a product or a name ("Windows", "Kerberos"), which is
+    neither."""
+    return token[:1].islower() and _plural(token)
+
+
+def _past_form(w: str) -> bool:
+    """An "-ed" form; a hyphenated one is a compound modifier ("web-based")."""
+    return len(w) >= 4 and w.endswith("ed") and not w.endswith("eed") and "-" not in w
+
+
+def _asked(text: str) -> str:
+    """``text`` after the instruction verbs that open it. A verb with
+    nothing after it, or joined to what follows ("LIST-3"), is no
+    instruction."""
+    text = " ".join(str(text or "").split())
+    while True:
+        m = LEAD_VERB_RE.match(text)
+        if not m or not m.group(0).endswith(" ") or m.end() == len(text):
+            return text
+        text = text[m.end():]
+
+
+def _kind_hits(phrase: str) -> list[tuple[int, int, str, int, str]]:
+    """Every kind word in ``phrase``: (end of its word, table row, kind,
+    start, the match)."""
+    out = []
+    for row, rx, kind in _VALUE_WORDS:
+        for m in rx.finditer(phrase):
+            end = m.end() + len(re.match(r"[\w'’-]*", phrase[m.end():]).group(0))
+            out.append((end, row, kind, m.start(), m.group(0)))
+    return out
+
+
+def _head_kind(phrase: str) -> tuple[str | None, bool]:
+    """The kind the head of ``phrase`` names, and whether it asks for
+    several. The head is the kind word that ends last (the table's order
+    among those ending together: "computer name" is a host). A generic head
+    takes the kind word before it ("file name", "build number"). A singular
+    kind word before another noun modifies that noun and names nothing
+    ("domain controller", "hash algorithms"); a plural one is the subject of
+    what follows ("accounts show logons")."""
+    hits = _kind_hits(phrase) if phrase else []
+    if not hits:
+        return None, False
+    last = max(h[0] for h in hits)
+    best = min((h for h in hits if h[0] == last), key=lambda h: h[1])
+    if re.fullmatch(r"(?i)names?", best[4]):
+        before = [h for h in hits if h[0] < best[3] and not phrase[h[0]:best[3]].strip()]
+        if before:
+            best = min(before, key=lambda h: h[1])
+    rest = [w for w in phrase[last:].split() if _word(w)]
+    if rest and _word(rest[0]) in _GENERIC:
+        last += len(phrase[last:]) - len(phrase[last:].lstrip()) + len(rest[0])
+        rest = rest[1:]
+    many = _plural(phrase[:last].split()[-1])
+    if rest and not many:
+        return None, False
+    return best[2], many
+
+
+def _contact_clause(toks: list[str], d: int) -> bool:
+    """Whether the determiner at ``d`` opens a clause that describes the
+    words before it ("the accounts the intruder created"): its subject, then
+    a past form or an auxiliary. "that" is also the relativizer: before a
+    determiner it is nothing else ("that the hosts use"), and its clause
+    may open with the verb ("that ran the tool")."""
+    relative = _word(toks[d]) in _RELATIVIZER
+    for k in range(d + 1, len(toks)):
+        w = _word(toks[k])
+        if w in _DET and relative and k == d + 1:
+            return True
+        if w in _DET or w in _TAIL_WORDS or w in _CONJ:
+            return False
+        if (relative or k > d + 1) and (w in _AUX or w in _IRREGULAR_PAST or _past_form(w)):
+            return True
+    return False
+
+
+def _selecting(toks: list[str], start: int) -> list[str]:
+    """The words that select from the set the phrase at ``start`` names:
+    the one before the partitive link among the words skipped before the
+    phrase ("which of the hosts"), with the word before a singular one
+    ("which one of", "each one of"). Empty when no link stands there."""
+    pre = [_word(t) for t in toks[:start]]
+    link = next((k for k in range(1, len(pre)) if pre[k] in _PART_LINK), 0)
+    return pre[max(0, link - (2 if pre[link - 1] in _ONE else 1)):link] if link else []
+
+
+def _selects_one(toks: list[str], start: int, j: int) -> bool:
+    """Whether a partitive before the phrase ``toks[start:j]`` asks for one
+    of the set the phrase names. A singular selecting word says so ("one of
+    the hosts"; "each one of" selects all). A wh-determiner has no number:
+    the verb of its clause says it. That is the first auxiliary after the
+    phrase, whatever describes the set in between ("which of the accounts
+    on the DC was disabled", "... deleted by the intruder was recovered");
+    a relative clause's own auxiliaries are passed over ("... that were
+    breached was wiped"). Or it is a "-s" form: right after the phrase
+    ("which of the hosts runs the service"), or behind what a preposition
+    or a relativizer opens there, after a word of that tail and before a
+    determiner, its object ("... in the DMZ runs the service"). Before any
+    other word such a form is as often a plural noun ("... in the DMZ ran
+    scripts on the server") and is not read. "does" before a determiner
+    agrees with the subject that follows it, and a past form before its
+    object is the verb and has no number, outside a relative clause:
+    there, and where no verb shows one, the set's own number stands
+    ("which of the hosts ran the tool"). No word list gates the scan, so a
+    word it does not know never hides a singular auxiliary."""
+    sel = _selecting(toks, start)
+    if not sel:
+        return False
+    if sel[-1] in _ONE:
+        return sel[0] not in ("each", "every")
+    if not any(w in _WH_DET for w in sel):
+        return False
+    n, k = len(toks), j
+    tail = j < n and _word(toks[j]) in _TAIL_WORDS
+    relative = False
+    while k < n:
+        w, nxt = _word(toks[k]), _word(toks[k + 1]) if k + 1 < n else ""
+        if w in _AUX:
+            return w in _AUX_ONE and not (w == "does" and nxt in _DET)
+        if nxt in _DET and not relative and (w in _IRREGULAR_PAST or _past_form(w)):
+            return False
+        if _s_form(toks[k]) and w not in _DET and w not in _TAIL_WORDS and (k == j or (
+                tail and nxt in _DET and not _kind_hits(toks[k]) and _word(toks[k - 1]) not in _DET
+                and _word(toks[k - 1]) not in _TAIL_WORDS)):
+            return True
+        k += 1
+        if w in _RELATIVIZER:
+            relative = True
+            while k < n and _word(toks[k]) in _AUX:
+                k += 1
+    return False
+
+
+def _ends_phrase(toks: list[str], j: int, start: int) -> bool:
+    """Whether the asked phrase that began at ``start`` ends before word
+    ``j``: at a function word, or at the verb (a past form; a word before a
+    determiner that opens no clause about it; a "-s" form before a
+    preposition other than "of", which joins two nouns, or after a singular
+    head before a bare object). A question a wh-word opens has its verb, so
+    there a "-s" form before a determiner is the verb whatever follows,
+    unless "that" opens a relative clause about it, and a word after a
+    plural, before a preposition, is the base verb. After a head already
+    named, a "-s" form before "that" is the head's verb anywhere, its clause
+    the complement ("which host shows that the malware ran")."""
+    w = _word(toks[j])
+    if w in _CONJ:
+        # "the IP addresses and domains": a second head; "the first and last
+        # logon times": a modifier shared by one head.
+        return _head_kind(" ".join(toks[start:j]))[0] is not None
+    if w in _AUX or w in _TAIL_WORDS or w in _DET or w in _IRREGULAR_PAST:
+        return True
+    nxt = _word(toks[j + 1]) if j + 1 < len(toks) else ""
+    if _past_form(w):
+        # A past form before an object, a tail or the end ("relayed the
+        # message"), or after a head already named ("which user deleted
+        # files"); before its noun it is a modifier ("the deleted files").
+        if not nxt or nxt in _DET or nxt in _TAIL_WORDS or nxt in _AUX \
+                or _head_kind(" ".join(toks[start:j]))[0] is not None:
+            return True
+    if not nxt:
+        return False
+    cut = len(" ".join(toks[start:j]))
+    if _kind_hits(toks[j]) or any(h[3] < cut < h[0] for h in _kind_hits(" ".join(toks[start:j + 1]))):
+        # A kind word, alone or as the last word of a kind's phrase begun
+        # before it ("IP addresses", "time zones"), is a verb only before
+        # its object, after a head already named that it agrees with: "which
+        # server hosts the site", "which servers host the site"; "which mail
+        # server the attacker used" and "the service accounts the intruder
+        # created" have no verb there.
+        kind, many = _head_kind(" ".join(toks[start:j]))
+        return nxt in _DET and kind is not None and (many or _plural(toks[j])) \
+            and not _contact_clause(toks, j + 1)
+    wh = start > 0 and (_word(toks[start - 1]) in _WH_DET or any(s in _WH_DET for s in _selecting(toks, start)))
+    if nxt in _DET:
+        # a verb before its object: "runs the web server"; a plural noun
+        # before a clause about it: "the USB devices the user connected",
+        # "which USB devices that the user connected"; after a named head
+        # the word before "that" is its verb ("which file proves that ...")
+        if nxt in _RELATIVIZER and _head_kind(" ".join(toks[start:j]))[0] is not None:
+            return True
+        return (wh and nxt not in _RELATIVIZER) or not (_s_form(toks[j]) and _contact_clause(toks, j + 1))
+    if _s_form(toks[j]):
+        kind, many = _head_kind(" ".join(toks[start:j]))
+        if kind is not None and not many:
+            # the verb of a singular head before a bare object: a written
+            # value or a name ("which user runs mimikatz.exe"), or in a
+            # question a kind word that ends the clause ("which host runs
+            # services"; "which user settings file was changed" goes on)
+            if _VALUE_SHAPE_RE.search(toks[j + 1].lstrip("\"'`“‘(")):
+                return True
+            after = _word(toks[j + 2]) if j + 2 < len(toks) else ""
+            if wh and _kind_hits(toks[j + 1]) and (not after or after in _TAIL_WORDS or after in _CONJ):
+                return True
+    return nxt in _TAIL_WORDS and nxt != "of" and (_plural(toks[j]) or (wh and _s_form(toks[j - 1])))
+
+
+def _focus(text: str) -> tuple[str | None, bool]:
+    """The phrase a part asks for, and whether a partitive selects one of
+    the things it names (``_selects_one``). The phrase is the part's words
+    after a leading wh-determiner, determiners and an imperative, up to
+    where ``_ends_phrase`` says. None when a question adverb (where, how,
+    why) asks for a place, a manner or a reason, which no phrase of the part
+    names."""
+    toks = [t for t in str(text or "").split() if _word(t)]
+    n, i = len(toks), 0
+    if n > 1 and _word(toks[1]) in _WH_DET and (_word(toks[0]) in _TAIL_WORDS or (
+            n > 2 and not _kind_hits(toks[0]) and not _plural(toks[0])
+            and _word(toks[2]) not in _AUX | _DET | _IRREGULAR_PAST and not _past_form(_word(toks[2])))):
+        # "with which credentials"; an instruction before the phrase it asks
+        # for ("decide which hosts ..."), not a noun before a clause about it
+        # ("malware which was dropped", "traffic which reached the server")
+        i = 1
+    if i < n and _word(toks[i]) in _WH_ADVERB:
+        return None, False
+    if i < n and _word(toks[i]) in _WH_DET:
+        i += 1
+        if i < n and _word(toks[i]) in _AUX:
+            i += 1                              # "what is the X": the complement
+    while True:
+        while i < n and (_word(toks[i]) in _DET or (_word(toks[i]) == "of" and i > 0)):
+            i += 1
+        # an imperative before its object: one word that names no kind and
+        # is no "-s" form ("the logons the user made"), then a determiner
+        if i + 1 < n and _word(toks[i + 1]) in _DET and not _kind_hits(toks[i]) and not _plural(toks[i]):
+            i += 1
+            continue
+        break
+    if i >= n:
+        return "", False
+    j = i + 1
+    while j < n and not _ends_phrase(toks, j, i):
+        j += 1
+    one = _selects_one(toks, i, j)
+    if j + 1 < n and j - i == 1 and _word(toks[j]) == "of" and _word(toks[i]) in _TRANSPARENT:
+        inner, inner_one = _focus(" ".join(toks[j + 1:]))
+        return inner or toks[i], one or inner_one
+    return " ".join(toks[i:j]), one
+
+
+def _table_kind(text: str, kinds: Iterable[str] | None = None) -> str | None:
+    """The first row of the table (among ``kinds``) with a word anywhere in
+    ``text``, the words before a relative clause first."""
+    for candidate in dict.fromkeys((_RELATIVE_TAIL_RE.sub("", text), text)):
         for rx, kind in _TYPE_WORDS:
-            if rx.search(candidate):
+            if (kinds is None or kind in kinds) and rx.search(candidate):
                 return kind
     return None
+
+
+def _states(text: str) -> bool:
+    """A statement, not a question or a phrase: no wh-word opens it and,
+    outside a relative clause, a present-tense verb stands before its
+    object ("the file reports the IP address")."""
+    toks = [t for t in _RELATIVE_TAIL_RE.sub("", text).split() if _word(t)]
+    if not toks or _word(toks[0]) in _WH_DET:
+        return False
+    return any(_s_form(toks[k]) and not _kind_hits(toks[k]) and _word(toks[k + 1]) in _DET
+               and not _contact_clause(toks, k + 1) for k in range(1, len(toks) - 1))
+
+
+def type_for(part_text: str) -> str | None:
+    """The kind of value ``part_text`` asks for, or None when its words name
+    no kind (a bare "address", a phrase with no kind word).
+
+    An opener settles it (a count phrase, a yes/no opener, who). Otherwise
+    the head of the asked phrase names the kind: "the artefact that binds
+    the account" asks for an artefact, "which file did the user open" for a
+    file. A part whose kind words stand only outside that phrase still asks
+    for a thing, of a kind no word names: several of them when the phrase is
+    plural and no partitive selects one (list), one otherwise (name);
+    neither is printed as a value. A
+    how/why part asks for no phrase, so a kind word in it types nothing. A
+    statement whose subject names a kind ("the file reports the IP address")
+    is no question about its subject: it keeps the first kind its words
+    name.
+
+    Lexical ceiling, where no form tells a verb from a noun. A verb no rule
+    marks (a base form outside a wh-question, an irregular form outside the
+    list, a "-s" form before a bare common noun) is read as part of the
+    phrase. A plural that names no kind, before a clause without "that", is
+    the verb in a wh-question ("which user profiles the intruder opened"
+    reads the user) and a noun elsewhere; after a named head, before
+    "that", it is the head's verb anywhere ("the host logs that the
+    attacker cleared" reads the host), where a "-s"
+    verb before an object a past form describes is then read as that noun
+    ("the host runs the service installed on the DC": no kind). In a
+    wh-question a "-s" modifier before a noun and a preposition reads as
+    subject and verb. A kind word used in another sense types its kind
+    ("the attack path" asks for no file)."""
+    text = _asked(part_text)
+    if _COUNT_OPEN_RE.match(text):
+        return "count"
+    if _YES_NO_OPEN_RE.match(text):
+        return "yes_no"
+    if _WHO_OPEN_RE.match(text):
+        return "name"
+    phrase, one = _focus(text)
+    kind = _head_kind(phrase)[0] if phrase else None
+    if kind:
+        return _table_kind(text, VALUE_TYPES - {"list"}) or kind if _states(text) else kind
+    table = _table_kind(text)
+    if table not in VALUE_TYPES - {"list"}:
+        return table
+    if phrase is None:
+        return _table_kind(text, ("relation", "list"))
+    if table == "count":
+        return table                            # "the total number of accounts": a count wherever its words stand
+    return "list" if phrase and not one and _plural(phrase.split()[-1]) else "name"
+
+
+@functools.lru_cache(maxsize=4096)
+def asks_many(part_text: str) -> bool:
+    """Whether the part asks for several values of its kind: the kind word
+    that heads its phrase is plural ("which IP addresses", "the plan
+    documents") and no partitive selects one of them ("one of the files",
+    "which of the hosts was breached first"). Where the verb agrees with a
+    subject after it ("which of the hosts was the file copied to"), one is
+    read. Read from the part's text alone."""
+    phrase, one = _focus(_asked(part_text))
+    return bool(phrase) and not one and _head_kind(phrase)[1]
 
 
 _TAIL_RE = re.compile(r"(?i)\s+(?:that|which|whose|where|who|whom|against|during|on|in|to|of|for|from|with|by|at|per|into)\s+.*$")
@@ -251,14 +660,14 @@ _SID_APPOSITION_RE = re.compile(
 _QUOTED_PRINCIPAL_RE = re.compile(
     r"(?i)\b(?:accounts?|users?|usernames?|profiles?|principals?|konto|benutzer|(?:logon|login)\s+names?)\b"
     r"(?:(?:\s+[\w.$\\-]+){0,6}?\s+(?:named|called|names?|is|was|ist|war|heißt|lautet|:|=))?"
-    r"\s+['\"‘’“”]([^'\"‘’“”]{2,40})['\"‘’“”]")
+    r"\s+(?:" + paired_quotes(40) + ")")
 # "the main user of the notebook is Mr. Smith", "the account was MrSmith":
 # after an account cue and a copula, a capitalised name of one or two
 # words (a title's stop allowed) is the account, quoted or not.
 _COPULA_PRINCIPAL_RE = re.compile(
     r"(?i)\b(?:accounts?|users?|usernames?|profiles?|principals?|konto|benutzer|(?:logon|login)\s+names?)\b"
     r"(?:\s+[\w.$\\-]+){0,7}?\s+(?:is|was|were|ist|war|heißt|lautet|=|:)\s+"
-    r"(?:['\"‘’“”](?P<quoted>[^'\"‘’“”]{2,40})['\"‘’“”]|"
+    r"(?:" + paired_quotes(40) + "|"
     r"(?P<bare>(?-i:[A-Z][a-z]{0,3}\.\s+[A-Z][\w$-]+|[A-Z][\w$-]+(?:\s+[A-Z][\w$-]+)?)))")
 _LOCATION_NOUN_RE = re.compile(
     r"(?i)\b(?:folders?|director(?:y|ies)|paths?|locations?|files?|drives?|shares?|"
@@ -388,6 +797,17 @@ _OS_RE = re.compile(
 _NUMBER_RE = re.compile(
     r"(?i)\b(?:\d{1,6}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|none|zero|"
     r"ein|eine|einen|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf|keine?|null)\b")
+# The cardinal number words _NUMBER_RE and answer_synthesis._NUMBER_WORD_RE
+# read, with their values (English and German), for a reader that needs the
+# number itself (tools._gates.host_count_grounding). The two regexes keep
+# their own spellings; a pin holds every word here inside both.
+NUMBER_WORDS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "null": 0, "ein": 1, "eine": 1, "einen": 1,
+    "zwei": 2, "drei": 3, "vier": 4, "fünf": 5, "sechs": 6, "sieben": 7, "acht": 8, "neun": 9, "zehn": 10,
+    "elf": 11, "zwölf": 12}
+# The generic name kind, not principals: any capitalised or quoted phrase,
+# so its quotes stay one loose class.
 _NAME_RE = re.compile(r"\b(?:[A-Z][\w'’.-]+(?:\s+[A-Z][\w'’.-]+){0,3})\b|['\"‘“]([^'\"‘’“”]{2,60})['\"’”]")
 _ARTIFACT_TOKEN_RE = re.compile(r"\b[\w$#@-]{2,64}\.(?:[A-Za-z0-9]{1,5})\b")
 
@@ -497,10 +917,11 @@ def values(text: str, kind: str, *, known_hosts: Iterable[str] = (), exclude: It
         out += [(f"{m.group(1)}\\{m.group(2)}", m.start()) for m in _DOMAIN_USER_RE.finditer(text)
                 if not _continues_name_or_path(m.group(2), text[m.end():])]
         out += list(_spans(_SID_RE, text))
-        out += [(v, p) for v, p in _spans(_QUOTED_PRINCIPAL_RE, text, 1)
-                if v.lower().split()[0].rstrip(".") not in _NOT_A_NAME]
+        # paired_quotes: one group per quote form, the one that matched holds the name
+        out += [(m.group(m.lastindex), m.start(m.lastindex)) for m in _QUOTED_PRINCIPAL_RE.finditer(text)
+                if m.group(m.lastindex).lower().split()[0].rstrip(".") not in _NOT_A_NAME]
         for m in _COPULA_PRINCIPAL_RE.finditer(text):
-            grp = "quoted" if m.group("quoted") else "bare"
+            grp = m.lastindex  # a quote pair's group, else "bare"
             if _LOCATION_NOUN_RE.search(text[m.start():m.start(grp)]):
                 continue  # "the profile folder is X": X is a place, not an account
             name = _title_stop(m.group(grp).strip().rstrip(",;"))
@@ -522,18 +943,21 @@ def values(text: str, kind: str, *, known_hosts: Iterable[str] = (), exclude: It
                     out.append((tok, m.start()))
             elif tok[0].isupper():
                 out.append((tok, m.start()))
-        # "user named X" / "account called X": X is the name.
+        # "user named X" / "account called X": X is the name. A bare token;
+        # a quoted name is read whole by _QUOTED_PRINCIPAL_RE above, whose
+        # reading comes first at the same offset.
         for m in re.finditer(r"(?i)\b(?:accounts?|users?|usernames?|profiles?|principals?|logins?)\s+"
                              r"(?:named|called|namens)\s+['\"‘’“”]?([A-Za-z][\w.$\\-]{1,63})", text):
             out.append((m.group(1), m.start(1)))
         try:
-            from core.ioc_catalog import _NAMED_USER_RE, written_as_principal
+            from core.ioc_catalog import _NAMED_USER_RE, named_user, written_as_principal
             for m in _NAMED_USER_RE.finditer(text):
-                tok = m.group(1).rstrip(".")      # a sentence-final stop is not part of the name
+                tok, at = named_user(m)
+                tok = tok.rstrip(".")             # a sentence-final stop is not part of the name
                 if tok.lower() in ("named", "called", "namens") or tok.lower() in _NOT_A_NAME:
                     continue
                 if written_as_principal(tok, text):
-                    out.append((tok, m.start(1)))
+                    out.append((tok, at))
         except Exception:  # noqa: BLE001 - the catalog's readers are an aid, not a need
             pass
         # One principal named twice is one candidate carrying both, at the
@@ -669,16 +1093,36 @@ def values(text: str, kind: str, *, known_hosts: Iterable[str] = (), exclude: It
 _CLAUSE_SPLIT_RE = re.compile(r";\s+|:\s+|(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
 
 
+def paren_spans(text: str) -> list[tuple[int, int]]:
+    """The (open, close) offsets of each matched "(...)" pair of ``text``,
+    nested ones too. A bracket with no partner pairs with nothing."""
+    stack: list[int] = []
+    out: list[tuple[int, int]] = []
+    for i, ch in enumerate(text):
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            out.append((stack.pop(), i))
+    return out
+
+
 def clauses(text: str) -> list[tuple[str, int]]:
     """The clauses of ``text`` with their offsets: split at semicolons, at a
     colon followed by a space, and at sentence ends. A stop that closes a
     title, an initial or a common abbreviation ("Mr. Smith", "J. Doe",
-    "approx. 5") is inside the clause, not its end."""
+    "approx. 5") is inside the clause, not its end. A bracketed aside
+    belongs to the clause it stands in: no split inside a matched "(...)"
+    pair, so "No connection by X (C:\\path; started ...) exists" stays one
+    clause and its negation is read with its subject. An unclosed "("
+    splits as plain text does."""
     from core.answer_synthesis import _ABBREVIATION_TAIL_RE
     text = str(text or "")
     out: list[tuple[str, int]] = []
     pos = 0
+    asides = paren_spans(text) if "(" in text else ()
     for m in _CLAUSE_SPLIT_RE.finditer(text):
+        if any(a < m.start() < b for a, b in asides):
+            continue
         if m.group(0).strip() == "" and _ABBREVIATION_TAIL_RE.search(text[:m.start()]):
             continue
         piece = text[pos:m.start()]
@@ -809,9 +1253,34 @@ def _rank(kind: str, clause: str, value: str, pos: int, qpos: list[int], qual: s
     return (0, _nearness(clause, pos, qpos, len(value), qual, others))
 
 
-# A part that asks where something is wants a location: a file name without
-# a folder does not say where.
-_WHERE_RE = re.compile(r"(?i)^(?:where|wo)\b")
+# Values listed together: only a comma or semicolon and a conjunction stand
+# between two of them ("a, b and c"); ", but not" or any other word ends the
+# list.
+_LISTED_RE = re.compile(r"(?i)^\s*[,;]?\s*(?:(?:and|or|und|oder|sowie|&)\s+)?$")
+
+
+def _listed_with(value: str, clause: str, hits: list[tuple[str, int]], qpos: list[int], kind: str) -> str:
+    """``value`` with the values of its kind the clause lists together with
+    it, in text order, for a part that asks for several. When values of the
+    list carry a qualifier word themselves and ``value`` is one of them,
+    only those count: "the plan documents" is Plans.docx and plan_final.pdf,
+    never the notes.txt listed between them."""
+    hits = sorted(hits, key=lambda h: h[1])
+    at = next((k for k, h in enumerate(hits) if h[0] == value), None)
+    if at is None:
+        return value
+
+    def joined(a: tuple[str, int], b: tuple[str, int]) -> bool:
+        return bool(_LISTED_RE.match(re.sub(r"[\"'“”‘’`]", "", clause[a[1] + len(a[0]):b[1]])))
+    lo = hi = at
+    while lo > 0 and joined(hits[lo - 1], hits[lo]):
+        lo -= 1
+    while hi + 1 < len(hits) and joined(hits[hi], hits[hi + 1]):
+        hi += 1
+    run = hits[lo:hi + 1]
+    own = [h for h in run if any(h[1] <= q < h[1] + len(h[0]) for q in qpos)]
+    keep = own if any(h[0] == value for h in own) else run
+    return ", ".join(v for v, _c in _distinct([(v, clause) for v, _p in keep], kind))
 
 
 def _distinct(hits: list[tuple[str, str]], kind: str) -> list[tuple[str, str]]:
@@ -830,13 +1299,16 @@ def _distinct(hits: list[tuple[str, str]], kind: str) -> list[tuple[str, str]]:
 
 
 def explicit_candidates(part_text: str, kind: str, statement: str, *, question: str = "",
-                        known_hosts: Iterable[str] = (), prefer: Iterable[str] = ()) -> list[str]:
-    """The values of the part's kind a belief named for it states when no
-    clause carries the part's words and more than one could be meant: what
-    a refusal names so the analyst can say which. Empty otherwise."""
+                        known_hosts: Iterable[str] = (), prefer: Iterable[str] = (),
+                        why: list[str] | None = None) -> list[str]:
+    """The values of the part's kind a belief named for it states when the
+    binder binds none of them: no clause carries the part's words and more
+    than one could be meant, or the clause that carries them ties them to
+    no single value (``why`` then gains bind's reason). What a refusal names
+    so the analyst can say which. Empty otherwise."""
     found: list[str] = []
     value, _clause = bind(part_text, kind, statement, question=question, known_hosts=known_hosts,
-                          explicit=True, prefer=prefer, _candidates=found)
+                          explicit=True, prefer=prefer, candidates=found, why=why)
     return [] if value else found
 
 
@@ -850,18 +1322,93 @@ def file_class_named(part_text: str) -> str:
                  if w in FILE_CLASS_NOUNS), "")
 
 
+# A clock time with no date of its own ("18:44:24", "17:02 UTC"): the shape
+# of a time of day, and what may join it to the date it belongs to. Closed
+# grammar of English and German time expressions, no case knowledge.
+# core.incident_window._TIME_RE reads the same date-then-time joins.
+_BARE_CLOCK_RE = re.compile(r"(?<![\d:.\-])(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?![\d:])"
+                            r"(?:\s?(?:Z\b|UTC\b|GMT\b|[+-](?:0\d|1[0-4]):?[0-5]\d\b))?")
+_TWIN_GAP_RE = re.compile(r"\s*[(/]\s*")
+_DATE_THEN_TIME_RE = re.compile(r"(?i)\s*(?:,|at|um|\(|/)?\s*")
+_TIME_THEN_DATE_RE = re.compile(r"(?i)\s*(?:,|on|am)?\s*")
+# The label grammar of the binder (closed word classes of English and
+# German, no case knowledge): a copula or an article between a part's word
+# and its value, and the prepositions that join a label to a time or a
+# place ("the logon at <time>", "the C2 at <address>").
+_COPULAS = frozenset("is was are were ist war sind waren".split())
+_LABEL_JOIN = frozenset("a an the at on um am".split())
+# The prepositions that place a time ("began at <time>", "am <date>") and
+# those that set it in relation to another time or party ("from A to B",
+# "after the staging at B"): a time right after a placing one is the time
+# of the part's event when no relating one stands between the part's word
+# and it. Closed word classes of English and German, no case knowledge.
+_TIME_PLACING = frozenset("at on um am".split())
+_TIME_RELATING = frozenset("from to between until till before after since von bis zwischen nach vor seit".split())
+# The nouns among _KIND_WORDS: what may stand between a part's word and the
+# value it labels ("the C2 IP address <value>"). The function and question
+# words of that set are grammar, not kinds, and label nothing: "the C2 and
+# <value>" or "the C2 with <value>" names a second party, not the C2.
+_KIND_NOUNS = _KIND_WORDS - frozenset("who which list all the and with its any whether what type when many".split())
+
+
+def is_bare_clock(value: str) -> bool:
+    """Whether ``value`` is a clock time with no date ("18:44:24 UTC")."""
+    return bool(_BARE_CLOCK_RE.fullmatch(str(value or "").strip()))
+
+
+def _bare_clocks(text: str) -> list[tuple[str, int]]:
+    """The clock times ``text`` gives apart from its dated times, with their
+    offsets. A clock belongs to a dated time by position alone and is then
+    no time of its own: in "(" or after "/" right behind a dated time that
+    has a clock (its twin in another zone), right behind a date-only value
+    after ",", "at", "um", "(" or "/", or right before one after ",", "on"
+    or "am" (that date's own time). A zone word never decides. Ceiling: a
+    duration written like a clock ("02:19:00") reads as one."""
+    dated = list(_spans(_ISO_DT_RE, text)) + list(_spans(_WORD_DATE_RE, text))
+    out: list[tuple[str, int]] = []
+    for m in _BARE_CLOCK_RE.finditer(text):
+        s, e = m.start(), m.end()
+        if any(p <= s < p + len(v) for v, p in dated):
+            continue
+        owned = any(
+            (p + len(v) <= s and (_TWIN_GAP_RE if ":" in v else _DATE_THEN_TIME_RE).fullmatch(text[p + len(v):s]))
+            or (":" not in v and e <= p and _TIME_THEN_DATE_RE.fullmatch(text[e:p]))
+            for v, p in dated)
+        if not owned:
+            out.append((m.group(0), s))
+    return out
+
+
 def bind(part_text: str, kind: str, statement: str, *, question: str = "",
          known_hosts: Iterable[str] = (), explicit: bool = False,
          prefer: Iterable[str] = (),
-         _candidates: list[str] | None = None) -> tuple[str | None, str]:
+         candidates: list[str] | None = None,
+         why: list[str] | None = None) -> tuple[str | None, str]:
     """The value of ``kind`` in ``statement`` that answers the part, with
     the clause it came from, or ``(None, "")``.
 
     With a qualifier (the part's words beyond its kind), the value must come
-    from a clause that carries the qualifier; among several values of the
-    kind in that clause the one nearest the qualifier by token distance is
-    taken. Without a qualifier the value must sit in the statement's first
-    sentence.
+    from a clause that carries the qualifier. Among several values of an
+    exact kind in that clause, the nearest one by token distance is taken
+    only when the clause's wording labels it with the part's words
+    (``settle``); otherwise the binder binds none: "from A to B" names two
+    parties of one relation, and distance cannot say which one a part asks
+    for. Without a qualifier the value must sit in the statement's first
+    sentence. A part that asks for several values of an exact kind
+    (``asks_many``) takes the values listed together with that one, joined
+    by ", ".
+
+    A clock with no date (``_bare_clocks``) is never bound: no date is
+    guessed for it. Beside a dated time it is a second time the part could
+    mean, and a clause that carries the part's words with only a clock
+    states the part's time without its day, so no other clause's dated time
+    answers.
+
+    ``candidates`` gains the values an abstention left unbound, and ``why``
+    its reason when a clause carries the part's words: "untied" (the
+    wording ties them to no single value there) or "clock" (the clause
+    gives only a time with no date). Neither is filled when no clause
+    carries them.
 
     ``prefer`` holds the values the belief itself types as indicators of
     this kind. Within the clause a path settles on, a preferred value ranks
@@ -901,29 +1448,129 @@ def bind(part_text: str, kind: str, statement: str, *, question: str = "",
         qual = {w for w in qual if FILE_CLASS_NOUNS.get(w) != cls}
     exclude = set(re.findall(r"[\w'’.-]+", question or "")) | set(re.findall(r"[\w'’.-]+", part_text or ""))
     name_part = kind == "host" and bool(_NAME_PART_RE.search(part_text or ""))
-    where = kind == "path" and bool(_WHERE_RE.match(" ".join(str(part_text or "").split())))
+    many = kind in STRONG_TYPES and asks_many(str(part_text or ""))
 
     def values(text, kind, **kw):   # noqa: F811 - the module's values, narrowed for the part
         hits = _values(text, kind, **kw)
-        hits = [h for h in hits if (not where or re.search(r"[\\/]", h[0]))
-                and (not cls or file_class_of(h[0]) in ("", cls))]
+        hits = [h for h in hits if not cls or file_class_of(h[0]) in ("", cls)]
         own = [h for h in hits if cls and file_class_of(h[0]) == cls]
         return own or hits
+
+    def abstain(found: Iterable[str], reason: str = "") -> tuple[None, str]:
+        if candidates is not None:
+            candidates.extend(v for v in found if v not in candidates)
+        if why is not None and reason and reason not in why:
+            why.append(reason)
+        return None, ""
+
+    # The part's own words beside its qualifier and kind ("to" in "lateral
+    # movement to another host"): they join a label to its value as the
+    # part itself does. They come from the part, from no list.
+    own_words = set(re.findall(r"[a-zäöüß0-9-]+", str(part_text or "").casefold())) - qual - _KIND_WORDS
+
+    def clocks_in(text: str) -> list[str]:
+        return [v for v, _p in _bare_clocks(text)] if kind == "datetime" and not many else []
+
+    def settle(clause: str, hits: list[tuple[str, int]]) -> tuple[str, int] | None:
+        """The value of a clause that carries the part's words: the best by
+        rank when it is the only one the part could mean, or when the
+        wording labels it. Labelled is a value whose own name carries a
+        part word, one right after a colon whose label segment carries a
+        part word and no other value and that stands alone in its own
+        segment (up to a comma or semicolon, brackets inside: "Lateral
+        movement: A (10.0.0.5) -> B" names two parties), or one after a part
+        word with only kind nouns, the part's own words, an article, a label
+        preposition or a copula between them (no bracket, comma, semicolon,
+        label colon or other value). A copula labels nothing when a relative
+        word stands before the part word ("the host that reached the C2 was
+        X" says X of the host), or between them after another word than a
+        kind noun or the part's own ("the C2 contacted the host which was
+        X"; "the C2 server which was X" labels X). A time right after a
+        placing preposition is labelled when
+        no relating one stands between ("the activity began at X", not
+        "the activity after the logon at X"). Otherwise None, the values
+        named as candidates."""
+        qpos = _token_positions(clause, qual, core)
+        spans = [(p, p + len(v)) for v, p in hits]
+
+        def rk(h: tuple[str, int]) -> tuple:
+            return (untyped(h[0]), _rank(kind, clause, h[0], h[1], qpos, qual, spans))
+        best = min(hits, key=rk)
+        if many or kind not in STRONG_TYPES or kind == "count":
+            return best
+        pool = [h for h in hits if untyped(h[0]) == untyped(best[0])]
+        rivals = [v for v, _c in _distinct([(h[0], clause) for h in pool], kind) if v.lower() != best[0].lower()]
+        if untyped(best[0]):
+            rivals += clocks_in(clause)
+        if not rivals:
+            return best
+        start = best[1]
+        if not any(rk(h) == rk(best) and h[0].lower() != best[0].lower() for h in pool):
+            if any(start <= q < start + len(best[0]) for q in qpos):
+                return best
+            colon = re.search(r":\s*$", clause[:start])
+            if colon and any(q < colon.start() for q in qpos) and not any(a < colon.start() for a, _b in spans) \
+                    and not clocks_in(clause[:colon.start()]):
+                end = start + len(best[0])
+                stop = re.search(r"[,;]", clause[end:])
+                segment = clause[end:end + stop.start()] if stop else clause[end:]
+                if not any(end <= a < end + len(segment) for a, _b in spans) and not clocks_in(segment):
+                    return best
+            before = [q for q in qpos if q < start and not any(a <= q < b for a, b in spans)]
+            if before:
+                q = max(before)
+                word = re.match(r"[\w.'’-]+", clause[q:])
+                between = clause[q + len(word.group(0)) if word else q:start]
+                toks = re.findall(r"[a-zäöüß0-9-]+", between.casefold())
+                relative = bool(_RELATIVIZER & set(re.findall(r"[a-z]+", clause[:q].casefold())))
+                joins = _KIND_NOUNS | _LABEL_JOIN | own_words | (frozenset() if relative else _COPULAS)
+                # A copula after a relative word between them states the
+                # value of the noun the relative clause opens on: the
+                # part's own ("the C2 server which was X") only when kind
+                # nouns and the part's words alone stand before the
+                # relative word, not another ("the C2 contacted the host
+                # which was X"). "whose", "where" and "whom" open on another
+                # noun (the possessed one, a place, an object), never the part's.
+                rel = [i for i, t in enumerate(toks) if t in _RELATIVIZER]
+                stated = not relative and bool(toks) and toks[-1] in _COPULAS \
+                    and all(t in _KIND_NOUNS | own_words for t in toks[:rel[-1] if rel else 0]) \
+                    and not (rel and toks[rel[-1]] in ("whose", "where", "whom"))
+                placed = kind == "datetime" and bool(toks) and toks[-1] in _TIME_PLACING \
+                    and not set(toks) & _TIME_RELATING
+                # ":\s", not ":": a path ("C:\...") is no label colon.
+                if not re.search(r"[()\[\];,]|:\s", between) and not any(q < a < start for a, _b in spans) \
+                        and not clocks_in(between) and (all(t in joins for t in toks) or stated or placed):
+                    return best
+        abstain([best[0]] + rivals, "untied")
+        return None
+
+    def widen(value: str, clause: str) -> str:
+        if not many:
+            return value
+        return _listed_with(value, clause,
+                            values(clause, kind, known_hosts=known_hosts, exclude=exclude, name_part=name_part),
+                            _token_positions(clause, qual, core), kind)
 
     if explicit:
         # The analyst named the belief for this part: a value of the kind
         # suffices, the one nearest a qualifier word where a clause has one.
         from core.answer_synthesis import ABSENCE, GAP, classify_statement
         if qual:
-            for clause, off in clauses(statement):
+            pieces = clauses(statement)
+            # The clause that carries most of the part's words is read first
+            # (statement order among equals): "Activity began ...; the last
+            # activity was ..." answers "last activity" from its second.
+            for i, (clause, off) in sorted(enumerate(pieces),
+                                           key=lambda x: -_overlap(qual, _tokens(x[1][0]), core)):
                 if _overlap(qual, _tokens(clause), core):
                     hits = values(clause, kind, known_hosts=known_hosts, exclude=exclude, name_part=name_part)
                     if hits:
-                        qpos = _token_positions(clause, qual, core)
-                        spans = [(p, p + len(v)) for v, p in hits]
-                        best_hit = min(hits, key=lambda h: (untyped(h[0]),
-                                                            _rank(kind, clause, h[0], h[1], qpos, qual, spans)))
-                        return best_hit[0], clause
+                        best_hit = settle(clause, hits)
+                        if best_hit is None:
+                            return None, ""
+                        return widen(best_hit[0], clause), clause
+                    if clocks_in(clause):
+                        return abstain(clocks_in(clause), "clock")
                     if _ABSENT_RE.search(clause) or classify_statement(clause) in (GAP, ABSENCE):
                         # The clause that carries the part's words says its
                         # value is not there ("the C2 IP could not be
@@ -931,6 +1578,17 @@ def bind(part_text: str, kind: str, statement: str, *, question: str = "",
                         # A negator about something else ("the attacker's host
                         # was not a domain member") says nothing of the value.
                         return None, ""
+                    if i + 1 < len(pieces) and ":" in statement[off + len(clause):pieces[i + 1][1]] \
+                            and not _denies(clause) and not _denies(pieces[i + 1][0], opening=True):
+                        # The label form ("Last activity on CORP-WS01: <time>,
+                        # ..."): the clause after the colon is the label's.
+                        joined = statement[off:pieces[i + 1][1] + len(pieces[i + 1][0])]
+                        hits = values(joined, kind, known_hosts=known_hosts, exclude=exclude, name_part=name_part)
+                        if hits:
+                            best_hit = settle(joined, hits)
+                            if best_hit is None:
+                                return None, ""
+                            return widen(best_hit[0], joined), joined
         ordered: list[tuple[str, str]] = []
         for clause, off in clauses(statement):
             hits = values(clause, kind, known_hosts=known_hosts, exclude=exclude, name_part=name_part)
@@ -950,7 +1608,7 @@ def bind(part_text: str, kind: str, statement: str, *, question: str = "",
         if not ordered:
             return None, ""
         if not qual or kind not in STRONG_TYPES:
-            return ordered[0]
+            return widen(*ordered[0]), ordered[0][1]
         # A qualifier no clause carries: the one value the statement states
         # (or its one typed value) answers. With several the binder could only
         # guess which one the part asks for, a victim's host for "the
@@ -959,11 +1617,10 @@ def bind(part_text: str, kind: str, statement: str, *, question: str = "",
         # as the answer, so its first value stands.
         typed = [h for h in ordered if not untyped(h[0])]
         choice = _distinct(typed or ordered, kind)
-        if len(choice) == 1:
+        clocks = [] if typed else clocks_in(statement)
+        if len(choice) == 1 and not clocks:
             return choice[0]
-        if _candidates is not None:
-            _candidates.extend(v for v, _c in choice)
-        return None, ""
+        return abstain([v for v, _c in choice] + clocks)
     if not qual:
         sentence, off = first_sentence_span(statement)
         hits = values(sentence, kind, known_hosts=known_hosts, exclude=exclude, name_part=name_part)
@@ -972,14 +1629,17 @@ def bind(part_text: str, kind: str, statement: str, *, question: str = "",
         if kind == "path":
             hits = sorted(hits, key=lambda h: (_shortcut(h[0]), h[1]))
         hits = sorted(hits, key=lambda h: untyped(h[0]))
-        return (hits[0][0], sentence) if hits else (None, "")
+        return (widen(hits[0][0], sentence), sentence) if hits else (None, "")
     # A short qualifier must be carried whole ("initial activity" is not
     # "last activity"); a long one at least half.
     need = len(qual) if len(qual) <= 2 else (len(qual) + 1) // 2
     best: tuple | None = None   # (-overlap, nearness, value, clause)
+    read: dict[str, list[tuple[str, int]]] = {}    # clause -> its values of the kind
+    clocked: list[tuple[int, list[str]]] = []      # (overlap, clocks) of a clause with only a clock
 
     def consider(overlap: int, clause: str, hits: list[tuple[str, int]]) -> None:
         nonlocal best
+        read[clause] = hits
         qpos = _token_positions(clause, qual, core)
         spans = [(p, p + len(v)) for v, p in hits]
         for v, p in hits:
@@ -998,6 +1658,8 @@ def bind(part_text: str, kind: str, statement: str, *, question: str = "",
             hits = _count_near_noun(clause, qual, hits)
         if hits:
             consider(overlap, clause, hits)
+        elif clocks_in(clause):
+            clocked.append((overlap, clocks_in(clause)))
         elif i + 1 < len(parts) and ":" in statement[off + len(clause):parts[i + 1][1]]:
             following = parts[i + 1][0]
             # A label that denies the value ("Install date not recorded:")
@@ -1018,7 +1680,18 @@ def bind(part_text: str, kind: str, statement: str, *, question: str = "",
                 hits = _count_near_noun(joined, qual, hits)
             if hits:
                 consider(overlap, joined, hits)
-    return (best[2], best[3]) if best else (None, "")
+    # A clause that carries the part's words with only a clock, at an
+    # overlap no value clause exceeds: the part's time is stated without
+    # its day, and another clause's dated time is no answer.
+    undated = [v for overlap, found in clocked if best is None or overlap >= -best[0] for v in found]
+    if undated:
+        return abstain(undated, "clock")
+    if best is None:
+        return None, ""
+    got = settle(best[3], read[best[3]])
+    if got is None:
+        return None, ""
+    return widen(got[0], best[3]), best[3]
 
 
 _values = values

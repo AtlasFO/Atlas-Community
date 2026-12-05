@@ -6,6 +6,38 @@ a new or removed tool, a new setting.
 
 ## Unreleased
 
+## 1.1.0 — 2026-12-05
+
+- **Findings and confidence:** Findings retain the `CONFIRMED` status only when their cited evidence directly supports the stated facts. Claims about hosts or values not present in the cited evidence lower the confidence level. Evaluation, synthesis and scoring now apply consistent confidence criteria. Correct statements such as "not found in this source" are accepted, even when they explicitly name the missing value.
+
+- **Absence claims:** Claims that something was not found are rejected when the underlying source was insufficient to support that conclusion, for example due to empty columns, partially read tables or unopened containers. The reason for the rejection and the required next step are explicitly stated, even if the incomplete read was not cited or the claim was submitted as a disposition.
+
+- **Review process:** Reviewer feedback, explicitly acknowledged gaps and proposals from the director are now tracked as investigation tasks. Reviews cover every time interval between two claims. An interval is only considered explained when supported by the claims themselves or by an intervening evidence record.
+
+- **Reduced duplication in findings:** Timeline reviews now focus on events not already covered by existing findings. Remaining references to rejected findings only prevent withdrawal when they contain actual factual information. Re-recordings that merely repeat existing claims are rejected. Evidence reminders skip table rows already covered by findings. Questions are matched against existing findings before triggering additional reads. Counts retain the scope of the underlying read. Re-recordings that duplicate existing findings are linked to those findings instead of creating new review items. Statements covering a fully read time window are accepted, and timestamps in the format `<date> at <time>` are correctly interpreted.
+
+- **Questions and answers:** Answers are now explicitly associated with the host they concern. Hosts with available evidence are no longer incorrectly restricted by the "source is not in the evidence" limitation. Refusals are returned in full, and rejected findings are handled before the associated evidence reads. Additional fixes improve handling of partial questions, yes/no answers and question closure.
+
+- **Evidence coverage:** Evidence coverage is determined by what was actually read, including mounted images, extracted copies and partial reads. Leaving evidence unread requires a documented reason based on an actual observation about the same host. Parsers that fail to read any files now trigger a review of the affected items.
+
+- **Indicators:** The investigation brief now includes an Environment table documenting the owner's IP ranges, domains and accounts. Findings explicitly identify whether each indicator represents a source or destination. An address of the owner's own network that the attacker used is marked as such. Recurring indicators are only ruled out when both their name and direction are considered. File paths and registry keys are now searched in their entirety.
+
+- **Timeline:** The master timeline is now assembled from every table in the case. It retains events selected by the typed values referenced in findings, as well as the most recent events from large tables. Raw data fragments and system identities are no longer incorrectly displayed as users.
+
+- **Reporting:** Cited tool calls are quoted directly from their saved results. Scope statements are now consistent throughout the report. Recommendations include outstanding investigative steps and complete indicator values. Run status now explains how and why an execution ended.
+
+- **Readers and tools:** Added or improved support for Thumbcache, the Windows 11 Search Index, Windows Defender quarantine, SQLite, W3C and Zeek logs in table-based tools, ShellBags, the Recycle Bin in disk images, additional NTFS Change Journal entry names, 7-Zip archive listings and import hashes (imphash). Tools that cannot run on the current system now explicitly report this limitation.
+
+- **Disk images and mounting:** Improved support for multi-volume images, NTFS boot sectors missing their end marker, raw and VMDK images, and handle-based reads.
+
+- **Intake and execution:** Custody hashes are now calculated during intake in a single pass. The prompt cache on Anthropic's API now holds for the whole run. Runs are identified by their process context rather than relying solely on process IDs.
+
+- **Dashboard:** Cases can now be opened directly by name. The dashboard asks for confirmation before removing working files. Stop reasons are displayed in plain language, refused-call counts are shown, dark-theme colours have been improved, and token usage now counts a single case folder.
+
+- **CLI and setup:** Interrupted reruns now exit cleanly without a traceback. `atlas report` no longer writes into report snapshots. Values containing `${` are rejected when saved. `atlas share enable` verifies share encryption. The reset utility refuses to run while an active execution is in progress. `docs/tools.md` now documents every available tool.
+
+- **Tests and validation:** Fixed order-dependent tests and added live probes for updated model-read prompts. Comments and naming conventions have been cleaned up to remove internal process-related artefacts.
+
 ## 1.0.3 — 2026-10-29
 
 - A fresh install keeps the full tool descriptions the model reads: fastmcp 4.1
@@ -493,7 +525,12 @@ Questions and answers:
 - A composed answer can say what the work order read or failed to read for its question (READS lines)
   and what the evidence shows of each value its beliefs name (VALUES lines: sightings, no sighting,
   shared infrastructure); the report prints such a citation as the read's item or the indicator
-  list. Switch ATLAS_ANSWER_READS_VALUES.
+  list. A read that failed or stayed due and that a later call did is told as that read, as the
+  finish and the Evidence Gaps count it, so an answer no longer reports a failure that was made
+  good. Switch ATLAS_ANSWER_READS_VALUES.
+- A report written from the recorded state is no longer held back once for a line that tells of a
+  tool failure: the call that writes it sends no text and has none to revise. A report text a model
+  writes itself is checked as before.
 - The report's answers are written per question by one model call over the
   findings that speak to it: every sentence ends with the finding ids it
   rests on, and every host, account, file, address, time and number in it

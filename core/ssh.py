@@ -190,7 +190,7 @@ def ssh_run(
         resolved = _resolve_host(host)
     except SSHConfigError as e:
         result["stderr"] = str(e)
-        result["cmd"] = f"ssh {host} -- {' '.join(cmd_argv)}"
+        result["cmd"] = f"ssh {host} -- {shlex.join(cmd_argv)}"
         _log_ssh_tool(result)
         return result
 

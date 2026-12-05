@@ -73,7 +73,7 @@ MISC_EVIDENCE = {
     "evtx_dump", "evtx_filter", "analyzemft_parse", "mft_rule_hunt",
     "regripper_hive", "regripper_list_plugins", "usnparser_parse",
     "hindsight_chrome", "clamscan_file", "clamscan_directory",
-    "device_install_inventory", "parse_scheduled_tasks", "pdfid_scan",
+    "device_install_inventory", "parse_scheduled_tasks", "defender_quarantine", "pdfid_scan",
     "pdf_parser_analyze", "pe_scanner", "pe_carver", "pff_export",
     "readpst_extract", "parse_email", "parse_msg_ole", "parse_emlx",
     "densityscout_scan", "chainsaw_hunt", "capa_analyze", "olevba_scan",

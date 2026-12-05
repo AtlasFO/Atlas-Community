@@ -167,6 +167,59 @@ def _volume_type(boot: bytes) -> Optional[str]:
     return None
 
 
+def optical_volume_at(device: str, byte_offset: int = 0) -> Optional[str]:
+    """The optical-media file system of a volume starting at ``byte_offset``:
+    "udf" when its volume recognition sequence (ECMA-167, from the 16th
+    2048-byte sector) holds an NSR02 or NSR03 descriptor (a bridge disc that
+    also carries ISO 9660 is read as UDF), "iso9660" for a CD001 descriptor
+    alone, else None (also when the device cannot be read there). Public
+    format signatures, read from the bytes."""
+    try:
+        with open(device, "rb") as f:
+            f.seek(byte_offset + 16 * 2048)
+            area = f.read(16 * 2048)
+    except OSError:
+        return None
+    ids = {area[i + 1:i + 6] for i in range(0, len(area) - 6, 2048)}
+    if ids & {b"NSR02", b"NSR03"}:
+        return "udf"
+    if b"CD001" in ids:
+        return "iso9660"
+    return None
+
+
+# A raw CD sector (ECMA-130): the 12-byte sync pattern, a 4-byte header
+# whose last byte is the mode, then the user data: 2048 bytes at 16 in mode
+# 1, behind an 8-byte subheader at 24 in mode 2 form 1. Public format facts.
+CD_SECTOR = 2352
+CD_SYNC = b"\x00" + b"\xff" * 10 + b"\x00"
+_CD_USER_DATA = {1: 16, 2: 24}
+_VOLUME_IDS = (b"CD001", b"BEA01", b"NSR02", b"NSR03")
+
+
+def cd_sector_layout(path: PathLike) -> Optional[int]:
+    """Where the 2048 bytes of user data sit in each 2352-byte sector of a
+    raw CD image (a BIN/CUE or "raw" rip): 16 (mode 1) or 24 (mode 2 form
+    1), read from the sector holding the volume recognition sequence
+    (sector 16): its sync pattern, its mode, and an ISO 9660 or UDF
+    identifier at the start of its user data; sector 0 must open with the
+    sync pattern too. None for anything else, also for a path that is no
+    regular file (never opened: a pipe would block)."""
+    try:
+        if not os.path.isfile(path):
+            return None
+        with open(path, "rb") as f:
+            head = f.read(len(CD_SYNC))
+            f.seek(16 * CD_SECTOR)
+            sector = f.read(CD_SECTOR)
+    except OSError:
+        return None
+    if head != CD_SYNC or len(sector) < CD_SECTOR or sector[:12] != CD_SYNC:
+        return None
+    at = _CD_USER_DATA.get(sector[15])
+    return at if at is not None and sector[at + 1:at + 6] in _VOLUME_IDS else None
+
+
 def volume_type_at(device: str, byte_offset: int) -> Optional[str]:
     """The file system whose boot sector sits at byte_offset (_volume_type),
     or None, also when the device cannot be read there."""
@@ -187,6 +240,74 @@ def _dos_partition_table(head: bytes) -> bool:
         return False
     entries = [head[446 + 16 * i:462 + 16 * i] for i in range(4)]
     return all(e[0] in (0x00, 0x80) for e in entries) and any(e[4] for e in entries)
+
+
+# The two bytes every NTFS reader Atlas has checks before anything else
+# (the Sleuth Kit's ntfs_open, pytsk3 inside plaso): the boot sector's
+# end-of-sector marker. A public format fact, not an investigative rule.
+NTFS_END_MARKER = (510, b"\x55\xaa")
+
+
+def _sane_ntfs_bpb(boot: bytes) -> bool:
+    """An NTFS parameter block whose fields make sense (a stray OEM string
+    in random data rarely has them): a sector size, a power-of-two cluster
+    (or the large-cluster encoding above 0xF0) and a sector count."""
+    per_sector = int.from_bytes(boot[11:13], "little")
+    per_cluster = boot[13]
+    total = int.from_bytes(boot[40:48], "little")
+    return (per_sector in (256, 512, 1024, 2048, 4096)
+            and (per_cluster in (1, 2, 4, 8, 16, 32, 64, 128) or per_cluster > 0xF0)
+            and total > 0)
+
+
+def volume_starts(device: PathLike) -> list[int]:
+    """The byte offsets where a volume's boot sector may sit: the device's
+    own start, the volumes an MBR's four primary entries name, the volumes a
+    GPT names. Raises OSError when the device cannot be read.
+    Primaries and GPT only, EBR chains when a collection ever ships one;
+    the first 128 GPT entries (the standard table); LBAs counted in 512-byte
+    sectors, so the volumes of a 4096-byte-sector disk are not found: take
+    the sector size from the table's own position when one turns up.
+    """
+    starts = [0]
+    with open(device, "rb") as f:
+        head = f.read(1024)
+        if _dos_partition_table(head):
+            for i in range(4):
+                e = head[446 + 16 * i:462 + 16 * i]
+                lba = int.from_bytes(e[8:12], "little")
+                if e[4] and lba:
+                    starts.append(lba * 512)
+        if head[512:520] == b"EFI PART":
+            entries_lba = int.from_bytes(head[584:592], "little")
+            count = min(int.from_bytes(head[592:596], "little"), 128)
+            size = int.from_bytes(head[596:600], "little")
+            if entries_lba and 128 <= size <= 4096:
+                f.seek(entries_lba * 512)
+                table = f.read(count * size)
+                for i in range(count):
+                    e = table[i * size:(i + 1) * size]
+                    first = int.from_bytes(e[32:40], "little")
+                    if len(e) >= 40 and any(e[:16]) and first:
+                        starts.append(first * 512)
+    return list(dict.fromkeys(starts))
+
+
+def unsigned_ntfs_boot_sectors(device: PathLike) -> list[int]:
+    """The byte offsets of the NTFS boot sectors on ``device`` (volume_starts)
+    that lack the end marker the readers check (NTFS_END_MARKER): the
+    sector says NTFS by its OEM field and parameter block, its last two
+    bytes say nothing. Raises OSError when the device cannot be read."""
+    at, marker = NTFS_END_MARKER
+    out = []
+    with open(device, "rb") as f:
+        for start in volume_starts(device):
+            f.seek(start)
+            boot = f.read(512)
+            if (_volume_type(boot) == "ntfs" and _sane_ntfs_bpb(boot)
+                    and boot[at:at + len(marker)] != marker):
+                out.append(start)
+    return out
 
 
 def _ext_superblock(head: bytes) -> bool:

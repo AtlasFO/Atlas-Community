@@ -30,12 +30,12 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import output_safe
 from core.paths import assert_output_safe
 
-mcp = FastMCP("export")
+mcp = ToolServer("export")
 
 # Confidence tier → Navigator score/color (Mulder used report severities;
 # Atlas's tiers are the graded equivalent).

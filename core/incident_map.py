@@ -164,6 +164,30 @@ def _fold(text: str) -> str:
     return " ".join(str(text or "").split()).lower()
 
 
+def marker_rows_of(call_id: int, entry: dict[str, Any], raw: str, rows: list[Any]) -> dict[str, tuple[str, bool]]:
+    """IncidentMap.marker_rows for an entry and its saved rows the caller
+    holds (a reader of another case's trace than the running log's)."""
+    marks = entry.get("view_ordinals")
+    ids = entry.get("view_row_ids")
+    if not (isinstance(marks, dict) or isinstance(ids, list)) or raw.lstrip()[:1] not in "{[":
+        return {}
+    out: dict[str, tuple[str, bool]] = {}
+    if isinstance(marks, dict):
+        by_id: dict[str, tuple[int, bool]] = {}
+        for i, r in enumerate(rows):
+            if isinstance(r, dict):
+                by_id.setdefault(str(r.get("_row", i)), (i, "_row" in r))
+        for n, rid in marks.items():
+            hit = by_id.get(str(rid))
+            if hit:
+                out[str(n)] = (f"{int(call_id)}#R{hit[0] + 1}", hit[1])
+        return out
+    for n in ids:
+        if isinstance(n, int) and 0 < n <= len(rows) and isinstance(rows[n - 1], str):
+            out[str(n)] = (f"{int(call_id)}#R{n}", False)
+    return out
+
+
 def open(case_dir: str | os.PathLike | None) -> Optional["IncidentMap"]:  # noqa: A001 - the API's name
     """The case's map, synced with the claim graph; None when the map is
     off or there is no case."""
@@ -174,18 +198,28 @@ def open(case_dir: str | os.PathLike | None) -> Optional["IncidentMap"]:  # noqa
     return m
 
 
-def record_notes(case_dir: str | os.PathLike | None) -> list[str]:
+def record_notes(case_dir: str | os.PathLike | None, conflicts: list[str] | None = None) -> list[str]:
     """Sync the map after a finding is recorded and return the notes its
     checks raised (an attacker-labelled value seen on a host, or an account
     acting, before the anchored start; two beliefs labelling one value
-    differently). Disclosures, never refusals."""
+    differently). Disclosures, never refusals. ``conflicts``, when given,
+    gains the entity key of each label conflict raised (a same-object row
+    on that value is then not shown beside the map's note)."""
     if not case_dir or not map_on():
         return []
     m = IncidentMap(case_dir)
     with m._read() as con:
         head = m._seq(con)
     m.sync()
-    return [n for n in (m.note_text(c) for c in m.changes_since(head)[0]) if n]
+    changes = m.changes_since(head)[0]
+    if conflicts is not None:
+        refs = [str((c.get("fields") or {}).get("ref") or "") for c in changes if c.get("kind") == "label_conflict"]
+        eids = [int(r[2:]) for r in refs if r.startswith("e:") and r[2:].isdigit()]
+        if eids:
+            with m._read() as con:
+                conflicts += [str(row["key"]) for row in con.execute(
+                    f"SELECT key FROM entities WHERE eid IN ({','.join('?' * len(eids))})", eids)]
+    return [n for n in (m.note_text(c) for c in changes) if n]
 
 
 def views_on() -> bool:
@@ -1087,19 +1121,31 @@ class IncidentMap:
     def _sync_parts(self, con: sqlite3.Connection, tasks: dict[str, Any]) -> None:
         """Every question part has a view: a part no declaration covers gets
         the default one, one row keyed by the part, filled when the part is
-        answered or limited (its status is read from the tasks)."""
+        answered or limited (its status is read from the tasks). A view,
+        default or declared, on a part its task no longer holds (a standard
+        part re-scoped to the linked hosts) is retired: _derive_views then
+        closes its rows as gone. Only a task the store holds retires its
+        views: a store that reads empty or without a task (a failed read)
+        retires nothing, and a dropped task stays in the store with its
+        parts, so its views stay as they are."""
         parts: dict[str, str] = {}
+        held: set[str] = set()
         for t in tasks.get("tasks") or []:
             if not isinstance(t, dict) or not t.get("id"):
                 continue
+            held.add(str(t["id"]))
             for p in t.get("parts") or []:
                 if isinstance(p, dict) and p.get("id"):
                     tid, pid = str(t["id"]), str(p["id"])
                     parts[f"{tid}|{pid}"] = str(p.get("status") or "open")
-                    if not con.execute("SELECT 1 FROM views WHERE task_id = ? AND part_id = ?", (tid, pid)).fetchone():
+                    if not con.execute("SELECT 1 FROM views WHERE task_id = ? AND part_id = ? AND current = 1",
+                                       (tid, pid)).fetchone():
                         con.execute("INSERT INTO views(task_id, part_id, spec, declared_by, seq, current) "
                                     "VALUES (?, ?, ?, 'default', ?, 1)",
                                     (tid, pid, json.dumps({"over": "part"}), self._seq(con)))
+        for v in con.execute("SELECT view_id, task_id, part_id FROM views WHERE current = 1").fetchall():
+            if v["task_id"] in held and f"{v['task_id']}|{v['part_id']}" not in parts:
+                con.execute("UPDATE views SET current = 0 WHERE view_id = ?", (v["view_id"],))
         self._set_meta(con, "parts", parts)
 
     def _cell(self, value: Any, claim: str = "", proposal: bool = False) -> dict[str, Any]:
@@ -1290,6 +1336,7 @@ class IncidentMap:
         sig = [con.execute("SELECT COALESCE(MAX(lid), 0) FROM labels").fetchone()[0],
                con.execute("SELECT COALESCE(MAX(vid), 0) FROM events").fetchone()[0],
                con.execute("SELECT COALESCE(MAX(view_id), 0) FROM views").fetchone()[0],
+               con.execute("SELECT COUNT(*) FROM views WHERE current = 1").fetchone()[0],
                self._meta(con, "starts", {}), self._meta(con, "parts", {}),
                con.execute("SELECT COUNT(*) FROM ingested WHERE current = 1").fetchone()[0],
                con.execute("SELECT COUNT(*) FROM roles").fetchone()[0]]
@@ -1324,6 +1371,17 @@ class IncidentMap:
         with self._read() as con:
             return self._all_views(con, open_only)
 
+    def declared_views(self) -> list[dict[str, Any]]:
+        """The current declared views (a plan reply's, a frontier item's),
+        default views left out, in declaration order: {task_id, part_id,
+        spec, declared_by}. No sync and no rows: what a rebuild carries over
+        and a resume checks for."""
+        with self._read() as con:
+            return [{"task_id": v["task_id"], "part_id": v["part_id"], "spec": json.loads(v["spec"]),
+                     "declared_by": v["declared_by"]}
+                    for v in con.execute("SELECT task_id, part_id, spec, declared_by FROM views "
+                                         "WHERE current = 1 AND declared_by != 'default' ORDER BY seq, view_id")]
+
     # ── basis rows ───────────────────────────────────────────────────────
 
     @staticmethod
@@ -1345,7 +1403,24 @@ class IncidentMap:
     def _row_fold(row: Any) -> str:
         if isinstance(row, str):
             return _fold(row)
-        return _fold(json.dumps(row, ensure_ascii=False, default=str).replace("\\\\", "\\"))
+        return _fold(json.dumps(row, ensure_ascii=False, default=str))
+
+    @staticmethod
+    def _needles(parts: Iterable[str]) -> list[list[str]]:
+        """Each part's forms (core.json_text.forms), folded: what a saved
+        row, dumped as stored or read as text, holds a value or a model's
+        copy of it as. A part that folds to nothing is left out."""
+        from core.json_text import forms
+        return [list(dict.fromkeys(_fold(f) for f in forms(x))) for x in parts if _fold(x)]
+
+    @staticmethod
+    def _echoed(entry: dict[str, Any], want: list[list[str]]) -> bool:
+        """Every part lies inside the call's own argument values: compared
+        as they are given and as a JSON string (how an output dumps them),
+        case folded as core.indicators.request_strings folds them."""
+        from core.indicators import request_strings
+        asked = [a for r in request_strings(entry) for a in (_fold(r), _fold(json.dumps(r, ensure_ascii=False)))]
+        return all(any(f.casefold() in a for a in asked for f in fs) for fs in want)
 
     def row_ref_for(self, call_id: int, quote: str) -> Optional[str]:
         """``"<call_id>#R<i>"`` for the i-th row (from 1) of a JSON row array
@@ -1367,29 +1442,29 @@ class IncidentMap:
         return self._match(call_id, list(cells), whole=False)
 
     def _match(self, call_id: int, parts: list[str], whole: bool) -> Optional[str]:
-        from core.indicators import request_strings
         entry = self._entry(call_id)
-        want = [c for c in (_fold(x).replace("\\\\", "\\") for x in parts) if c]
+        want = self._needles(parts)
         if not entry or not want:
             return None
-        asked = [_fold(r).replace("\\\\", "\\") for r in request_strings(entry)]
-        if all(any(c in a for a in asked) for c in want):
+        if self._echoed(entry, want):
             return None                                   # the call's own arguments, echoed
         raw, rows = self._rows(entry)
         structured = raw.lstrip()[:1] in "{["
-        lines = [_fold(ln).replace("\\\\", "\\") for ln in raw.splitlines()]
+        lines = [_fold(ln) for ln in raw.splitlines()]
         refs = self._match_all(call_id, rows, raw, want, structured, lines)
         return refs[0] if refs else None
 
-    def _match_all(self, call_id: int, rows: list, raw: str, want: list[str], structured: bool,
+    def _match_all(self, call_id: int, rows: list, raw: str, want: list[list[str]], structured: bool,
                    lines: list[str]) -> list[str]:
         """Every row (or line) holding all of ``want``: a structured output's
         rows by their place (its string rows too: a JSON list of lines is
-        rows, never one line of escaped JSON text), a text's by its line."""
+        rows, never one line of escaped JSON text), a text's by its line.
+        ``want``: each part's folded forms (_needles), one of which the
+        row holds."""
         out = []
         for i, r in enumerate(rows, 1):
-            text = self._row_fold(r).replace("\\\\", "\\")
-            if not all(c in text for c in want):
+            text = self._row_fold(r)
+            if not all(any(f in text for f in fs) for fs in want):
                 continue
             if structured:
                 out.append(f"{int(call_id)}#R{i}")
@@ -1415,8 +1490,9 @@ class IncidentMap:
         try:
             from core.execution_log import log
             from core.indicators import _output_text
+            from core.json_text import unslashed
             entries = log.index().by_call_id or {}
-            want = _fold(re.sub(r"\\+", lambda _m: "\\", str(quote or ""))).replace('\\"', '"')
+            want = _fold(unslashed(quote))
             ids = sorted((int(c) for c, e in entries.items() if isinstance(e, dict) and e.get("type") == "tool_call"
                           and int(c) not in exclude), reverse=True)[:self._HOLDING_CALLS]
         except Exception:  # noqa: BLE001
@@ -1426,8 +1502,7 @@ class IncidentMap:
         for c in ids:
             if c not in texts:
                 try:
-                    texts[c] = _fold(re.sub(r"\\+", lambda _m: "\\", _output_text(entries[c], self._HOLDING_CHARS))
-                                     ).replace('\\"', '"')
+                    texts[c] = _fold(unslashed(_output_text(entries[c], self._HOLDING_CHARS)))
                 except Exception:  # noqa: BLE001 - an output that cannot be read holds nothing here
                     texts[c] = ""
             if want in texts[c]:
@@ -1437,16 +1512,12 @@ class IncidentMap:
     def row_refs_for(self, call_id: int, quote: str) -> list[str]:
         """Every row of a call's saved output that holds the whole quote, as
         row_ref_for finds the first (echo-free)."""
-        from core.indicators import request_strings
         entry = self._entry(call_id)
-        want = [c for c in (_fold(quote).replace("\\\\", "\\"),) if c]
-        if not entry or not want:
-            return []
-        asked = [_fold(r).replace("\\\\", "\\") for r in request_strings(entry)]
-        if all(any(c in a for a in asked) for c in want):
+        want = self._needles([quote])
+        if not entry or not want or self._echoed(entry, want):
             return []
         raw, rows = self._rows(entry)
-        lines = [_fold(ln).replace("\\\\", "\\") for ln in raw.splitlines()]
+        lines = [_fold(ln) for ln in raw.splitlines()]
         return self._match_all(call_id, rows, raw, want, raw.lstrip()[:1] in "{[", lines)
 
     def row_ref_for_time(self, call_id: int, times: Iterable[str],
@@ -1459,19 +1530,19 @@ class IncidentMap:
         saved value parses to never matches."""
         entry = self._entry(call_id)
         want_t = [t for t in (_iso(x) for x in times) if t]
-        want_c = [c for c in (_fold(x).replace("\\\\", "\\") for x in cells) if c]
+        want_c = self._needles(cells)
         if not entry or not want_t:
             return None, 0
         raw, rows = self._rows(entry)
         structured = raw.lstrip()[:1] in "{["
-        lines = [_fold(ln).replace("\\\\", "\\") for ln in raw.splitlines()]
+        lines = [_fold(ln) for ln in raw.splitlines()]
         hits: list[str] = []
         for i, r in enumerate(rows, 1):
             values = [str(v) for v in r.values() if isinstance(v, (str, int, float))] if isinstance(r, dict) else \
                 _TIME_IN_TEXT_RE.findall(str(r))
             moments = {m for m in (_iso(v) for v in values) if m}
-            text = self._row_fold(r).replace("\\\\", "\\")
-            if not all(t in moments for t in want_t) or not all(c in text for c in want_c):
+            text = self._row_fold(r)
+            if not all(t in moments for t in want_t) or not all(any(f in text for f in fs) for fs in want_c):
                 continue
             if structured:
                 hits.append(f"{int(call_id)}#R{i}")
@@ -1527,28 +1598,11 @@ class IncidentMap:
         is the n-th result line. A place is not exact: the caller checks the
         shown line against the row. {} when the call has no view record."""
         entry = self._entry(call_id)
-        marks = (entry or {}).get("view_ordinals")
-        ids = (entry or {}).get("view_row_ids")
-        if not entry or not (isinstance(marks, dict) or isinstance(ids, list)):
+        if not entry or not (isinstance(entry.get("view_ordinals"), dict)
+                             or isinstance(entry.get("view_row_ids"), list)):
             return {}
         raw, rows = self._rows(entry)
-        if raw.lstrip()[:1] not in "{[":
-            return {}
-        out: dict[str, tuple[str, bool]] = {}
-        if isinstance(marks, dict):
-            by_id: dict[str, tuple[int, bool]] = {}
-            for i, r in enumerate(rows):
-                if isinstance(r, dict):
-                    by_id.setdefault(str(r.get("_row", i)), (i, "_row" in r))
-            for n, rid in marks.items():
-                hit = by_id.get(str(rid))
-                if hit:
-                    out[str(n)] = (f"{int(call_id)}#R{hit[0] + 1}", hit[1])
-            return out
-        for n in ids:
-            if isinstance(n, int) and 0 < n <= len(rows) and isinstance(rows[n - 1], str):
-                out[str(n)] = (f"{int(call_id)}#R{n}", False)
-        return out
+        return marker_rows_of(call_id, entry, raw, rows)
 
     def row_text(self, ref: str) -> Optional[str]:
         """The full text of the row a reference names ("<call>#R<i>" or
@@ -1591,7 +1645,7 @@ class IncidentMap:
         from core.forensic_citation import citation_class
         ids: list[int] = []
         notes: list[str] = []
-        wanted = [_fold(v) for v in values if v]
+        wanted = [f for fs in self._needles(v for v in values if v) for f in fs]
         for b in basis or ():
             b = b if isinstance(b, dict) else {"call_id": b}
             try:
@@ -1894,16 +1948,17 @@ class IncidentMap:
 
     def attacker_entities(self, proposals: bool = False) -> list[dict[str, Any]]:
         """Entities a current belief labels attacker, with the hosts they
-        are on (their own host, sightings and events); with ``proposals``
-        also those only a proposal labels (the conservative reading, for
-        what must not be left unexamined)."""
+        are on (their own host, sightings and events) and their attrs (a
+        typed value's kind_as_typed, for the readers that class the value);
+        with ``proposals`` also those only a proposal labels (the
+        conservative reading, for what must not be left unexamined)."""
         self.sync()
         with self._read() as con:
             out = []
             for eid in self._attacker_eids(con, proposals):
                 e = con.execute("SELECT * FROM entities WHERE eid = ?", (eid,)).fetchone()
                 out.append({"entity_id": eid, "kind": e["kind"], "value": e["display"],
-                            "hosts": self._entity_hosts(con, eid)})
+                            "hosts": self._entity_hosts(con, eid), "attrs": json.loads(e["attrs"] or "{}")})
             return out
 
     def changes_since(self, cursor: int = 0) -> tuple[list[dict[str, Any]], int]:
@@ -1971,48 +2026,110 @@ class IncidentMap:
                 ekind = str(row["kind"]) if row else ""
             if f["brief_label"] != "benign":
                 advice = "Record what the evidence shows of it; the disagreement stays stated in the report."
-            elif ekind in ("host", "account"):
-                # attacker_from exists for hosts and accounts: the window reads it.
-                advice = ("An account or host the brief names as the organisation's that the attacker used is "
-                          "labelled attacker with attacker_from at the attacker's first action with it: its earlier "
-                          "activity stays the organisation's, and the brief's label stays beside it as the user's "
-                          "statement. Record the attacker's actions with it as events.")
             else:
-                advice = ("A file or address the brief names as the organisation's that the attacker used keeps the "
-                          "evidence's label where the attacker used it (on that host, in that action), and the "
-                          "brief's label stays beside it as the user's statement. Record the attacker's actions with "
-                          "it as events.")
+                # Whose a brief-benign value is, in the frame's words: the
+                # organisation's only where the brief names a victim.
+                from core.incident_window import frame_words
+                from core.indicators import frame_for
+                own = frame_words(frame_for(self.case_dir))["owners"]
+                if ekind in ("host", "account"):
+                    # attacker_from exists for hosts and accounts: the window reads it.
+                    advice = (f"An account or host the brief names as {own} that the attacker used is "
+                              "labelled attacker with attacker_from at the attacker's first action with it: its "
+                              f"earlier activity stays {own}, and the brief's label stays beside it as the user's "
+                              "statement. Record the attacker's actions with it as events.")
+                else:
+                    advice = (f"A file or address the brief names as {own} that the attacker used keeps the "
+                              "evidence's label where the attacker used it (on that host, in that action), and the "
+                              "brief's label stays beside it as the user's statement. Record the attacker's actions "
+                              "with it as events.")
             return (f"The case brief, the user's own statement, calls {f.get('ref')} {f['brief_label']}, and a "
                     f"belief from the evidence labels it {other}. The brief is not evidence: never supersede a label "
                     "the evidence holds to agree with the brief. " + advice)
         if kind == "label_conflict":
-            return (f"Current beliefs label {f.get('ref')} as {' and '.join(f.get('labels') or [])}; supersede the one "
-                    "the evidence does not hold.")
+            from core.claim_graph import withdraw_exit
+            what, held = self._label_holders(f.get("ref"))
+            labels = [str(x) for x in f.get("labels") or []]
+            by = "; ".join(f"{lab} by {', '.join(held[lab])}" for lab in labels if held.get(lab))
+            head = f"Current beliefs label {what} as {' and '.join(labels)}" + (f" ({by})" if by else "") + "."
+            ids = list(dict.fromkeys(i for lab in labels for i in held.get(lab, [])))
+            if len(labels) == 2 == len(ids) and all(len(held.get(lab, [])) == 1 for lab in labels):
+                # One belief per side: the exits with their ids, as the
+                # same-object row gives them (core.same_object._exits).
+                a, b = ids
+                return "\n".join([
+                    head + " Take the exit that fits:",
+                    f"- {b} shows {a} wrong: {withdraw_exit(a, b)}",
+                    f"- {a} shows {b} wrong: {withdraw_exit(b, a)}",
+                    f'- the evidence does not decide yet: claim.add_conflict(statement="<what they disagree on>", '
+                    f'claim_ids="{a},{b}")'])
+            return (head + " The one the evidence shows wrong is withdrawn naming the other: "
+                    + withdraw_exit("<the wrong one>", "<the other>")
+                    + "; if the evidence does not decide yet, record the conflict (claim.add_conflict).")
         return ""
 
-    def summary(self, focus: dict[str, Any] | None = None, budget_chars: int = 12000) -> str:
+    def _label_holders(self, ref: Any) -> tuple[str, dict[str, list[str]]]:
+        """(kind and display, {label: the current beliefs holding it}) of a
+        label target, so a note names the value and the ids its exits need;
+        the target as given when the map holds no such entity."""
+        ref = str(ref or "")
+        if not (ref.startswith("e:") and ref[2:].isdigit()):
+            return ref, {}
+        with self._read() as con:
+            e = con.execute("SELECT kind, display FROM entities WHERE eid = ?", (int(ref[2:]),)).fetchone()
+            rows = con.execute(f"SELECT l.label, l.claim_id FROM labels l WHERE l.target = ? AND {_CURRENT} "
+                               "AND l.proposal = 0 AND l.label != 'unknown' AND COALESCE(l.claim_id, '') != '' "
+                               "ORDER BY l.seq, l.lid", (ref,)).fetchall()
+        held: dict[str, list[str]] = {}
+        for r in rows:
+            ids = held.setdefault(str(r["label"]), [])
+            if str(r["claim_id"]) not in ids:
+                ids.append(str(r["claim_id"]))
+        return (f"{e['kind']} {e['display']}" if e else ref), held
+
+    def summary(self, focus: dict[str, Any] | None = None, budget_chars: int = 12000,
+                frame: str | None = None) -> str:
         """The map in plain lines for a prompt: the estate start; hosts by
         first attacker time with their start and how it is anchored;
         attacker entities by kind; the focus's labelled events; pending
         evidence near the focus. Fixed section order, rows by (time, id),
         cut at line ends to ``budget_chars`` with the count left out:
-        deterministic for one state, so a prompt prefix stays cacheable."""
+        deterministic for one state, so a prompt prefix stays cacheable.
+
+        In the words of the case's frame (``frame``, else the case's own:
+        core.indicators.frame_for), by the window's rule
+        (core.incident_window.window_in_frame). The incident frame states a
+        missing start as "no anchor stated", for the estate and per host.
+        Outside it a missing start is no fact (no attacker is presumed): the
+        estate line shows only a stated start, a host with an attacker event
+        and no start shows without a start clause, and a host that only
+        holds an attacker value gets no line while no start is stated (the
+        value's own line still names it). A map with nothing to state gives
+        ""."""
         self.sync()
         focus = focus or {}
         lines: list[str] = []
+        from core.incident_window import window_in_frame
+        from core.indicators import frame_for
+        frame = frame or frame_for(self.case_dir)
+        incident = frame == "incident"
         with self._read() as con:
-            w = self._window_core(con)
+            w = window_in_frame(self._window_core(con), frame)
             firsts = self._meta(con, "host_first", {})
             inbound = self._inbound_hosts(con)
-            lines.append(f"estate start: {w['estate'][0]} ({w['estate'][1]})" if w["estate"]
-                         else "estate start: no anchor stated")
+            if w["estate"]:
+                lines.append(f"estate start: {w['estate'][0]} ({w['estate'][1]})")
+            elif incident:
+                lines.append("estate start: no anchor stated")
             for h in sorted(set(firsts) | set(w["hosts"]) | set(w["unanchored"]),
                             key=lambda h: ((firsts.get(h) or ["9"])[0], h)):
                 own = w["hosts"].get(h)
                 start = (f"start {own[0][0]} via {w['via'].get(h, 'row')} ({own[0][1]})" if own else
-                         f"start from the estate start {w['estate'][0]}" if w["estate"] else "no anchor stated")
+                         f"start from the estate start {w['estate'][0]}" if w["estate"] else
+                         "no anchor stated" if incident or h in w["unanchored"] else "")
                 first = f"first attacker event {firsts[h][0]} (v:{firsts[h][1]})" if h in firsts else "no attacker event"
-                lines.append(f"host {h}: {first}; {start}; inbound edge: {'yes' if h in inbound else 'open'}")
+                lines.append("; ".join(p for p in (f"host {h}: {first}", start,
+                                                   f"inbound edge: {'yes' if h in inbound else 'open'}") if p))
             ents = []
             for eid in self._attacker_eids(con):
                 e = con.execute("SELECT kind, display FROM entities WHERE eid = ?", (eid,)).fetchone()
@@ -2158,6 +2275,23 @@ class IncidentMap:
             return {r[0]: r[1] for r in con.execute(
                 f"SELECT l.target, l.label FROM labels l WHERE {_CURRENT} AND l.by = ? AND l.label != 'unknown'",
                 (BRIEF,)).fetchall()}
+
+    def brief_label(self, kind: str, value: str, host: str = "") -> str:
+        """The label the brief states for a value as written ("" for none),
+        matched as the brief-conflict scan matches: by kind and key, a brief
+        value named on no host on every host, one bound to a host (a
+        host-local account) only on that host."""
+        try:
+            key, bound, _attrs = self._key(kind, value, host)
+        except ValueError:
+            return ""
+        self.sync()
+        with self._read() as con:
+            row = con.execute(
+                f"SELECT l.label FROM labels l JOIN entities n ON 'e:' || n.eid = l.target WHERE {_CURRENT} "
+                "AND l.by = ? AND l.label != 'unknown' AND n.kind = ? AND n.key = ? AND (n.host = '' OR n.host = ?) "
+                "ORDER BY l.seq DESC", (BRIEF, kind, key, bound)).fetchone()
+        return str(row[0]) if row else ""
 
     def observations(self) -> list[dict[str, Any]]:
         """Every observation the map keeps (facts with their basis that no

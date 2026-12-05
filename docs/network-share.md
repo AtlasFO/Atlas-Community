@@ -33,8 +33,10 @@ All three call the same underlying code (`core/smb_share.py`), so status
 shown in one place matches the others.
 
 `bin/atlas share status` (or the same section, through the same GET route) shows whether samba
-is installed, whether the share is enabled, whether `smbd` is running, and
-whether a Samba password has been set yet.
+is installed, whether the share is enabled, whether `smbd` is running,
+whether a Samba password has been set yet, and the configured encryption
+of the share (as `testparm` reads the configuration, not the running
+daemon).
 
 ## Security model
 
@@ -42,10 +44,17 @@ whether a Samba password has been set yet.
   but with a **separate Samba-only password** — Samba keeps its own
   password database (`tdbsam`), entirely decoupled from your Linux login.
   A leaked Samba password grants share access only, never SSH/sudo/login.
-- **Encryption required, SMB2+ only**: `smb encrypt = required` and
-  `server min protocol = SMB2` are set unconditionally — SMB1
-  (EternalBlue-class vulnerable) is refused, and evidence never crosses
-  the LAN in cleartext.
+- **Encryption required, SMB2+ only**: the include sets
+  `server smb encrypt = required` and `server min protocol = SMB2` in
+  `[global]`, and `server smb encrypt = required` again in `[atlas-cases]`.
+  The global value is server-wide: Samba then requires an encrypted
+  session from every client, on every share the host serves, so SMB1
+  (EternalBlue-class vulnerable), SMB2.0/2.1-only clients and clients that
+  refuse encryption are turned away, and evidence never crosses the LAN in
+  cleartext. The share's own line keeps the share encrypted even when a
+  setting read after the include changes the global value.
+  `bin/atlas share enable` reads both values back with `testparm` and
+  refuses (and removes the share again) when they are not in effect.
 - **No guest access**: every connection must authenticate as your user;
   `guest ok = no` / `map to guest = never`.
 - **The dashboard is never sudo-capable for this.** Every privileged step
@@ -58,6 +67,58 @@ whether a Samba password has been set yet.
   lives in its own include file (`/etc/samba/atlas-share.conf`), added via
   one appended `include =` line in `/etc/samba/smb.conf` — nothing else in
   that file is parsed or rewritten.
+
+## Verifying encryption
+
+On the Atlas host, read the configured values by name:
+
+```bash
+testparm -s --section-name=atlas-cases --parameter-name="server smb encrypt"   # required
+testparm -s --parameter-name="server min protocol"                              # SMB2 or SMB3...
+```
+
+Then check the running server from another machine on your LAN, with the
+`smbclient` package (`sudo apt-get install smbclient`), as the share user
+and its Samba password:
+
+1. **Positive arm, first**: the same user with the default protocol must
+   list the share.
+
+   ```bash
+   smbclient //<atlas-host>/atlas-cases -U <user> -c ls
+   ```
+
+2. **Negative arm**: a client capped at SMB2.1, which has no encryption,
+   with encryption switched off, must fail with `NT_STATUS_ACCESS_DENIED`
+   (at session setup, or at tree connect when only the share's own line is
+   in effect).
+
+   ```bash
+   smbclient //<atlas-host>/atlas-cases -U <user> -m SMB2_10 \
+       --option='client smb encrypt=off' -c ls
+   ```
+
+Reading the result:
+
+- `NT_STATUS_LOGON_FAILURE` means the user or password is wrong: the check
+  did not run.
+- `NT_STATUS_ACCESS_DENIED` in the negative arm counts only when the
+  positive arm listed the share with the same user and password.
+- If the negative arm lists the share, encryption is not enforced: run
+  `bin/atlas share enable` again and read its error.
+
+Two things that look like checks and are not:
+
+- `testparm -s` without `--parameter-name` leaves out a value set through
+  the older `smb encrypt` name and a share value equal to the global
+  default, so a line missing from its output proves nothing.
+- `--option='client smb encrypt=off'` with the default protocol still
+  encrypts when the server requires it, so that connection succeeding
+  proves nothing. Capping the protocol with `-m SMB2_10` is what takes
+  encryption away from the client.
+
+After an Atlas update, run `bin/atlas share enable` again: only `enable`
+rewrites the include file.
 
 ## Firewall — your responsibility, not automatic
 

@@ -21,8 +21,10 @@ checks.
 """
 from __future__ import annotations
 
+from core.evidence_depth import how as _how
 from core.store_lock import locked as _locked
 
+from functools import lru_cache
 import os
 from pathlib import Path
 import re
@@ -137,8 +139,8 @@ def _image_classes(case_dir: Path, item: dict[str, Any]) -> dict[str, dict[str, 
             acc["files"] += int(n)
             acc["empty"] += int(n) if empty else 0
             acc["score"] = max(acc["score"], int(score or 0))
-        for label, n in _suffix_classes(con, "image = ?", [img]).items():
-            out.setdefault(label, {"files": n, "empty": 0, "score": 0})
+        for label, acc in _suffix_classes(con, "image = ?", [img]).items():
+            out.setdefault(label, acc)
         # A few member names per class (the first by score), so a reader
         # can be named for the class without a query per turn.
         for raw, name in con.execute(
@@ -156,11 +158,22 @@ def _image_classes(case_dir: Path, item: dict[str, Any]) -> dict[str, dict[str, 
     return out
 
 
+# The member rule's head clause: an image entry counted in a format class
+# by its suffix is none when its head was read and is text (core.
+# contents_index format_checks, ok 0; core.evidence_profile.head_says). An
+# entry with no row (not read yet, or no readable form) stays a member by
+# its name. The SQL runs over the entries table under its own column names.
+NOT_REFUTED = "id NOT IN (SELECT entry_id FROM format_checks WHERE ok = 0)"
+REFUTED = "id IN (SELECT entry_id FROM format_checks WHERE ok = 0)"
+
+
+@lru_cache(maxsize=1)
 def suffix_classes() -> dict[str, list[str]]:
     """{label: [suffixes]} of the format classes an image's entries are also
     counted in by name (the ones the class column does not carry): the one
     member rule of _image_classes and of the read credit
-    (core.contents_index.read_state_by_class)."""
+    (core.contents_index.read_state_by_class). Built once from the
+    profile's constant table; callers read it, never change it."""
     from core.evidence_profile import _EXT_CLASS, _INSIDE_IMAGE_CLASSES
     by: dict[str, list[str]] = {}
     for suf, cls in _EXT_CLASS.items():
@@ -171,15 +184,54 @@ def suffix_classes() -> dict[str, list[str]]:
     return by
 
 
-def _suffix_classes(con, where: str, args: list) -> dict[str, int]:
-    out: dict[str, int] = {}
+def class_member_where(label: str) -> tuple[str, list]:
+    """The SQL of an image entry's membership in a class label, the one
+    member rule every consumer of a class's entries shares: the class
+    column holds the label (the empty mark aside), or the label is a format
+    class (suffix_classes, looked up by the casefolded label) and the name
+    ends in one of its suffixes. Case: the index folds it on both sides, by
+    COLLATE NOCASE for the label and by LIKE for the suffix (ASCII A-Z, the
+    rule core.contents_index._under states: no ICU, case_sensitive_like
+    off), so no function runs per row; suffix_label is the same rule for
+    one name. An entry can be a member of two classes (a column label by
+    its folder and a format class by its suffix). The suffix alternative
+    holds only for an entry whose head did not refute it (NOT_REFUTED); a
+    column label of the same entry stands. Liveness (origin, image,
+    is_dir, deleted, version_of) stays with the caller."""
+    lab = str(label or "")
+    sufs = suffix_classes().get(lab.casefold()) or []
+    by_name = f" OR (({' OR '.join('name LIKE ?' for _ in sufs)}) AND {NOT_REFUTED})" if sufs else ""
+    return ("(class = ? COLLATE NOCASE OR class = ? COLLATE NOCASE" + by_name + ")",
+            [lab, lab + _EMPTY_MARK, *[f"%{s}" for s in sufs]])
+
+
+def suffix_label(name: str, refuted: bool = False) -> str:
+    """The format class a member name is counted in by its suffix (the
+    lower-cased name, as the SQL's name LIKE); "" when none, and for an
+    entry whose head refuted its name (``refuted``: the REFUTED clause
+    selected with the row)."""
+    if refuted:
+        return ""
+    low = str(name or "").lower()
+    return next((lab for lab, sufs in suffix_classes().items() if low.endswith(tuple(sufs))), "")
+
+
+def _suffix_classes(con, where: str, args: list) -> dict[str, dict[str, Any]]:
+    """{label: {"files", "empty", "score", "names"}} of the format classes
+    an image's live entries are counted in by name, one scan per label: the
+    member count and one member name per suffix present, so a reader is
+    named for each format of the class without an index query per turn
+    (core.evidence_leave.unit_readers reads the sample)."""
+    out: dict[str, dict[str, Any]] = {}
     for label, sufs in suffix_classes().items():
-        like = " OR ".join("lower(name) LIKE ?" for _ in sufs)
-        n = con.execute(f"SELECT COUNT(*) FROM entries WHERE origin = 'image' AND is_dir = 0 AND deleted = 0 "
-                        f"AND version_of IS NULL AND {where} AND ({like})",
-                        [*args, *[f"%{s}" for s in sufs]]).fetchone()[0]
-        if n:
-            out[label] = int(n)
+        pats = [f"%{s}" for s in sufs]
+        row = con.execute("SELECT COUNT(*)" + ", MIN(CASE WHEN name LIKE ? THEN name END)" * len(sufs)
+                          + " FROM entries WHERE origin = 'image' AND is_dir = 0 AND deleted = 0 "
+                          f"AND version_of IS NULL AND {where} AND ({' OR '.join('name LIKE ?' for _ in sufs)}) "
+                          f"AND {NOT_REFUTED}", [*pats, *args, *pats]).fetchone()
+        if row[0]:
+            out[label] = {"files": int(row[0]), "empty": 0, "score": 0,
+                          "names": [str(n).rsplit("/", 1)[-1].lower() for n in row[1:] if n]}
     return out
 
 
@@ -218,6 +270,7 @@ def reopen(unit: dict[str, Any], reason: str) -> None:
     unit.update(state="pending", reason=str(reason)[:500], reason_kind="",
                 reopened=int(unit.get("reopened") or 0) + 1)
     unit.pop("no_reader_key", None)          # checked again by the next code pass
+    unit.pop("judge", None)                  # the leave judge's verdict went with the leave
 
 
 def class_id(item_id: str, label: str) -> str:
@@ -327,6 +380,17 @@ def undecided_by_host(ledger: dict[str, Any] | None) -> dict[str, int]:
     return out
 
 
+def undecided_detail(ledger: dict[str, Any] | None) -> dict[str, Any]:
+    """The undecided units as a finish reason and the disclosure state
+    them: the count (a classless undecided item counting as one class),
+    the items among them, the count per host and the ids (first 200)."""
+    undecided = undecided_classes(ledger)
+    und_items = undecided_items(ledger)
+    return {"undecided_classes": len(undecided) + len(und_items), "undecided_items": len(und_items),
+            "undecided_by_host": undecided_by_host(ledger),
+            "undecided_ids": ([c["id"] for c in undecided] + [str(i.get("id") or "") for i in und_items])[:200]}
+
+
 def disposition_stats(ledger: dict[str, Any] | None) -> dict[str, dict[str, int]]:
     """{level: {state: n}} over the items, classes and artefact units."""
     ledger = ledger or {}
@@ -382,13 +446,9 @@ def disposition_complete(case_dir: str | os.PathLike) -> tuple[bool, dict[str, A
                                   ignore_entities=frozenset(unit.get("acknowledged_entities") or []))
             if not verdict["ok"]:
                 not_holding.append(ref)
-    undecided = undecided_classes(ledger)
-    und_items = undecided_items(ledger)         # a classless item still to be read counts as one
     detail = {"pending_items": stats["item"]["pending"], "pending_classes": stats["class"]["pending"],
               "relevant_not_read": _relevant_not_read(ledger), "left_not_holding": not_holding,
-              "walked_only": walked_only(ledger), "undecided_classes": len(undecided) + len(und_items),
-              "undecided_items": len(und_items), "undecided_by_host": undecided_by_host(ledger),
-              "undecided_ids": ([c["id"] for c in undecided] + [str(i.get("id") or "") for i in und_items])[:200]}
+              "walked_only": walked_only(ledger), **undecided_detail(ledger)}
     return (detail["pending_items"] == 0 and detail["pending_classes"] == 0 and not detail["relevant_not_read"]
             and not not_holding), detail
 
@@ -416,8 +476,11 @@ def report_lines(case_dir: str | os.PathLike, language: str = "en", host: str = 
     """The report's "Evidence not analysed": every left item or class with
     its kind, reason and proof; the partial ones with what was read; the
     units still pending. A class left with its item is counted on the
-    item's line. ``host``: a host report's own items only."""
+    item's line. ``host``: a host report's own items only. A judged
+    leave the leave judge did not read as an observation says so, and the
+    leaves refused because the judge gave no verdict are counted."""
     from core.coverage_ledger import load_ledger
+    from core.evidence_leave import JUDGED_KINDS
     from core.report_i18n import t
     ledger = load_ledger(case_dir)
     if ledger.get("classes") is None:
@@ -431,6 +494,14 @@ def report_lines(case_dir: str | os.PathLike, language: str = "en", host: str = 
     def proof(u: dict) -> str:
         ids = [str(p) for p in u.get("proof_call_ids") or [] if p]
         return f" ({t('ed_proof', language)}: {', '.join(ids[:6])})" if ids else ""
+
+    def unjudged(u: dict) -> str:
+        # A judged kind's reason the leave judge read as an observation is
+        # stated as it stands; one it never read (no reason role, or a
+        # leave from before the judge) says so.
+        return (f" ({t('ed_unjudged', language)})" if u.get("reason_kind") in JUDGED_KINDS
+                and not str(u.get("reason") or "").startswith("by code:")
+                and not (isinstance(u.get("judge"), dict) and u["judge"].get("verdict") == "observation") else "")
     parsed: dict[str, list[str]] = {}
     filters: dict[str, set[str]] = {}
     none_kept: dict[str, list[str]] = {}
@@ -455,7 +526,7 @@ def report_lines(case_dir: str | os.PathLike, language: str = "en", host: str = 
             n = sum(1 for c in own if str(c.get("reason") or "").startswith("with its item:"))
             lines.append(f"- {item['path']}{' (' + item['host'] + ')' if item.get('host') else ''}: "
                          f"{t('ed_left', language)}, {kind_text(item.get('reason_kind'), language)}: "
-                         f"{item.get('reason')}{proof(item)}"
+                         f"{item.get('reason')}{proof(item)}{unjudged(item)}"
                          + (f" ({t('ed_with_classes', language).format(n=n)})" if n else ""))
             continue
         for c in sorted(own, key=lambda c: c["label"]):
@@ -463,7 +534,7 @@ def report_lines(case_dir: str | os.PathLike, language: str = "en", host: str = 
                 # A code fact's kind says it all; its stored reason repeats it.
                 why = "" if str(c.get("reason") or "").startswith("by code:") else f": {c.get('reason')}"
                 lines.append(f"- {item['path']}: {c['label']} ({c['files']}): {t('ed_left', language)}, "
-                             f"{kind_text(c.get('reason_kind'), language)}{why}{proof(c)}")
+                             f"{kind_text(c.get('reason_kind'), language)}{why}{proof(c)}{unjudged(c)}")
             elif c.get("state") == "partial":
                 # What the index credits, never the triage's words.
                 lines.append(f"- {item['path']}: {c['label']} ({c['files']}): {t('ed_partial', language)}: "
@@ -498,7 +569,7 @@ def report_lines(case_dir: str | os.PathLike, language: str = "en", host: str = 
         f = sorted(filters.get(where) or [])
         lines.append(f"- {where}: " + t("ed_parsed", language).format(
             n=len(labels), labels=", ".join(labels[:8]) + (f", +{len(labels) - 8}" if len(labels) > 8 else ""),
-            filters=f" (parsed with {'; '.join(f[:2])} only)" if f else ""))
+            filters=f" ({only_clause(f, 'parsed with')})" if f else ""))
     for where, labels in sorted(overwritten.items()):
         lines.append(f"- {where}: " + t("ed_overwritten", language).format(
             n=len(labels), labels=", ".join(labels[:8]) + (f", +{len(labels) - 8}" if len(labels) > 8 else "")))
@@ -509,50 +580,47 @@ def report_lines(case_dir: str | os.PathLike, language: str = "en", host: str = 
                and not any(isinstance(c, dict) and c.get("item") == u["id"] for c in classes.values())]
     if pending:
         lines.append(f"- {t('ed_pending', language).format(n=len(pending))}")
+    none_judged = int((ledger.get("meta") or {}).get("judge_no_verdict") or 0) if not host else 0
+    if none_judged:
+        lines.append(f"- {t('ed_judge_none', language).format(n=none_judged)}")
     out = ([f"### {t('ed_title', language)}", ""] + lines + [""]) if lines else []
     if undecided_lines:
         # The classes with neither a read nor a reason, under the report's
-        # undecided heading and lead: the run stopped before they were
-        # decided; a person must decide. Said the same at report time and
-        # at exit.
+        # undecided heading and lead: undecided when the report was
+        # written; a person must decide. The lead states no ending, since
+        # a report rendered mid-run carries it too; the exit banner and
+        # the close-out note say how the run ended.
         out += [f"### {t('ed_undecided_title', language)}", "", t("ed_undecided_lead", language).format(
             n=len(undecided_lines)), ""] + undecided_lines + [""]
     try:
-        # Depth of analysis per host: how many classes of each cost tier
-        # are decided (core.evidence_depth), stated, never gated.
-        from core.evidence_depth import TIERS, depth_by_host
+        # Depth of analysis per host: how far the classes of each cost
+        # tier were taken (core.evidence_depth), stated, never gated.
+        from core.evidence_depth import HOW, TIERS, counts_text, depth_by_host, report_words
         depth = depth_by_host(case_dir, ledger)
         rows = [(h, d) for h, d in depth.items() if not host or h.casefold() == host.casefold()]
         if rows:
+            words = report_words(language)
             out += [f"### {t('ed_depth_title', language)}", "", t("ed_depth_lead", language), ""]
             for h, d in sorted(rows):
-                out.append(f"- {h or t('ed_no_host', language)}: " + ", ".join(
-                    f"{t('ed_tier_' + tier, language)} {d[tier][0]}/{d[tier][1]}" for tier in TIERS if d[tier][1]))
+                out.append(f"- {h or t('ed_no_host', language)}: " + "; ".join(
+                    f"{t('ed_tier_' + tier, language)}: {counts_text(d, (tier,), words)}"
+                    for tier in TIERS if any(d[tier][k] for k in HOW)))
             out.append("")
     except Exception:  # noqa: BLE001
         pass
     return out
 
 
-@_locked
-def credit_dispositions(case_dir: str | os.PathLike) -> list[str]:
-    """Set read and partial from the evidence, never from the model: an
-    image's class is read when the index shows every live entry of it read,
-    partial when some are; a collected tree's or a loose file's class the
-    same by its own files' reads (a file a parser only processed is parsed,
-    never read); a memory item's structure class is read when a plugin of
-    that structure ran on it; an item is read when every class is read or
-    left with at least one read, partial when any is read or partial. Left
-    units are never changed. Returns the changed unit ids."""
-    from core.coverage_ledger import load_ledger, save_ledger
-    ledger = load_ledger(case_dir)
-    if ledger.get("classes") is None:
-        return []
-    classes = ledger.get("classes") or {}
-    changed: list[str] = []
-    calls = None
+def class_read_states(case_dir: str | os.PathLike, ledger: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    """{item path: {class label: its files' read counts}} for the ledger's
+    image, tree and loose-file items (core.contents_index.read_state_by_class;
+    a tree's members as the ledger build gave them to its classes): the one
+    count the credit sets read and partial by, and the files not read whole
+    a text names (``not_read``). {} when the index or the profile cannot be
+    read."""
     try:
         from core.contents_index import read_state_by_class
+        classes = ledger.get("classes") or {}
         items = {k: i for k, i in (ledger.get("items") or {}).items() if isinstance(i, dict) and i.get("path")}
         with_classes = {c.get("item") for c in classes.values() if isinstance(c, dict)}
         trees = [i for k, i in items.items() if i.get("kind") in ("tree", "file") and k in with_classes]
@@ -563,14 +631,46 @@ def credit_dispositions(case_dir: str | os.PathLike) -> list[str]:
             files = ensure_evidence_profile(str(case_dir)).get("files") or []
             members = {i["path"]: {label: [rel for rel, _e in m] for label, m in _tree_members(i, files).items()}
                        for i in trees}
-        by_image = read_state_by_class(case_dir, [i["path"] for i in items.values() if i.get("kind") == "image"],
-                                       *([members] if members else []))
+        return read_state_by_class(case_dir, [i["path"] for i in items.values() if i.get("kind") == "image"],
+                                   *([members] if members else []))
     except Exception:  # noqa: BLE001
-        by_image = {}
+        return {}
+
+
+@_locked
+def credit_dispositions(case_dir: str | os.PathLike) -> list[str]:
+    """Set read and partial from the evidence, never from the model: an
+    image's class is read when the index shows every live entry of it read,
+    partial when some are; a collected tree's or a loose file's class the
+    same by its own files' reads (a file a parser only processed is parsed,
+    never read); a memory item's structure class is read when a plugin of
+    that structure ran on it; an item is read when every class is read or
+    left with at least one read, partial when any is read or partial.
+
+    A left unit is never changed, with one exception: a unit left on the
+    model's judgement (core.evidence_leave.JUDGED_KINDS) that the evidence
+    shows read whole becomes read, its leave taken off (kind, reason,
+    proof, acknowledged entities): read is the evidence's own word and says
+    more than a leave. A partial read after such a leave changes nothing,
+    and a unit left on a checked fact stays left whatever is read. When the
+    class was left with its item, the item is no longer left as a whole: it
+    becomes partial (read, where every class of it is read or left), and
+    its other classes left with it take its leave as their own. Returns the
+    changed unit ids."""
+    from core.coverage_ledger import load_ledger, save_ledger
+    ledger = load_ledger(case_dir)
+    if ledger.get("classes") is None:
+        return []
+    classes = ledger.get("classes") or {}
+    changed: list[str] = []
+    calls = None
+    by_image = class_read_states(case_dir, ledger)
     for iid, item in (ledger.get("items") or {}).items():
         if not isinstance(item, dict):
             continue
         own = [c for c in classes.values() if isinstance(c, dict) and c.get("item") == iid]
+        with_item = [c for c in own if c.get("state") == "left"
+                     and str(c.get("reason") or "").startswith("with its item:")]
         if item.get("kind") == "image":
             counts = by_image.get(item.get("path")) or {}
             for c in own:
@@ -580,9 +680,9 @@ def credit_dispositions(case_dir: str | os.PathLike) -> list[str]:
             # A collected tree's or a loose file's class by the reads of its
             # own files, under the image's rule (read_state_by_class ``files``).
             # The members are the ones the class was built from; when the
-            # profile no longer gives that many (the folder changed since the
-            # ledger was built) no read makes it whole: partial at most, until
-            # the next ledger build counts it again.
+            # profile gives another count (files added to or removed from the
+            # folder since the ledger was built) no read makes it whole:
+            # partial at most, until the next ledger build counts it again.
             counts = by_image.get(item.get("path")) or {}
             for c in own:
                 n = counts.get(c["label"]) or {}
@@ -602,25 +702,59 @@ def credit_dispositions(case_dir: str | os.PathLike) -> list[str]:
             for c in own:
                 plugins = MEMORY_STRUCTURES.get(c["label"]) or ()
                 hit = {p for p in plugins if re.search(rf"(?<![a-z]){p}(?![a-z])", ran)}
-                if not hit or c.get("state") not in ("pending", "relevant", "walked"):
+                judged = _how(c) == "judged"
+                if not hit or (c.get("state") not in ("pending", "relevant", "walked") and not judged):
                     continue
                 if any(memory_cost(p) == "scan" for p in hit):
+                    if judged:
+                        _unleave(c)
                     c.update(state="read", reason="a scan of this structure ran on the image")
-                elif c.get("state") != "walked":
+                elif c.get("state") not in ("walked", "left"):
                     # A walk misses what was unlinked or freed: read only
                     # once the structure's scan ran.
                     c.update(state="walked", reason="a walk of this structure ran; its scan did not")
                 else:
                     continue
                 changed.append(c["id"])
-        if not own and item.get("state") in ("pending", "relevant") and item.get("read_by"):
-            # An item with no content classes is read when a call read its
-            # content (the ledger's contact record), never by a listing.
-            item.update(state="read", reason="a call read its content", read_from=item.get("state"),
-                        proof_call_ids=[(item.get("read_by") or {}).get("call_id")])
+        if item.get("state") == "left" and any(c.get("state") == "read" for c in with_item):
+            # A class left with its item was read whole: the item is no
+            # longer left as a whole, so the report prints no left item
+            # over a read class. Its other classes left with it take the
+            # item's leave as their own, as a reopened item's do
+            # (core.evidence_leave), and stay checked on their own.
+            for c in with_item:
+                if c.get("state") == "left":
+                    c.update(reason=str(item.get("reason") or ""),
+                             proof_call_ids=list(item.get("proof_call_ids") or []),
+                             scope_parts=dict(item.get("scope_parts") or {}),
+                             acknowledged_entities=list(item.get("acknowledged_entities") or []))
+                    if "judge" in item:
+                        c["judge"] = item["judge"]
+                    changed.append(c["id"])
+            _unleave(item)
+            item.update(state="partial", reason="some classes read")
             changed.append(iid)
-        elif (not own and item.get("state") == "read" and not item.get("read_by")
-              and item.get("reason") == "a call read its content"):
+        mark = item.get("read_by") if isinstance(item.get("read_by"), dict) else None
+        # A class-less item left on the model's judgement gives way to a
+        # whole read of it, never to a page or a cut.
+        judged = not own and _how(item) == "judged" and bool(mark) and "scanned" not in mark
+        if judged:
+            _unleave(item)
+            item.update(state="relevant")
+        if not own and mark and item.get("state") in ("pending", "relevant", "partial"):
+            # An item with no content classes is read when a call read its
+            # content (the ledger's contact record), never by a listing;
+            # partial while that read was a page or a cut (the mark's
+            # ``scanned``: evidence_items.read_mark), with its count.
+            state, reason = ("partial", _part_reason(mark)) if "scanned" in mark else ("read", _READ_REASON)
+            if (state, reason) != (item.get("state"), item.get("reason")) and (
+                    item.get("state") != "partial" or str(item.get("reason") or "").startswith(_READ_BY)):
+                item.update(state=state, reason=reason,
+                            read_from=item.get("read_from") if item.get("state") == "partial" else item.get("state"),
+                            proof_call_ids=[mark.get("call_id")])
+                changed.append(iid)
+        elif (not own and item.get("state") in ("read", "partial") and not mark
+              and str(item.get("reason") or "").startswith(_READ_BY)):
             # That record is gone (a recount found no call that read it, a
             # failed read blocked it): the item is back where it stood.
             item.update(state=item.pop("read_from", None) or "relevant", reason="", proof_call_ids=[])
@@ -660,12 +794,15 @@ def _code_unreadable(case_dir, ledger: dict[str, Any]) -> list[str]:
     that name the item, the verdict is check_leave's (two failed calls by
     readers that take the format, no successful one). Runs only when the
     trace gained a failed read past the cursor the ledger's meta keeps, so
-    a call-time pass costs nothing while nothing failed. Returns the ids
-    left."""
+    a call-time pass costs nothing while nothing failed. Without a readable
+    registry (reader_registry_digest "") there is no verdict, as for
+    no_reader: nothing is left and the cursor stays, so the next readable
+    pass judges these calls. Returns the ids left."""
     from core.coverage_ledger import failed_read_attempt
     from core.evidence_leave import _leave, check_leave, code_leaves_on
     from core.execution_log import log
-    if not code_leaves_on():
+    from tools.tool_capabilities import reader_registry_digest
+    if not code_leaves_on() or not reader_registry_digest():
         return []
     meta = ledger.setdefault("meta", {})
     cursor = int(meta.get("code_leave_cursor") or 0)
@@ -699,17 +836,24 @@ def _code_unreadable(case_dir, ledger: dict[str, Any]) -> list[str]:
 
 def code_no_reader_key(case_dir, ledger: dict[str, Any]) -> str:
     """What a no_reader verdict rests on, as one digest: the attacker
-    entities and the hosts' exports with their versions (the sweep), and
-    the listing generation (the member names the readers are resolved by;
-    the registry does not change within a run). A class checked at a key
-    carries it; while the key stands, its verdict would come out the same
-    and it is not checked again (a credited read elsewhere changes no
-    other class's verdict)."""
+    entities and the hosts' exports with their versions (the sweep), the
+    listing generation (the member names the readers are resolved by) and
+    the reader registry (tools.tool_capabilities.reader_registry_digest:
+    fixed within a process, not across a resume, which may run under an
+    upgrade that registers a reader). A class checked at a key carries it;
+    while the key stands, its verdict would come out the same and it is
+    not checked again (a credited read elsewhere changes no other class's
+    verdict). "" when any input cannot be computed, and a "" key never
+    skips the pass."""
     import hashlib
     import json
     try:
         from core.contents_index import listing_generation
         from core.evidence_leave import attacker_entities, exports_of_hosts
+        from tools.tool_capabilities import reader_registry_digest
+        registry = reader_registry_digest()
+        if not registry:
+            return ""
         root = Path(case_dir)
         hosts = sorted({str(i.get("host") or "") for i in (ledger.get("items") or {}).values()
                         if isinstance(i, dict) and i.get("host")})
@@ -720,7 +864,7 @@ def code_no_reader_key(case_dir, ledger: dict[str, Any]) -> str:
                 exports.append([e, st.st_mtime_ns, st.st_size])
             except OSError:
                 exports.append([e, 0, 0])
-        parts = [attacker_entities(case_dir), exports, listing_generation(case_dir)]
+        parts = [attacker_entities(case_dir), exports, listing_generation(case_dir), registry]
     except Exception:  # noqa: BLE001 - a key that cannot be computed never skips the pass
         return ""
     return hashlib.sha1(json.dumps(parts, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
@@ -731,12 +875,21 @@ def _code_no_reader(case_dir, ledger: dict[str, Any]) -> list[str]:
     and declared by no registered reader (core.evidence_leave.unit_readers:
     an unknown format never counts). An open class is checked when it does
     not carry the current key (code_no_reader_key: the attacker entities,
-    the exports and their versions, the listing generation): a class the
-    pass checked at this key, either way, is not checked again; a class
-    opened again (a reopen) or newly built is. Never again for a ledger
-    save alone."""
-    from core.evidence_leave import _leave, attacker_entities, check_leave, code_leaves_on
-    if not code_leaves_on():
+    the exports and their versions, the listing generation, the reader
+    registry): a class the pass checked at this key, either way, is not
+    checked again; a class opened again (a reopen) or newly built is.
+    Never again for a ledger save alone. Without a readable registry
+    (reader_registry_digest "") there is no verdict: nothing is left and
+    no key is stamped, so the next readable pass judges every open
+    class."""
+    from core.evidence_leave import (
+        _leave,
+        attacker_entities,
+        check_leave,
+        code_leaves_on,
+    )
+    from tools.tool_capabilities import reader_registry_digest
+    if not code_leaves_on() or not reader_registry_digest():
         return []
     meta = ledger.setdefault("meta", {})
     meta.pop("code_no_reader_at", None)
@@ -764,25 +917,87 @@ def _code_no_reader(case_dir, ledger: dict[str, Any]) -> list[str]:
     return out
 
 
+# A class-less item's state from its read record (credit_dispositions): the
+# reasons it writes start alike, so the record's loss finds them.
+_READ_BY = "a call read "
+_READ_REASON = "a call read its content"
+
+
+def only_clause(phrases: list[str], lead: str) -> str:
+    """The one wording of what a filtered read kept: "<lead> <a>; <b> only",
+    past two phrases "and N more"; "" for none. A phrase's own trailing
+    " only" (a stamp written before this wording) is dropped, so no line
+    says "only only"."""
+    kept = [str(p).removesuffix(" only") for p in phrases if p]
+    if not kept:
+        return ""
+    joined = "; ".join(kept[:2]) + (f" and {len(kept) - 2} more" if len(kept) > 2 else "")
+    return " ".join(x for x in (lead, joined, "only") if x)
+
+
+def _part_reason(mark: dict[str, Any]) -> str:
+    if mark.get("kind") == "filter":
+        n = (f"{mark['done']} of {mark['total']} records shown"
+             if isinstance(mark.get("done"), int) and isinstance(mark.get("total"), int) and mark["total"]
+             else "part of its records shown")
+        return f"a call read it with {only_clause(mark.get('filters') or [], '')}, {n}"
+    if isinstance(mark.get("done"), int) and isinstance(mark.get("total"), int) and mark["total"]:
+        return f"a call read {mark['done']} of about {mark['total']} records"
+    return "a call read part of it"
+
+
+def _unleave(unit: dict[str, Any]) -> None:
+    """Take a leave off a unit (in place) whose state the caller sets next:
+    its kind, reason, proof, acknowledged entities and judge verdict."""
+    unit.update(reason_kind="", reason="", proof_call_ids=[], acknowledged_entities=[])
+    unit.pop("judge", None)
+
+
 def _credit_class(c: dict[str, Any], n: dict[str, Any], *, whole: bool = True) -> bool:
     """Set a class's read, partial or parsed state (in place) from its files'
     counts (core.contents_index.read_state_by_class); whether it changed.
     ``whole``: the counts cover every member the class was built with. A
     partial class moves on with its reads (its count, then read: files are
-    read one call at a time) and is never taken back to parsed here."""
+    read one call at a time) and is never taken back to parsed here. A
+    class left on the model's judgement changes only when the counts show
+    it read whole; a class left on a fact never does."""
     state = c.get("state")
-    if state not in ("pending", "relevant", "parsed", "partial") or not n.get("total"):
+    if _how(c) == "judged":
+        # Left on the model's judgement: only a whole read takes the
+        # leave's place; some files read change nothing.
+        if not (n.get("total") and n["read"] == n["total"] and whole):
+            return False
+        _unleave(c)
+    elif state not in ("pending", "relevant", "parsed", "partial") or not n.get("total"):
         return False
     if state == "partial" and not (n["read"] or n["partial"]):
         return False
     if n["read"] == n["total"] and whole:
         c.update(state="read", reason=f"all {n['total']} files read")
     elif n["read"] or n["partial"]:
+        # Not whole: the counts are over the members the profile gives now,
+        # the class was counted over another file list; the text says the
+        # list changed and the count it had then, else "N of N files read"
+        # beside a partial state reads as a contradiction.
+        # What the partly read files' reads kept, when each such read was a
+        # filter's (core.contents_index._part_phrase): all of them, or "k of
+        # them"; none qualifying leaves the text as it was.
+        phrased, phrases = int(n.get("part_phrased") or 0), list(n.get("part_phrases") or [])
+        clause = (only_clause(phrases, "" if phrased >= n["partial"] else f"{phrased:,} of them")
+                  if n["partial"] and phrased and phrases else "")
         credited = f"{n['read']:,} of {n['total']:,} files read" + (
-            f", {n['partial']:,} partly" if n["partial"] else "")
-        if state == "partial" and c.get("credited") == credited:
+            f", {n['partial']:,} partly" if n["partial"] else "") + (f" ({clause})" if clause else "") + (
+            "" if whole else f"; its file list changed since the class was counted ({int(c.get('files') or 0):,} then)")
+        # The counts as numbers beside the text: the depth rule reads
+        # numbers, never a sentence (core.evidence_depth.reaches).
+        counts = {"read": int(n["read"]), "partial": int(n["partial"]), "total": int(n["total"])}
+        if state == "partial" and c.get("credited") == credited and c.get("file_counts") == counts:
             return False
-        c.update(state="partial", reason=credited, credited=credited)
+        c.update(state="partial", reason=credited, credited=credited, file_counts=counts)
+        if clause:
+            c["part_clause"] = clause           # the depth line prints it (core.evidence_depth.how_text)
+        else:
+            c.pop("part_clause", None)
     elif n.get("parsed"):
         # Open, with its next step: the rows are in the outputs.
         outputs = list(n.get("outputs") or [])
@@ -791,7 +1006,7 @@ def _credit_class(c: dict[str, Any], n: dict[str, Any], *, whole: bool = True) -
         # no rows to query: its step is a parse into an output or a read.
         reason = ((f"{n['parsed']:,} of {n['total']:,} files parsed into {', '.join(outputs[:3])}"
                    if outputs else f"{n['parsed']:,} of {n['total']:,} files parsed into no output file")
-                  + (f" (parsed with {'; '.join(filters[:2])} only)" if filters else "")
+                  + (f" ({only_clause(filters, 'parsed with')})" if filters else "")
                   + (", no row looked at" if outputs else
                      ": parse them into an output or read them, or leave it with that reason"))
         if c.get("state") == "parsed" and c.get("reason") == reason:

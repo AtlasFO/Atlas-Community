@@ -1,6 +1,7 @@
 """Tests for evidence profile + evidence-compat gate (facts, not playbooks)."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,14 @@ def _case_with(tmp_path: Path, files: dict[str, bytes]) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     return case
+
+
+def _set_evidence_folder_time(case: Path, seconds: int) -> None:
+    """evidence/ gets a time the given seconds from the saved profile file's
+    own: the two times the staleness rule's tree signal compares."""
+    from core.evidence_profile import profile_path
+    at = profile_path(case).stat().st_mtime_ns + seconds * 10**9
+    os.utime(case / "evidence", ns=(at, at))
 
 
 class TestClassify:
@@ -81,13 +90,31 @@ class TestProfileBuild:
         case = _case_with(tmp_path, {"logons.csv": b"a,b\n"})
         first = ensure_evidence_profile(case)
         assert "windows_eventlog" not in first["present_classes"]
-        # Simulate KAPE/EVTX intake after the cached profile was written
         (case / "evidence" / "Security.evtx").write_bytes(b"ElfFile\x00")
+        # No staleness signal fires: the folder is not newer than the saved
+        # profile, as after a copy that keeps the folder's time. The default
+        # call then serves the saved profile; refresh=True is the caller's
+        # lever.
+        _set_evidence_folder_time(case, -1)
         stale = ensure_evidence_profile(case)  # refresh=False default
         assert "windows_eventlog" not in stale["present_classes"]
         fresh = ensure_evidence_profile(case, refresh=True)
         assert "windows_eventlog" in fresh["present_classes"]
         assert fresh["file_count"] >= 2
+
+    def test_a_folder_newer_than_the_profile_rebuilds_by_default(self, tmp_path):
+        """The other side of the tree signal: with no brief and no catalog it
+        is the only signal that can fire, and a folder newer than the saved
+        profile makes the default call rebuild."""
+        from core.evidence_profile import ensure_evidence_profile
+
+        case = _case_with(tmp_path, {"logons.csv": b"a,b\n"})
+        ensure_evidence_profile(case)
+        (case / "evidence" / "Security.evtx").write_bytes(b"ElfFile\x00")
+        _set_evidence_folder_time(case, 1)
+        current = ensure_evidence_profile(case)  # refresh=False default
+        assert "windows_eventlog" in current["present_classes"]
+        assert current["file_count"] == 2
 
 
 class TestCompatGate:
@@ -182,6 +209,32 @@ class TestCompatGate:
         ns = suggested_core_namespaces(build_evidence_profile(case))
         assert "ewf" in ns
 
+    def test_core_namespaces_skip_ewf_on_a_raw_image(self, tmp_path):
+        from core.evidence_profile import build_evidence_profile
+        from tools.evidence_compat import suggested_core_namespaces
+
+        case = _case_with(tmp_path, {"disk.dd": b"\x00" * 512})
+        profile = build_evidence_profile(case)
+        assert "disk" in profile["present_classes"]
+        ns = suggested_core_namespaces(profile)
+        assert "tsk" in ns and "table" in ns
+        assert "ewf" not in ns
+
+    def test_core_namespaces_take_ewf_from_an_extracted_set(self, tmp_path):
+        """An archive intake whose EWF set the run extracted into exports/:
+        disk is present through the derived files only, and ewf follows."""
+        from core.evidence_profile import build_evidence_profile
+        from tools.evidence_compat import suggested_core_namespaces
+
+        case = _case_with(tmp_path, {"CORP-WS02.zip": b"PK\x03\x04" + b"\x00" * 60})
+        (case / "exports").mkdir()
+        for seg in ("E01", "E02"):
+            (case / "exports" / f"CORP-WS02.{seg}").write_bytes(b"EVF\x09\x0d\x0a\xff\x00" * 8)
+        profile = build_evidence_profile(case)
+        assert "disk" in profile["present_classes"]
+        assert profile["derived_samples"].get("disk")
+        assert "ewf" in suggested_core_namespaces(profile)
+
 
 class TestSystemPromptInjection:
     def test_build_system_prompt_includes_profile(self, tmp_path):
@@ -210,3 +263,13 @@ def test_high_value_tables_leave_out_plain_text_and_deep_files():
     assert "evidence/exports/edr_events.csv" in picked
     assert "evidence/a/b/deep.csv" not in picked
     assert picked[0] == "evidence/parsed/WS01/MFTECmd/WS01_mft.csv"
+
+
+@pytest.mark.parametrize("header", ["a1b2cd34", "34cdb2a1"])
+def test_a_modified_pcap_header_under_a_log_name_is_a_capture(tmp_path, header):
+    """libpcap opens the modified pcap variant as it does the plain one, so
+    the profile classes it by the same bytes whatever the file is named."""
+    from core.evidence_profile import path_classes
+    f = tmp_path / "sensor.log"
+    f.write_bytes(bytes.fromhex(header) + b"\x00" * 20)
+    assert path_classes(f) == ("pcap",)

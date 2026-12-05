@@ -3,9 +3,10 @@
 Investigators rarely start blind: an alert named an address, a hash came
 with the ticket, someone suspects ransomware, the admin host is known. This
 module reads that prior knowledge from a ``## What you already know``
-section of CASE.md and puts it to three uses. The indicators in it become
-search obligations from the first turn (``core.ioc_pivots`` seeds its ledger
-from here, and its nudge quotes the statement that names each one). Each
+section of CASE.md and puts it to three uses. The indicators in it enter the
+pivot ledger from the first turn (``core.ioc_pivots`` seeds it from here):
+counted across every host's tables under the estate count, the default, and
+owed searches only with it off (both states in ``core.ioc_pivots``). Each
 top-level bullet becomes an analyst-context entry with an id
 (``core.analyst_context``). And the section reaches the model as the PRIOR
 KNOWLEDGE block of the system prompt, statement by statement, under one

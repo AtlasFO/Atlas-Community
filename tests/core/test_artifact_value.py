@@ -740,11 +740,82 @@ class TestListingRowsByHostAndPath:
         assert sorted(a["path"] or a["lpath"] for a in owed) == [
             "Users/john.roe/NTUSER.DAT", "mnt/disk/fs/Users/jane.doe/NTUSER.DAT"]
 
-    def test_the_nudge_names_the_profile_and_the_host(self, tmp_path):
+    def test_the_nudge_folds_a_hosts_profiles_into_one_line_with_the_host(self, tmp_path):
         case = _hosts_case(tmp_path, PROFILES)
-        text = av.format_value_nudge(av.unexamined_high_value(case, limit=50))
-        assert "at Users/john.roe/NTUSER.DAT [CORP-WS01]" in text
-        assert "at Users/jane.doe/NTUSER.DAT [CORP-WS02]" in text
+        lines = av.format_value_nudge(av.unexamined_high_value(case, limit=50)).splitlines()
+        ws01 = [ln for ln in lines if "[CORP-WS01]" in ln]
+        assert len(ws01) == 1 and ws01[0].startswith("- NTUSER.DAT at ")
+        assert "Users/john.roe/NTUSER.DAT" in ws01[0] and "Users/jane.doe/NTUSER.DAT" in ws01[0]
+        assert any("at Users/jane.doe/NTUSER.DAT [CORP-WS02]" in ln for ln in lines)
+
+    def test_ten_profiles_fold_so_the_machines_artifacts_stay_within_the_cut(self, tmp_path):
+        rows = [(f".\\Users\\user{i:02d}", "NTUSER.DAT", 262_144 + i) for i in range(10)]
+        rows += [(".\\Windows\\System32\\config", "SYSTEM", 4_980_736),
+                 (".\\Windows\\System32\\config", "SOFTWARE", 9_437_184),
+                 (".\\Windows\\AppCompat\\Programs", "Amcache.hve", 1_048_576)]
+        case = _hosts_case(tmp_path, {"ws01_mft.csv": rows})
+        lines = av.format_value_nudge(av.unexamined_high_value(case, limit=10_000)).splitlines()[1:]
+        hive = [ln for ln in lines if ln.startswith("- NTUSER.DAT at ")]
+        # Every place is named; none is left for the model to go and find.
+        assert len(hive) == 1 and all(f"Users/user{i:02d}/NTUSER.DAT" in hive[0] for i in range(10))
+        assert " more" not in hive[0] and "Users/user00/NTUSER.DAT [CORP-WS01] — " in hive[0]
+        assert len(lines) == 4
+        assert all(any(ln.startswith(f"- {n} (") for ln in lines) for n in ("SYSTEM", "SOFTWARE", "Amcache.hve"))
+
+    def test_thirty_profiles_name_twelve_and_the_rest_come_in_as_those_are_read(self, tmp_path):
+        """A folded line is bounded: the twelve richest places by name, the
+        rest counted; reading a named one brings the next into the line."""
+        rows = [(f".\\Users\\user{i:02d}", "NTUSER.DAT", 262_144 + i) for i in range(30)]
+        rows += [(".\\Windows\\System32\\config", "SYSTEM", 4_980_736)]
+        case = _hosts_case(tmp_path, {"ws01_mft.csv": rows})
+
+        def hive_line():
+            lines = av.format_value_nudge(av.unexamined_high_value(case, limit=10_000)).splitlines()[1:]
+            assert any(ln.startswith("- SYSTEM (") for ln in lines)
+            (line,) = [ln for ln in lines if ln.startswith("- NTUSER.DAT at ")]
+            return line
+
+        line = hive_line()
+        assert [i for i in range(30) if f"Users/user{i:02d}/NTUSER.DAT" in line] == list(range(18, 30))
+        assert "[CORP-WS01] (and 18 more, named in this list as these are read) — " in line
+        assert len(line) < 600
+        _trace(case, _call(7, "strings_read_text -f evidence/ws01/Users/user29/NTUSER.DAT", tool="strings_read_text"))
+        line = hive_line()
+        assert [i for i in range(30) if f"Users/user{i:02d}/NTUSER.DAT" in line] == list(range(17, 29))
+        assert "(and 17 more, named in this list as these are read)" in line
+
+    def test_a_mounted_hosts_profiles_fold_by_their_case_paths(self, tmp_path):
+        """The host's image mounted: each profile is named by the case path a
+        read takes, every one of them, and no host bracket."""
+        from core.mount_plan import save_mount_plan
+        rows = [(f".\\Users\\user{i:02d}", "NTUSER.DAT", 262_144 + i) for i in range(10)]
+        case = _hosts_case(tmp_path, {"ws01_mft.csv": rows})
+        (case / ".atlas" / "evidence_links.json").write_text(json.dumps({
+            "schema_version": "1.0", "entries": [{"label": "CORP-WS01", "kind": "disk",
+                                                  "path": "evidence/ws01.E01"}]}), encoding="utf-8")
+        fs = case / "mnt" / "ws01" / "fs"
+        for i in range(10):
+            (fs / "Users" / f"user{i:02d}").mkdir(parents=True)
+            (fs / "Users" / f"user{i:02d}" / "NTUSER.DAT").write_bytes(b"regf" + b"\x00" * 64)
+            os.truncate(fs / "Users" / f"user{i:02d}" / "NTUSER.DAT", 262_144 + i)
+        (case / "evidence").mkdir(exist_ok=True)
+        (case / "evidence" / "ws01.E01").write_bytes(b"EVF" * 16)
+        save_mount_plan(case, {"images": [{"path": str(case / "evidence" / "ws01.E01"), "stem": "ws01",
+                                           "status": "mounted",
+                                           "mount_result": {"success": True, "mount_point": str(fs)}}]})
+        lines = av.format_value_nudge(av.unexamined_high_value(case, limit=10_000)).splitlines()[1:]
+        assert len(lines) == 1 and "[CORP-WS01]" not in lines[0] and " more" not in lines[0]
+        assert all(f"mnt/ws01/fs/Users/user{i:02d}/NTUSER.DAT" in lines[0] for i in range(10))
+
+    def test_a_profile_read_in_part_keeps_its_own_line(self, tmp_path):
+        rows = [(f".\\Users\\user{i:02d}", "NTUSER.DAT", 262_144 + i) for i in range(3)]
+        case = _hosts_case(tmp_path, {"ws01_mft.csv": rows})
+        _trace(case, {**_call(7, "strings_read_text -f evidence/ws01/Users/user01/NTUSER.DAT", tool="strings_read_text"),
+                      "scan": {"done": 100, "total": 5000, "from": [0, 0], "to": [1, 100], "end": False}})
+        lines = av.format_value_nudge(av.unexamined_high_value(case, limit=10_000)).splitlines()[1:]
+        assert sorted(ln.count("Users/user") for ln in lines) == [1, 2]
+        own = next(ln for ln in lines if ln.count("Users/user") == 1)
+        assert "at Users/user01/NTUSER.DAT [CORP-WS01] — " in own and own.endswith(")")
 
 
 LOGS = (".\\Windows\\System32\\winevt\\Logs", ".\\Windows\\System32\\config")
@@ -926,12 +997,73 @@ class TestWhatIsNoReason:
         assert items[("CORP-WS02", "System.evtx")]["state"] == "waived"
         assert items[("CORP-WS01", "System.evtx")]["state"] == "open"
 
+    def test_the_head_opening_a_sentence_inside_a_summary_line_starts_the_statement(self, tmp_path):
+        # The prose before the head names the log in other words: the
+        # subject is what follows the head, so the waiver matches.
+        case = _hosts_case(tmp_path, TWO_HOSTS)
+        _trace(case, _synthesis(4, "Filtered the event log of CORP-WS02 for event 4624 and found two logons. "
+                                   "UNRESOLVABLE: System.evtx [CORP-WS02] — the filter covered every logon; the "
+                                   "service records left out do not bear on the question"))
+        state = av.high_value_state(case)
+        items = {(a["host"], a["name"]): a for a in state["items"]}
+        assert items[("CORP-WS02", "System.evtx")]["state"] == "waived"
+        assert items[("CORP-WS02", "System.evtx")]["reason"].startswith("the filter covered every logon")
+        assert items[("CORP-WS01", "System.evtx")]["state"] == "open" and not state["unmatched_waivers"]
+
+    def test_a_head_after_a_colon_keeps_the_subject_before_it(self, tmp_path):
+        case = _hosts_case(tmp_path, TWO_HOSTS)
+        _trace(case, _synthesis(4, "System.evtx on CORP-WS02: UNRESOLVABLE: the placeholder is zero-filled "
+                                   "and holds no record"))
+        assert _states(case)[("CORP-WS02", "System.evtx")]["state"] == "waived"
+
     def test_a_negation_in_an_earlier_clause_does_not_void_the_statement(self, tmp_path):
         case = _hosts_case(tmp_path, TWO_HOSTS)
         _trace(case, _synthesis(4, "The SECURITY hive is not recoverable; UNRESOLVABLE: SECURITY on "
                                    "CORP-WS01 — the exported hive is cut short at 4 KB and the parser "
                                    "rejects it"))
         assert _states(case)[("CORP-WS01", "SECURITY")]["state"] == "waived"
+
+    def test_each_sentence_head_is_a_statement_and_the_line_keeps_its_own(self, tmp_path):
+        # Two heads in one summary line waive both; a head inside a reason or
+        # a section item starts its own statement and leaves the first one's
+        # subject standing.
+        two = ("UNRESOLVABLE: Security.evtx [CORP-WS01] — the scan read every record and the rest "
+               "holds nothing of the day. UNRESOLVABLE: System.evtx [CORP-WS01] — the placeholder is "
+               "zero-filled and holds no record")
+        inner = ("UNRESOLVABLE: Security.evtx [CORP-WS02] — the scan read every record of the log "
+                 "and the rest holds nothing of the day. "
+                 "Unresolvable: the rest of the channel set, no parser is installed for it")
+        section = ("UNRESOLVABLE:\n- System.evtx [CORP-WS02] — the placeholder is zero-filled and holds "
+                   "no record. Unresolvable: the rest of the channel set, no parser is installed for it")
+        for n, (text, waived) in enumerate((
+                (two, {("CORP-WS01", "Security.evtx"), ("CORP-WS01", "System.evtx")}),
+                (inner, {("CORP-WS02", "Security.evtx")}),
+                (section, {("CORP-WS02", "System.evtx")}))):
+            case = _hosts_case(tmp_path / str(n), TWO_HOSTS)
+            _trace(case, _synthesis(4, text))
+            items = _states(case)
+            assert {k for k, a in items.items() if a["state"] == "waived"} == waived, text
+
+    def test_a_negated_earlier_sentence_leaves_the_head_after_it(self, tmp_path):
+        case = _hosts_case(tmp_path, TWO_HOSTS)
+        _trace(case, _synthesis(4, "The Security log is not unresolvable in general. UNRESOLVABLE: "
+                                   "System.evtx [CORP-WS02] — the placeholder is zero-filled and holds "
+                                   "no record"))
+        items = _states(case)
+        assert items[("CORP-WS02", "System.evtx")]["state"] == "waived"
+        assert items[("CORP-WS02", "Security.evtx")]["state"] == "open"
+
+    def test_a_head_in_emphasis_waives_only_its_artifact(self, tmp_path):
+        # The prose before the head names another artifact: it stays open.
+        case = _hosts_case(tmp_path, TWO_HOSTS)
+        _trace(case, _synthesis(4, "System.evtx [CORP-WS01] was not parsed yet. **UNRESOLVABLE:** "
+                                   "Security.evtx [CORP-WS01] — the scan read every record and the rest "
+                                   "holds nothing of the day\n"
+                                   "**UNRESOLVABLE**: Security.evtx [CORP-WS02] — the scan read every "
+                                   "record and the rest holds nothing of the day"))
+        items = _states(case)
+        assert {k for k, a in items.items() if a["state"] == "waived"} == {
+            ("CORP-WS01", "Security.evtx"), ("CORP-WS02", "Security.evtx")}
 
     def test_a_folder_on_a_volume_is_waived_by_its_name(self, tmp_path):
         case = _win10_case(tmp_path, pf_files=3)
@@ -1030,6 +1162,362 @@ def test_an_image_a_read_reached_is_not_called_untouched(tmp_path, monkeypatch):
     assert not any("no file inside it was read" in ln for ln in _index_gap_lines([], [], root, tx, ""))
 
 
+# ── which host a call read: the identity reader's images and entries, the
+#    host cell's one mapping, a listing row the index holds ─────────────────
+
+LINKS = [{"label": "CORP-WS01", "kind": "disk", "path": "evidence/img01.raw"},
+         {"label": "CORP-WS02", "kind": "disk", "path": "evidence/img02.raw"}]
+SEC = "Windows/System32/winevt/Logs/Security.evtx"
+HIVE = "Users/john.roe/NTUSER.DAT"
+ENTRIES = [{"path": "Users/jane.doe/NTUSER.DAT", "name": "NTUSER.DAT", "inode": "40-128-1", "volume": 2048,
+            "size": 262_144},
+           {"path": HIVE, "name": "NTUSER.DAT", "inode": "41-128-1", "volume": 2048, "size": 524_288}]
+TWO_PROFILES = [(40, ".\\Users\\jane.doe", "NTUSER.DAT", 262_144), (41, ".\\Users\\john.roe", "NTUSER.DAT", 524_288)]
+
+
+def _indexed_case(tmp_path, monkeypatch, *, links=LINKS, aliases=None, index=True):
+    """A case with Evidence Links (the operator's alias rows as
+    parse_evidence_links writes them), two image files, an empty trace and
+    claim graph; the contents index on or off."""
+    monkeypatch.setenv("ATLAS_CONTENTS_INDEX", "1" if index else "0")
+    case = _case(tmp_path)
+    (case / ".atlas" / "evidence_links.json").write_text(json.dumps(
+        {"schema_version": "1.0", "entries": links, "aliases": aliases or {}}), encoding="utf-8")
+    for d in ("evidence", "exports"):
+        (case / d).mkdir(exist_ok=True)
+    for img in ("img01.raw", "img02.raw"):
+        (case / "evidence" / img).write_bytes(b"\0" * 512)
+    return case
+
+
+def _listing(case, fname, rows, header="EntryNumber,ParentPath,FileName,FileSize"):
+    (case / "analysis" / fname).write_text(
+        "\n".join([header] + [",".join(str(x) for x in r) for r in rows]) + "\n", encoding="utf-8")
+
+
+def _index(case, rows, image="evidence/img01.raw", host="CORP-WS01", origin="image"):
+    from core import contents_index as ci
+    from core.evidence_identity import reset_cache
+    con = ci._connect(case, create=True)
+    ci._insert_entries(con, host, image, rows, origin)
+    ci._meta_set(con, f"image:{image}", {"listed": 1, "complete": 1, "host": host, "volumes": [2048],
+                                         "readable": image})
+    con.commit()
+    con.close()
+    reset_cache()
+
+
+def _mount(case, *stems, files=()):
+    from core.mount_plan import save_mount_plan
+    images = []
+    for stem in stems:
+        fs = case / "mnt" / stem / "fs"
+        fs.mkdir(parents=True, exist_ok=True)
+        for rel, size in files:
+            f = fs / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"regf" + b"\0" * 64)
+            os.truncate(f, size)
+        images.append({"path": str(case / "evidence" / f"{stem}.raw"), "stem": stem, "status": "mounted",
+                       "mount_result": {"success": True, "mount_point": str(fs)}})
+    save_mount_plan(case, {"images": images})
+
+
+def _copy(case, rel, size):
+    f = case / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(b"regf" + b"\0" * 64)
+    os.truncate(f, size)
+    return f
+
+
+def _rows(case, name, source=None):
+    """(host, place, source kind, state) of the open, failed or waived rows
+    of ``name``; a read row is absent."""
+    from core.evidence_identity import reset_cache
+    reset_cache()
+    av._HV_MEMO.clear()
+    return sorted((i["host"], i.get("path") or i.get("lpath"), i["source"].split(":")[0], i["state"])
+                  for i in av.high_value_state(case)["items"]
+                  if i["name"] == name and (source is None or i["source"].startswith(source)))
+
+
+class TestWhichHostAResolvedReadIs:
+    """A call's host is also what the identity reader resolved for it: the
+    image behind a mount whose folder spells no host, and the entry a
+    registered copy came from. Without links a call that says nothing of
+    its host still reads every host's."""
+
+    def test_a_read_through_a_linked_mount_leaves_the_other_hosts_row_open(self, tmp_path, monkeypatch):
+        case = _indexed_case(tmp_path, monkeypatch, index=False)
+        _listing(case, "ws01_mft.csv", [(40, LOGS[0], "Security.evtx", 20_971_520)])
+        _mount(case, "img02", files=[(SEC, 20_971_520)])
+        f = case / "mnt" / "img02" / "fs" / SEC
+        _trace(case, _call(5, f"EvtxECmd -f {f} --csv {case}/analysis/sec", evidence_ref=f"/mnt/img02/fs/{SEC}"))
+        assert _rows(case, "Security.evtx") == [("CORP-WS01", SEC, "listing", "open")]
+
+    def test_without_links_a_mount_read_is_hostless_and_credits_every_row(self, tmp_path, monkeypatch):
+        case = _indexed_case(tmp_path, monkeypatch, links=[], index=False)
+        _listing(case, "ws01_mft.csv", [(40, LOGS[0], "Security.evtx", 20_971_520)])
+        _mount(case, "img02", files=[(SEC, 20_971_520)])
+        f = case / "mnt" / "img02" / "fs" / SEC
+        _trace(case, _call(5, f"EvtxECmd -f {f} --csv {case}/analysis/sec"))
+        assert _rows(case, "Security.evtx") == []
+
+    def test_a_bare_name_copy_from_one_image_reads_that_volumes_file_only(self, tmp_path, monkeypatch):
+        case = _indexed_case(tmp_path, monkeypatch, index=False)
+        _mount(case, "img01", "img02", files=[("Windows/System32/config/SYSTEM", 4_980_736)])
+        _trace(case, _call(3, "icat -o 2048 evidence/img01.raw 1234", tool="tsk_icat", evidence_ref="evidence/img01.raw",
+                           stdout_excerpt="Output written to exports/SYSTEM"),
+               _call(4, "RECmd -f exports/SYSTEM --csv analysis/sys", tool="ez_recmd_hive"))
+        assert _rows(case, "SYSTEM") == [("CORP-WS02", "mnt/img02/fs/Windows/System32/config/SYSTEM", "mount", "open")]
+
+    def test_a_parse_of_a_registered_copy_is_its_entrys_hosts(self, tmp_path, monkeypatch):
+        from core import contents_index as ci
+        case = _indexed_case(tmp_path, monkeypatch)
+        _listing(case, "corp-ws02_mft.csv", [(41, ".\\Users\\john.roe", "NTUSER.DAT", 786_432)])
+        _index(case, [ENTRIES[1]])
+        eid = ci.find(case, name="NTUSER.DAT")["rows"][0]["id"]
+        _copy(case, "exports/rec/Users/john.roe/NTUSER.DAT", 524_288)
+        ci.record_copy(case, "exports/rec/Users/john.roe/NTUSER.DAT", eid, 3, 524_288)
+        _trace(case, _call(4, "RECmd -f exports/rec/Users/john.roe/NTUSER.DAT --csv analysis/out", tool="ez_recmd_hive"))
+        assert _rows(case, "NTUSER.DAT") == [("CORP-WS02", HIVE, "listing", "open")]
+
+
+class TestAListingHostCellIsTheCasesLabel:
+    """A listing's host cell goes through the index's one mapping
+    (core.contents_index._HostMap): any name an argument may give the host
+    (an alias row), else the one label whose name forms spell it. A cell no
+    mapping names stays as written, and a mount read of its machine leaves
+    its row open: the remedy is an alias row in the brief."""
+
+    def _cell_case(self, tmp_path, monkeypatch, cell, links=LINKS, aliases=None, rows=()):
+        case = _indexed_case(tmp_path, monkeypatch, links=links, aliases=aliases, index=False)
+        _listing(case, "listing.csv", [(cell, LOGS[0], "Security.evtx", 20_971_520), *rows],
+                 header="Host,ParentPath,FileName,FileSize")
+        _mount(case, "img01", files=[(SEC, 20_971_520)])
+        f = case / "mnt" / "img01" / "fs" / SEC
+        _trace(case, _call(5, f"EvtxECmd -f {f} --csv {case}/analysis/sec", evidence_ref="/mnt/img01/fs/x"))
+        return case
+
+    def test_a_labels_short_form_is_the_label_and_read_by_its_mount(self, tmp_path, monkeypatch):
+        case = self._cell_case(tmp_path, monkeypatch, "WS01", rows=[("CORP-WS02", LOGS[0], "Security.evtx", 20_971_520)])
+        assert {v["host"] for v in av.known_artifacts(case).values()
+                if v["name"] == "Security.evtx"} == {"CORP-WS01", "CORP-WS02"}
+        assert _rows(case, "Security.evtx") == [("CORP-WS02", SEC, "listing", "open")]
+
+    def test_an_alias_cell_is_the_aliased_host(self, tmp_path, monkeypatch):
+        links = LINKS + [{"label": "WKS-A", "kind": "alias", "path": "", "alias_of": "CORP-WS01"}]
+        case = self._cell_case(tmp_path, monkeypatch, "WKS-A", links=links, aliases={"WKS-A": "CORP-WS01"},
+                               rows=[("CORP-WS02", LOGS[0], "Security.evtx", 20_971_520)])
+        assert _rows(case, "Security.evtx") == [("CORP-WS02", SEC, "listing", "open")]
+
+    def test_an_alias_settles_a_cell_two_labels_spell(self, tmp_path, monkeypatch):
+        links = [{"label": "CORP-WS01", "kind": "disk", "path": "evidence/img01.raw"},
+                 {"label": "LAB-WS01", "kind": "disk", "path": "evidence/img02.raw"},
+                 {"label": "WS01", "kind": "alias", "path": "", "alias_of": "CORP-WS01"}]
+        case = self._cell_case(tmp_path, monkeypatch, "WS01", links=links, aliases={"WS01": "CORP-WS01"})
+        assert _rows(case, "Security.evtx") == []
+
+    def test_a_cell_two_labels_spell_stays_as_written(self, tmp_path, monkeypatch):
+        links = [{"label": "CORP-WS01", "kind": "disk", "path": "evidence/img01.raw"},
+                 {"label": "LAB-WS01", "kind": "disk", "path": "evidence/img02.raw"}]
+        case = self._cell_case(tmp_path, monkeypatch, "WS01", links=links)
+        assert _rows(case, "Security.evtx") == [("WS01", SEC, "listing", "open")]
+
+    def test_a_cell_nothing_names_stays_as_written(self, tmp_path, monkeypatch):
+        case = self._cell_case(tmp_path, monkeypatch, "DESKTOP-7Q2Z")
+        assert _rows(case, "Security.evtx") == [("DESKTOP-7Q2Z", SEC, "listing", "open")]
+
+    def test_a_call_spelling_the_alias_reads_the_labels_row(self, tmp_path, monkeypatch):
+        links = LINKS + [{"label": "WKS-A", "kind": "alias", "path": "", "alias_of": "CORP-WS01"}]
+        case = _indexed_case(tmp_path, monkeypatch, links=links, aliases={"WKS-A": "CORP-WS01"}, index=False)
+        _listing(case, "listing.csv", [("WKS-A", LOGS[0], "Security.evtx", 20_971_520)],
+                 header="Host,ParentPath,FileName,FileSize")
+        rel = f"evidence/WKS-A/C/{SEC}"
+        _copy(case, rel, 20_971_520)
+        _trace(case, _call(5, f"EvtxECmd -f {rel} --csv analysis/sec", evidence_ref=rel))
+        calls, _ = av._trace_calls(case)
+        av._attribute_hosts(calls, av._case_hosts(case), case)
+        assert calls[0]["hosts"] == {"wks-a", "corp-ws01"}
+        assert _rows(case, "Security.evtx") == []
+
+    def test_a_listing_file_named_by_an_alias_is_the_labels(self, tmp_path, monkeypatch):
+        # No host column: the file name's host goes through the same mapping
+        # as a cell, so the rows meet the index's entries and the label's mount.
+        links = LINKS + [{"label": "WKS-A", "kind": "alias", "path": "", "alias_of": "CORP-WS01"}]
+        case = _indexed_case(tmp_path, monkeypatch, links=links, aliases={"WKS-A": "CORP-WS01"})
+        _listing(case, "wks-a_mft.csv", TWO_PROFILES)
+        _index(case, ENTRIES)
+        assert sorted((v["host"], v["source"].split(":")[0], v.get("index_id") is not None)
+                      for v in av.known_artifacts(case).values()
+                      if v["name"] == "NTUSER.DAT") == [("CORP-WS01", "listing", True)] * 2
+        case = _indexed_case(tmp_path / "m", monkeypatch, links=links, aliases={"WKS-A": "CORP-WS01"},
+                             index=False)
+        _listing(case, "wks-a_mft.csv", [(200, LOGS[0], "Security.evtx", 20_971_520)])
+        _mount(case, "img01", files=[(SEC, 20_971_520)])
+        f = case / "mnt" / "img01" / "fs" / SEC
+        _trace(case, _call(5, f"EvtxECmd -f {f} --csv {case}/analysis/sec", evidence_ref="/mnt/img01/fs/x"))
+        assert _rows(case, "Security.evtx") == []
+
+    def test_an_absence_claimed_on_an_alias_meets_the_labels_index_rows(self, tmp_path, monkeypatch):
+        links = LINKS + [{"label": "WKS-A", "kind": "alias", "path": "", "alias_of": "CORP-WS01"}]
+        case = _indexed_case(tmp_path, monkeypatch, links=links, aliases={"WKS-A": "CORP-WS01"})
+        _index(case, ENTRIES + [{"path": "Windows/Temp/install.log", "name": "install.log", "inode": "52-128-1",
+                                 "volume": 2048, "size": 8192}])
+        (case / ".atlas" / "claim_graph.json").write_text(json.dumps({
+            "schema_version": "1.0", "edges": [], "nodes": {"C0001": {
+                "id": "C0001", "kind": "claim", "status": "new", "host": "WKS-A",
+                "statement": "No install.log is present on WKS-A"}}}), encoding="utf-8")
+        clashes = av.contradicted_absence_claims(case)
+        assert [c["artifact"] for c in clashes] == ["install.log"]
+
+
+class TestAListingRowTheIndexHolds:
+    """A listing row and the index's entry of its image at one host and
+    inner path are one file: the row keeps its listing source (it is owed),
+    carries the entry and the larger size, and is read by the entry or by a
+    case file at its inner path on its host, never by a copy that shares
+    only its name."""
+
+    @pytest.mark.parametrize("lsize,isize", [(524_288, 786_432), (786_432, 524_288), (524_288, 524_288),
+                                             (0, 524_288)])
+    def test_the_row_keeps_its_source_with_the_entry_and_the_larger_size(self, tmp_path, monkeypatch, lsize, isize):
+        case = _indexed_case(tmp_path, monkeypatch)
+        _listing(case, "ws01_mft.csv", [(41, ".\\Users\\john.roe", "NTUSER.DAT", lsize)])
+        _index(case, [{**ENTRIES[1], "size": isize}])
+        rows = [v for v in av.known_artifacts(case).values() if v["name"] == "NTUSER.DAT"]
+        assert [(v["source"], v.get("index_id") is not None, v["size"]) for v in rows] == [
+            ("listing:ws01_mft.csv", True, max(lsize, isize))]
+
+    def test_a_directory_and_a_volume_origin_entry_give_the_row_no_entry(self, tmp_path, monkeypatch):
+        case = _indexed_case(tmp_path, monkeypatch)
+        _listing(case, "ws01_mft.csv", [(41, ".\\Users\\john.roe", "NTUSER.DAT", 524_288),
+                                        (50, ".\\Windows", "Prefetch", 0)])
+        _index(case, [{"path": "Windows/Prefetch", "name": "Prefetch", "inode": "50-144-1", "volume": 2048,
+                       "size": 0, "is_dir": 1}])
+        _index(case, [ENTRIES[1]], origin="volume")
+        listed = [v for v in av.known_artifacts(case).values() if v["source"].startswith("listing:")]
+        assert {v["name"] for v in listed} == {"NTUSER.DAT", "Prefetch"}
+        assert all(v.get("index_id") is None for v in listed)
+
+    def test_a_registered_copy_and_an_icat_read_their_own_entrys_row(self, tmp_path, monkeypatch):
+        from core import contents_index as ci
+        case = _indexed_case(tmp_path, monkeypatch)
+        _listing(case, "ws01_mft.csv", TWO_PROFILES)
+        _index(case, ENTRIES)
+        ids = {r["path"]: r["id"] for r in ci.find(case, name="NTUSER.DAT")["rows"]}
+        _copy(case, "exports/NTUSER.DAT", 524_288)
+        ci.record_copy(case, "exports/NTUSER.DAT", ids[HIVE], 3, 524_288)
+        parse = _call(4, "RECmd -f exports/NTUSER.DAT --csv analysis/out", tool="ez_recmd_hive")
+        _trace(case, parse)
+        assert _rows(case, "NTUSER.DAT") == [("CORP-WS01", "Users/jane.doe/NTUSER.DAT", "listing", "open")]
+        _trace(case, parse, _call(6, "icat -o 2048 evidence/img01.raw 40", tool="tsk_icat",
+                                  evidence_ref="evidence/img01.raw"))
+        assert _rows(case, "NTUSER.DAT") == []
+
+    def test_a_copy_nobody_registered_reads_neither_row(self, tmp_path, monkeypatch):
+        case = _indexed_case(tmp_path, monkeypatch)
+        _listing(case, "ws01_mft.csv", TWO_PROFILES)
+        _index(case, ENTRIES)
+        _trace(case, _call(4, "RECmd -f exports/NTUSER.DAT --csv analysis/out", tool="ez_recmd_hive"))
+        assert [r[3] for r in _rows(case, "NTUSER.DAT", source="listing:")] == ["open", "open"]
+
+    def _triage_case(self, tmp_path, monkeypatch, folder="triage01", label="CORP-WS01"):
+        """CORP-WS01's indexed image and listing beside a triage tree of
+        ``label`` holding john's hive at the row's inner path."""
+        links = [{"label": "CORP-WS01", "kind": "disk", "path": "evidence/img01.raw"},
+                 {"label": label, "kind": "triage", "path": f"evidence/{folder}"}]
+        case = _indexed_case(tmp_path, monkeypatch, links=links)
+        rel = f"evidence/{folder}/C/{HIVE}"
+        _copy(case, rel, 524_288)
+        _listing(case, "corp-ws01_mft.csv", TWO_PROFILES)
+        _index(case, ENTRIES)
+        return case, rel
+
+    def test_the_triage_copy_at_the_inner_path_reads_the_row(self, tmp_path, monkeypatch):
+        case, rel = self._triage_case(tmp_path, monkeypatch)
+        _trace(case, _call(4, f"RECmd -f {rel} --csv analysis/out", tool="ez_recmd_hive", evidence_ref=rel))
+        assert _rows(case, "NTUSER.DAT", source="listing:") == [
+            ("CORP-WS01", "Users/jane.doe/NTUSER.DAT", "listing", "open")]
+
+    def test_a_failed_parse_of_the_triage_copy_settles_the_row_as_failed(self, tmp_path, monkeypatch):
+        case, rel = self._triage_case(tmp_path, monkeypatch)
+        _trace(case, {**_call(4, f"RECmd -f {rel} --csv analysis/out", tool="ez_recmd_hive", evidence_ref=rel),
+                      "success": False, "exit_code": 1, "stderr": "the hive is dirty"})
+        john = next(i for i in av.high_value_state(case)["items"] if i.get("lpath") == HIVE)
+        assert (john["state"], john["call_id"], john["reason"]) == ("failed", 4, "the hive is dirty")
+
+    def test_a_page_of_the_triage_copy_is_a_read_in_part(self, tmp_path, monkeypatch):
+        case, rel = self._triage_case(tmp_path, monkeypatch)
+        _trace(case, {**_call(7, f"strings_read_text -f {rel}", tool="strings_read_text", evidence_ref=rel),
+                      "scan": {"done": 100, "total": 5000, "from": [0, 0], "to": [1, 100], "end": False}})
+        john = next(i for i in av.high_value_state(case)["items"] if i.get("lpath") == HIVE)
+        assert john["state"] == "open" and john["read_in_part"]["call_id"] == 7
+
+    def test_another_hosts_triage_tree_at_the_same_inner_path_does_not(self, tmp_path, monkeypatch):
+        case, rel = self._triage_case(tmp_path, monkeypatch, folder="triage02", label="CORP-WS02")
+        _trace(case, _call(4, f"RECmd -f {rel} --csv analysis/out", tool="ez_recmd_hive", evidence_ref=rel))
+        assert ("CORP-WS01", HIVE, "listing", "open") in _rows(case, "NTUSER.DAT")
+
+    def test_a_read_through_the_other_hosts_mount_leaves_the_row_open(self, tmp_path, monkeypatch):
+        case = _indexed_case(tmp_path, monkeypatch)
+        for n in ("01", "02"):
+            _listing(case, f"corp-ws{n}_mft.csv", [(200, LOGS[0], "Security.evtx", 20_971_520)])
+            _index(case, [{"path": SEC, "name": "Security.evtx", "inode": "200-128-1", "volume": 2048,
+                           "size": 20_971_520}], image=f"evidence/img{n}.raw", host=f"CORP-WS{n}")
+        _mount(case, "img02", files=[(SEC, 20_971_520)])
+        f = case / "mnt" / "img02" / "fs" / SEC
+        _trace(case, _call(5, f"EvtxECmd -f {f} --csv {case}/analysis/sec"))
+        assert _rows(case, "Security.evtx") == [("CORP-WS01", SEC, "listing", "open")]
+
+    def test_rows_of_the_entry_in_a_joined_table_are_parsed_and_still_owed(self, tmp_path, monkeypatch):
+        from core import contents_index as ci
+        from core.investigation_obligations import _artifact_value_obligations
+        case = _indexed_case(tmp_path, monkeypatch)
+        _listing(case, "corp-ws01_mft.csv", [(200, LOGS[0], "Security.evtx", 20_971_520)])
+        _index(case, [{"path": SEC, "name": "Security.evtx", "inode": "200-128-1", "volume": 2048,
+                       "size": 20_971_520},
+                      {"path": "Windows/System32/config/SYSTEM", "name": "SYSTEM", "inode": "90-128-1",
+                       "volume": 2048, "size": 4_980_736}])
+        con = ci._connect(case)
+        eid = con.execute("SELECT id FROM entries WHERE name = 'Security.evtx'").fetchone()[0]
+        con.execute("INSERT INTO sources (export, host, source_path, entry_id, rows, first, last, kinds, channels) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)", ("analysis/sec.csv", "CORP-WS01", SEC, eid, 10, "", "", "{}", "{}"))
+        con.commit()
+        con.close()
+        row = next(i for i in av.high_value_state(case)["items"] if i["name"] == "Security.evtx")
+        assert (row["state"], row["parsed_into"], row["source"]) == ("open", "analysis/sec.csv", "listing:corp-ws01_mft.csv")
+        assert not any("Security.evtx" in ln and "no read was attempted" in ln for ln in av.gap_lines(case))
+        duty = [o for o in _artifact_value_obligations(case) if o["id"] == "high_value_artifacts_examined"]
+        assert len(duty) == 1 and not duty[0]["met"]
+        assert "Security.evtx" in duty[0]["detail"] and "SYSTEM" not in duty[0]["detail"]
+
+    def test_a_read_by_the_entry_counts_its_host_as_read_inside_the_image(self, tmp_path, monkeypatch):
+        from core import contents_index as ci
+        from core.artifact_value import _GAP_T, _index_gap_lines
+        case = _indexed_case(tmp_path, monkeypatch)
+        _listing(case, "ws01_mft.csv", [(41, ".\\Users\\john.roe", "NTUSER.DAT", 524_288)])
+        _index(case, [{**ENTRIES[1], "size": 786_432}])
+        eid = ci.find(case, name="NTUSER.DAT")["rows"][0]["id"]
+        _copy(case, "exports/NTUSER.DAT", 786_432)
+        ci.record_copy(case, "exports/NTUSER.DAT", eid, 3, 786_432)
+        _trace(case, _call(4, "RECmd -f exports/NTUSER.DAT --csv analysis/out", tool="ez_recmd_hive"))
+        state = av.high_value_state(case)
+        assert (state["read"], state["read_hosts"]) == (1, ["CORP-WS01"])
+        assert not any("no file inside it was read" in ln
+                       for ln in _index_gap_lines([], state["read_hosts"], case, _GAP_T["en"], ""))
+
+    def test_a_read_of_the_triage_copy_alone_leaves_the_image_untouched(self, tmp_path, monkeypatch):
+        from core.artifact_value import _GAP_T, _index_gap_lines
+        case, rel = self._triage_case(tmp_path, monkeypatch)
+        _trace(case, _call(4, f"RECmd -f {rel} --csv analysis/out", tool="ez_recmd_hive", evidence_ref=rel))
+        state = av.high_value_state(case)
+        assert state["read_hosts"] == []
+        assert any("no file inside it was read" in ln
+                   for ln in _index_gap_lines([], state["read_hosts"], case, _GAP_T["en"], ""))
+
+
 def test_the_srum_class_is_the_store_in_its_own_folder_not_a_binary_named_like_it():
     """The usage store and its logs sit in the service's folder; a library or
     a service binary with "srum" in its name holds no usage data and must
@@ -1041,3 +1529,95 @@ def test_the_srum_class_is_the_store_in_its_own_folder_not_a_binary_named_like_i
     assert av.artifact_score("SRUDB.dat", 4096)[1] == srum
     for binary in ("Windows/System32/srumsvc.dll", "Windows/System32/srumapi.dll", "srumsvc.dll"):
         assert av.artifact_score(binary, 4096)[1] != srum, binary
+
+
+# ── Defender's quarantine: entries read as their Quarantine folder ─────────
+
+QUARANTINE = "ProgramData/Microsoft/Windows Defender/Quarantine"
+Q_ENTRIES = ("{80001234-0000-0000-ABCD-0123456789AB}", "{80005678-0000-0000-0123-456789ABCDEF}")
+
+
+def _quarantine_case(tmp_path, calls=()):
+    """A mounted volume holding a Defender quarantine with two entries and
+    a GUID-named file that is none; ``calls``: (tool, arguments) of the trace."""
+    from core.mount_plan import save_mount_plan
+    case = _case(tmp_path)
+    fs = case / "mnt" / "host" / "fs"
+    entries = fs / QUARANTINE / "Entries"
+    entries.mkdir(parents=True)
+    for name in Q_ENTRIES:
+        (entries / name).write_bytes(b"\xd3\x45" * 200)
+    (entries / "{3f2b8c1e-9a4d-4e7b-8c2f-1a2b3c4d5e6f}").write_bytes(b"\x00" * 400)
+    (case / "evidence").mkdir(exist_ok=True)
+    (case / "evidence" / "host.E01").write_bytes(b"EVF" * 16)
+    save_mount_plan(case, {"images": [{
+        "path": str(case / "evidence" / "host.E01"), "stem": "host", "status": "mounted",
+        "mount_result": {"success": True, "mount_point": str(fs)}}]})
+    (case / "analysis" / "CASE_trace.json").write_text(json.dumps([
+        {"type": "tool_call", "call_id": n, "cmd": f"<py>:{tool}", "mcp_tool": tool, "success": True,
+         "args": json.dumps(args)} for n, (tool, args) in enumerate(calls, start=1)]), encoding="utf-8")
+    return case
+
+
+class TestDefenderQuarantineIsOneFolderToRead:
+    def test_an_entry_scores_by_its_name_shape_and_folds_into_the_quarantine_folder(self):
+        assert av.artifact_score(Q_ENTRIES[0])[0] == 72 and "quarantine" in av.artifact_score(Q_ENTRIES[0])[1]
+        assert av.artifact_score(Q_ENTRIES[0].lower(), 4096)[0] == 72
+        # A GUID of another shape, or the shape inside a longer name, is no entry.
+        assert av.artifact_score("{3f2b8c1e-9a4d-4e7b-8c2f-1a2b3c4d5e6f}")[0] == 0
+        assert av.artifact_score(Q_ENTRIES[0] + ".bak")[0] == 0
+        unit = av._family_unit({"name": Q_ENTRIES[0], "host": "CORP-WS01", "key": "k",
+                                "path": f"mnt/host/fs/{QUARANTINE}/Entries/{Q_ENTRIES[0]}"})
+        assert unit["name"] == "Quarantine" and unit["path"] == f"mnt/host/fs/{QUARANTINE}"
+        assert unit["kind"] == "directory" and unit["score_as"] == Q_ENTRIES[0]
+        # An entry-shaped name kept in a folder of another name is read on its own.
+        assert av._family_unit({"name": Q_ENTRIES[0], "path": f"mnt/host/fs/Users/jane.doe/{Q_ENTRIES[0]}"}) is None
+
+    def test_the_volume_owes_the_folder_once_with_its_entries_counted(self, tmp_path):
+        owed = [a for a in av.unexamined_high_value(_quarantine_case(tmp_path), limit=50) if a["name"] == "Quarantine"]
+        assert len(owed) == 1 and owed[0]["kind"] == "directory" and owed[0]["size"] == 2
+        assert owed[0]["score"] == 72 and owed[0]["path"] == f"mnt/host/fs/{QUARANTINE}"
+
+    @pytest.mark.parametrize("given", [QUARANTINE, QUARANTINE + "/Entries", f"{QUARANTINE}/Entries/{Q_ENTRIES[1]}"])
+    def test_a_read_of_the_folder_its_entries_folder_or_one_entry_credits_it(self, tmp_path, given):
+        case = _quarantine_case(tmp_path, calls=[
+            ("misc_defender_quarantine", {"quarantine_path": f"mnt/host/fs/{given}"})])
+        assert "Quarantine" not in {a["name"] for a in av.unexamined_high_value(case, limit=50)}
+
+    def test_a_listing_of_the_folder_does_not_credit_it(self, tmp_path):
+        case = _quarantine_case(tmp_path, calls=[
+            ("misc_list_evidence_dir", {"directory": f"mnt/host/fs/{QUARANTINE}/Entries"})])
+        assert "Quarantine" in {a["name"] for a in av.unexamined_high_value(case, limit=50)}
+
+
+class TestThumbnailCachesAndTheSearchIndex:
+    EXPLORER = "Users/jane.doe/AppData/Local/Microsoft/Windows/Explorer"
+
+    def test_the_stores_score(self):
+        assert av.artifact_score("Windows.db")[0] == 68
+        assert av.artifact_score("thumbcache_idx.db")[0] == 66
+        assert av.artifact_score("thumbcache_wide_alternate.db")[0] == 66
+        assert av.artifact_score("Windows-gather.db")[0] == 0          # not read: its layout is not known here
+        assert av.artifact_score("Thumbs.db")[0] == 0
+
+    def test_a_cache_folds_into_the_explorer_folder_and_scores_as_its_member(self):
+        unit = av._family_unit({"name": "thumbcache_idx.db", "host": "CORP-WS01", "key": "k",
+                                "path": f"mnt/host/fs/{self.EXPLORER}/thumbcache_idx.db"})
+        assert unit["name"] == "Explorer" and unit["kind"] == "directory"
+        assert unit["path"] == f"mnt/host/fs/{self.EXPLORER}"
+        assert av.artifact_score(unit["score_as"])[0] == 66
+        assert av._family_unit({"name": "thumbcache_256.db",
+                                "path": "mnt/host/fs/Users/jane.doe/thumbcache_256.db"}) is None
+
+    def test_the_volume_knows_the_explorer_folder_and_the_index_by_path(self, tmp_path):
+        case = _win10_case(tmp_path)
+        fs = case / "mnt" / "host" / "fs"
+        explorer = fs / self.EXPLORER
+        explorer.mkdir(parents=True)
+        (explorer / "thumbcache_256.db").write_bytes(b"CMMM" + b"\x00" * 64)
+        index = fs / "ProgramData" / "Microsoft" / "Search" / "Data" / "Applications" / "Windows"
+        index.mkdir(parents=True)
+        (index / "Windows.db").write_bytes(b"SQLite format 3\x00" + b"\x00" * 100)
+        known = av.known_artifacts(case)
+        assert _by_name(known, "windows.db")["path"].endswith("Applications/Windows/Windows.db")
+        assert _by_name(known, "explorer")["kind"] == "directory"

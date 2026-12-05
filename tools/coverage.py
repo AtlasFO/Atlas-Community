@@ -11,11 +11,14 @@ accuracy artifact.
 """
 from __future__ import annotations
 import re
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import output_safe
+# The stated kinds as a parameter type: fastmcp resolves this module's
+# string annotations from its globals when the tool registers.
+from core.evidence_leave import StatedKind
 
-mcp = FastMCP("coverage")
+mcp = ToolServer("coverage")
 
 _TID_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b")
 
@@ -252,7 +255,13 @@ def ledger_status() -> dict:
     to decide what to probe next. This is the EVIDENCE ledger — for the
     MITRE/TTP checklist use coverage.coverage_report.
 
-    Returns: {success, stats, unseen, units, ready_for_degraded_exit}.
+    Returns: {success, stats, unseen, units, ready_for_degraded_exit}, and
+    while there are any: classes_without_reason (the content classes with
+    neither a read nor a reason, counted per host) and classes_not_read
+    (per host, the cheap and medium classes a host-wide question waits on,
+    each with what stands and its first files to read; a host's rows past
+    what one result shows end in "+<n> more", the hosts past it are
+    counted in classes_not_read_rest).
     """
     case_dir = _ledger_case_dir()
     if not case_dir:
@@ -292,6 +301,23 @@ def ledger_status() -> dict:
     except Exception:  # noqa: BLE001
         pass
     try:
+        # The cheap and medium classes that carry no depth, per host: what
+        # keeps a host-wide question partial (core.evidence_depth.not_read),
+        # within what a result shows whole (fit_rows): three files of each
+        # while every row fits, else one; the rows past the room counted.
+        from core.evidence_depth import fit_rows, not_read, text_room
+        room = text_room()
+        rows = not_read(case_dir, ledger=ledger) if ledger.get("classes") is not None else {}
+        shown, hosts, classes = fit_rows(rows, room)
+        if shown != rows:
+            shown, hosts, classes = fit_rows(not_read(case_dir, ledger=ledger, named=1), room)
+        if shown:
+            out["classes_not_read"] = shown
+        if hosts:
+            out["classes_not_read_rest"] = f"+{hosts} host{'' if hosts == 1 else 's'} ({classes} classes)"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         from core.coverage_ledger import extracted_outputs
         extracted = {o["path"]: {k: f"{n} of {m} read"
                                  + (f", left: {o['left'][k]['kind']}" if k in (o.get("left") or {}) else "")
@@ -306,8 +332,12 @@ def ledger_status() -> dict:
         # Listed and read apart: a listing identifies a container, a read
         # of a file inside it (or a plugin over memory) reads it.
         raw = [u for u in (ledger.get("units") or {}).values() if isinstance(u, dict) and u.get("kind") != "derived"]
-        out["read"] = sorted(str(u.get("path")) for u in raw if u.get("read_by"))
+        out["read"] = sorted(str(u.get("path")) for u in raw if u.get("read_by") and "scanned" not in u["read_by"])
         out["listed_only"] = sorted(str(u.get("path")) for u in raw if u.get("listed_by") and not u.get("read_by"))
+        # A page or a cut of the file read it in part (evidence_items.read_mark).
+        part = sorted(str(u.get("path")) for u in raw if "scanned" in (u.get("read_by") or {}))
+        if part:
+            out["read_in_part"] = part
     return out
 
 
@@ -322,7 +352,7 @@ def _disposition_tool_on() -> bool:
 if _disposition_tool_on():
     @mcp.tool()
     @output_safe
-    def set_evidence_disposition(unit: str, state: str, reason: str, reason_kind: str = "",
+    def set_evidence_disposition(unit: str, state: str, reason: str, reason_kind: StatedKind | None,
                                  proof: list[str] | None = None, hosts: list[str] | None = None) -> dict:
         """
         Record what was decided about one evidence item, one content class,
@@ -332,22 +362,33 @@ if _disposition_tool_on():
         unit: an item's path, a class id, or a class label as the open-work
             list prints it (the head before the dash, for example "event log
             channel"): a label leaves that class on every host that holds it,
-            or on hosts= only, and the answer says per host left or refused.
+            or on hosts= only, and the answer says per host left or refused;
+            or an extracted output's folder as the open-work list prints it
+            (every open class of it) or "<folder> (<class>)" (one class),
+            left only as unlikely_to_help by a read of that output or its
+            source whose rows show a file of the class, that file named in
+            the reason (for an extracted class one file shown is enough).
         state: relevant (to be read) or left; read and partial follow from
             the reads themselves.
-        reason_kind (for left): unlikely_to_help (the reason is an observation
-            from a read on the same host that makes the class unlikely to
-            help, for example what the host's security log shows in the
-            window; proof cites that read; a question being answered is
-            never the reason, and every value the reason names must show
-            in the read's rows), outside_window (its data ends before the incident's earliest
+        reason_kind: for left, unlikely_to_help (the reason is an observation
+            from a read of the class's own files that makes the class
+            unlikely to help; for a class of an evidence item, proof cites
+            reads that reach every file of it (each file, or one reader of
+            its format pointed at a folder holding them), and a read of
+            some of its files never leaves it; for an extracted class one
+            file, as under unit; a question
+            being answered is never the reason, and every value the reason
+            names must show in the read's rows; a judge reads whether the
+            reason states what the class's own files hold or lack, and one
+            read proves at most 3 classes), outside_window (its data ends before the incident's earliest
             stated start), other_scope (its host is in no finding or work
             item and shares no account with one that is), duplicate_of
             (proof: the other item's path), unreadable (proof: two failed
-            calls of readers that take its format), unrelated_content (no reader parses any of its classes). A leave
-            is refused while a current attacker entity shows in its listing
+            calls of readers that take its format), unrelated_content (no reader parses any of its classes); null for
+            relevant. A leave is refused while a current attacker entity shows in its listing
             or its own exports (unreadable is left, the hit noted for a
-            person).
+            person). A refused leave lists the kinds that hold for the unit
+            and the read each other kind takes.
         reason: why, in words (at least 20 characters; "not needed" or
             "n/a" alone is refused; one reason fits one label).
         proof: call numbers (5, or "call 5"), or for duplicate_of the other
@@ -358,8 +399,8 @@ if _disposition_tool_on():
         if not case_dir:
             return {"success": False, "error": "no active case (start_execution_log first)"}
         from core.evidence_leave import set_disposition
-        return set_disposition(case_dir, unit, state, reason_kind, reason, list(proof or []),
-                               hosts=[str(h) for h in (hosts or []) if str(h).strip()] or None)
+        return set_disposition(case_dir, unit, state, reason_kind or "", reason, list(proof or []),
+                               hosts=[str(h) for h in (hosts or []) if str(h).strip()] or None, explain=True)
 
 
 @mcp.tool()

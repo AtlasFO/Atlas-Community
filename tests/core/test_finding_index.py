@@ -100,17 +100,20 @@ def test_nodes_for_report_includes_f_ids(tmp_path: Path):
 
 
 def test_nodes_for_report_host_scope_is_the_recorded_host_only(tmp_path: Path):
-    """A host report carries the beliefs recorded against that host —
-    not estate-wide ones, and not another host's because its statement
-    happens to mention this one."""
+    """A host report carries the beliefs recorded against that host,
+    whatever their scope: not an estate-wide one recorded with no host,
+    and not another host's because its statement happens to mention this
+    one."""
     case = _case(tmp_path)
     add_claim(case, "RDP logon to DC02 as user01", confidence="CONFIRMED", host="DC02")
     add_claim(case, "Ransomware spread from DC02 across the estate",
               confidence="LIKELY", host="DC02", scope="estate")
+    add_claim(case, "The same ransom note was left across the estate, DC02 included",
+              confidence="LIKELY", scope="estate")
     add_claim(case, "WS01 received a share from DC02", confidence="LIKELY", host="WS01")
     hosts = [(n.get("host"), n.get("scope"))
              for n in nodes_for_report(case, scope="host", host="dc02")]
-    assert hosts == [("DC02", "host")]
+    assert hosts == [("DC02", "host"), ("DC02", "estate")]
 
 
 def test_a_promoted_claim_is_shown_once_under_its_conclusion(tmp_path: Path, monkeypatch):

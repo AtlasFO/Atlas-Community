@@ -7,12 +7,16 @@ may only lead to a web or mail address or a place in the document, and the
 page must run nothing and load nothing. Ordinary report Markdown renders as
 the stock parser renders it. All content below is invented.
 """
+import html
+import logging
+import random
 import re
 import sys
 from html.parser import HTMLParser
 
 import pytest
 
+from agent import report
 from agent.report import render_html
 
 markdown = pytest.importorskip("markdown")
@@ -217,3 +221,117 @@ class TestOrdinaryReports:
         page = render_html("<script>alert(1)</script>")
         assert "<pre>&lt;script&gt;alert(1)&lt;/script&gt;</pre>" in page
         assert "Content-Security-Policy" in page
+
+
+def _spanning(md: str) -> str:
+    """The same parser with a comment as one pattern that spans to its end:
+    the reference for what a comment is and what is left of the text."""
+    from markdown.inlinepatterns import InlineProcessor
+
+    class Spanning(InlineProcessor):
+        def handleMatch(self, m, data):
+            return "", m.start(0), m.end(0)
+
+    md_parser = report._parser(markdown)
+    md_parser.inlinePatterns.deregister("html_comment")
+    md_parser.inlinePatterns.register(
+        Spanning(r"(?s)<!--.*?-->", md_parser), "html_comment", 89)
+    return md_parser.convert(md)
+
+
+# Pieces a comment can meet in a report: its own marks, code, emphasis,
+# links, a table, a list, a quote, a fence, the writers' anchor, escapes.
+_PIECES = ["<!--", "-->", "`", "x", " ", "\n", "*", "_", "[a](b)", "[", "](",
+           ")", "<!-->", "--", "!", "<", ">", "\n\n", "- ",
+           "| a | b |\n|---|---|\n", "    ", "**", "\\", "&amp;",
+           '<a id="f-1"></a>', "```\n", "> "]
+
+
+class TestComments:
+    """A comment is found from its opener with one search for its end."""
+
+    def test_an_opener_with_no_end_stays_text_and_closed_ones_are_dropped(self):
+        assert _body("a <!-- gone --> b <!-- kept c\n") \
+            == "<p>a  b &lt;!-- kept c</p>"
+        assert _body("<!-- open\n\nnext <!-- x --> para\n") \
+            == "<p>&lt;!-- open</p>\n<p>next  para</p>"
+        assert _body("x <!-- a\nb --> y\n") == "<p>x  y</p>"
+        assert _body("<!-->\n") == "<p>&lt;!--&gt;</p>"
+
+    def test_random_texts_render_as_with_the_spanning_pattern(self):
+        rnd = random.Random(7)
+        with_opener = 0
+        for _ in range(300):
+            md = "".join(rnd.choice(_PIECES) for _ in range(rnd.randint(1, 40)))
+            with_opener += "<!--" in md
+            assert report._parser(markdown).convert(md) == _spanning(md), md
+        assert with_opener > 100
+
+    def test_openers_with_no_end_are_asked_about_once(self):
+        """The answer for an opener with no end sends the inline loop to the
+        end of the text, so a paragraph of such openers costs one search,
+        not one scan of the rest of the block for each of them."""
+        parser = report._parser(markdown)
+        comment = parser.inlinePatterns["html_comment"]
+        data = "a <!-- b <!-- c"
+        opener = comment.getCompiledRegExp().search(data)
+        assert opener.group(0) == "<!--"
+        assert comment.handleMatch(opener, data) == (None, 2, len(data))
+        asked = []
+        handle = comment.handleMatch
+        comment.handleMatch = lambda m, text: asked.append(m.start(0)) or handle(m, text)
+        md = "text " + "<!-- a " * 2000 + "\n"
+        assert parser.convert(md) == "<p>" + html.escape(md[:-1], quote=False) + "</p>"
+        assert len(asked) == 1
+
+
+def _nested_list(levels: int) -> str:
+    return "\n".join(" " * (4 * i) + f"- item {i}" for i in range(levels)) + "\n"
+
+
+class TestAReportTheParserCannotTake:
+    """The export never fails on what the text contains: the page carries
+    the Markdown text, escaped, under a note saying so."""
+
+    @pytest.fixture
+    def failing(self, monkeypatch):
+        def install(exc: Exception) -> None:
+            class Parser:
+                def convert(self, text):
+                    raise exc
+            monkeypatch.setattr(report, "_parser", lambda module: Parser())
+        return install
+
+    def test_the_page_is_the_escaped_text_under_a_note(self, failing, caplog):
+        failing(ValueError("bad block"))
+        md = "# CASE-A\n\n<script>alert(1)</script> on CORP-DC01\n"
+        with caplog.at_level(logging.WARNING, logger="agent.report"):
+            page = render_html(md, title="CASE-A report")
+        assert f"<p>{report._PLAIN_NOTE}</p>" in page
+        assert f"<pre>{html.escape(md)}</pre>" in page
+        assert "<script" not in page
+        assert "Content-Security-Policy" in page and "<title>CASE-A report</title>" in page
+        [record] = caplog.records
+        assert record.levelname == "WARNING"
+        assert "CASE-A report" in record.getMessage()
+        assert "ValueError: bad block" in record.getMessage()
+        assert record.exc_info, "an unexpected failure keeps its stack"
+
+    def test_a_recursion_failure_is_logged_without_its_stack(self, failing, caplog):
+        failing(RecursionError("maximum recursion depth exceeded"))
+        with caplog.at_level(logging.WARNING, logger="agent.report"):
+            page = render_html("- a\n")
+        assert report._PLAIN_NOTE in page
+        [record] = caplog.records
+        assert "RecursionError: maximum recursion depth exceeded" in record.getMessage()
+        assert not record.exc_info
+
+    def test_lists_nested_past_the_parsers_recursion_still_export(self, caplog):
+        md = _nested_list(300)
+        with caplog.at_level(logging.WARNING, logger="agent.report"):
+            page = render_html(md, title="CASE-A report")
+        assert report._PLAIN_NOTE in page
+        assert f"<pre>{html.escape(md)}</pre>" in page
+        assert "Content-Security-Policy" in page
+        [record] = caplog.records
+        assert "RecursionError" in record.getMessage() and not record.exc_info

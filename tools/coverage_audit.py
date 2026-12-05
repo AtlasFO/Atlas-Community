@@ -213,12 +213,18 @@ def evidence_coverage() -> dict:
             except (TypeError, ValueError):
                 continue
 
+    # A call's result record is its second entry: the call counts once, and
+    # a finding that rests on the record rests on the call.
+    from core.execution_log import is_result_record
+    for e in entries:
+        if is_result_record(e) and e.get("call_id") in rested_on:
+            rested_on.update(int(c) for c in e.get("input_call_ids") or [] if str(c).isdigit())
     produced = [
         e for e in entries
         if e.get("type") == "tool_call"
         and e.get("success")
         and (e.get("stdout_excerpt") or e.get("stdout_file"))
-        and not _plumbing_call(e)
+        and not _plumbing_call(e) and not is_result_record(e)
     ]
     unaccounted = [e for e in produced if e.get("call_id") not in rested_on]
 

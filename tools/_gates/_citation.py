@@ -17,6 +17,14 @@ _HASH = re.compile(r"\b[0-9a-fA-F]{32,64}\b")
 _TID = re.compile(r"\bT\d{4}(?:\.\d{3})?\b")
 # Absolute unix path with >= 2 segments (avoids matching a lone "/tmp").
 _UNIX_PATH = re.compile(r"/[A-Za-z0-9._\-]+(?:/[A-Za-z0-9._\-]+)+")
+# A slash-joined run of bare words ("time/src/dst/action", "fields:time/src")
+# matches _UNIX_PATH from its second word on. Such a match is no path claim:
+# a bare word run led by the text's start, a space or ( " ' ` , ; : stands
+# right before it, and its last segment has no file-name extension. Limit: an
+# extensionless file named without a leading slash ("root/.ssh/authorized_keys")
+# is dropped too; the absolute form stays a claim.
+_BARE_LEAD = re.compile(r"(?:^|[\s(\"'`,;:])[A-Za-z0-9_\-]+$")
+_FILE_EXT = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 # Windows path or registry key.
 # Do NOT allow whitespace inside the path match — otherwise
 # ``D:\foo\bar.txt and D`` is extracted as one claim (a citation storm in
@@ -57,46 +65,112 @@ def extract_claims(finding: str) -> list[tuple[str, str]]:
         add("registry_key", _trim_sentence_dots(m))
     for m in _WIN_PATH.findall(text):
         add("path", _trim_sentence_dots(m.strip()))
-    for m in _UNIX_PATH.findall(text):
-        add("path", _trim_sentence_dots(m))
+    for m in _UNIX_PATH.finditer(text):
+        if _BARE_LEAD.search(text[:m.start()]) and not _FILE_EXT.search(m.group(0).rstrip(".")):
+            continue
+        add("path", _trim_sentence_dots(m.group(0)))
     return claims
 
 
-_CONTROL = re.compile(r"[\x00-\x1f]")
-
-
 def value_forms(value: str) -> list[str]:
-    """The forms a value takes in evidence text, lowered: as written; JSON-
-    escaped (as json.dumps writes it, with and without ensure_ascii: a
-    backslash doubled, a quote escaped, a non-ASCII letter as \\uXXXX); and,
-    for a value the model copied in escaped form, unescaped, only when that
-    gives no control character (a raw Windows path's \\t or \\n must not
-    become a tab or a line break that meets a tab-separated text). Built from
-    the value as written, lowered after. The other escape handling sits on
-    the haystack side and is separate: quoted_text_grounding (decodes \\" \\\\
-    \\n), the incident map's row mapping and frontier quote reading (\\\\
-    only), core.indicators._unescaped (\\" and \\\\); the known-issues
-    list names them."""
-    import json
-    forms = [value]
-    for ascii_ in (False, True):
-        escaped = json.dumps(value, ensure_ascii=ascii_)[1:-1]
-        if escaped not in forms:
-            forms.append(escaped)
-    if "\\" in value:
-        try:
-            plain = json.loads('"' + value.replace('"', '\\"') + '"')
-        except ValueError:
-            plain = None
-        if isinstance(plain, str) and plain not in forms and not _CONTROL.search(plain):
-            forms.append(plain)
-    return list(dict.fromkeys(f.lower() for f in forms))
+    """The forms a value takes in evidence text (core.json_text.forms:
+    as written, JSON-escaped, and for a value the model copied escaped
+    unescaped without making a control character), lowered. The evidence
+    is never decoded. The escape handling still outside core.json_text,
+    each with its own grammar or canon: core.entities._names_norm (a token
+    canon on both sides), core.entities' value regex (a backslash as either
+    separator), the pivot ledger's search-text reading in core.ioc_pivots,
+    core.intel_readers' STIX pattern (\\'), and citation_support's halving
+    of the finding text."""
+    from core.json_text import forms
+    return list(dict.fromkeys(f.lower() for f in forms(value)))
+
+
+_DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
+# What may stand before a path in a row: text start, whitespace, a quote,
+# "=", ":", a bracket, a list or table separator, a ">" prompt.
+_PATH_START = frozenset(" \t\r\n\"'`=:([,|>")
+
+
+def _path_forms(value: str) -> tuple[list[str], list[str]]:
+    """For a drive path: the forms with the other separator, which the
+    drive anchors (held anywhere), and the drive-less forms (held only at a
+    path start, _anchored), each with its escape forms (value_forms). A
+    path of one component after the drive has no drive-less form: a bare
+    file name is no path."""
+    if not _DRIVE_PATH.match(value or ""):
+        return [], []
+    rest = [c for c in re.split(r"[\\/]+", value[3:]) if c]
+    anywhere = [f for sep in ("\\", "/") for f in value_forms(value[:2] + sep + sep.join(rest))]
+    anchored = [] if len(rest) < 2 else [f for sep in ("\\", "/") for f in value_forms(sep.join(rest))]
+    return list(dict.fromkeys(anywhere)), list(dict.fromkeys(anchored))
+
+
+def _at_start(text: str, i: int) -> bool:
+    if i <= 0:
+        return True
+    c = text[i - 1]
+    if c == ":":
+        # A drive letter and its colon are never a start: "d:\temp\x.exe"
+        # holds no drive-less "temp\x.exe" of another volume.
+        return not (i >= 2 and text[i - 2].isalpha() and (i == 2 or not (text[i - 3].isalnum() or text[i - 3] == "_")))
+    return c in _PATH_START
+
+
+def _anchored(text: str, i: int) -> bool:
+    """A drive-less form at ``i`` starts a path: at a start, or after one
+    separator (escaped or not) that itself stands at a start."""
+    if _at_start(text, i):
+        return True
+    return any(text[max(0, i - len(sep)):i] == sep and _at_start(text, i - len(sep)) for sep in ("\\\\", "\\", "/"))
+
+
+def held_span(value: str, text_lower: str) -> tuple[int, int] | None:
+    """Where the value occurs in an already lowered text, in a form it takes
+    there (value_forms; a drive path also with the other separator, or
+    without its drive at a path start), or None. Ceiling: a drive-less form
+    holds another volume's path with the same tail; a mount-prefixed path
+    (<mount>/fs/Windows/...) is not followed."""
+    text = text_lower or ""
+    for f in value_forms(value):
+        pos = text.find(f) if f else -1
+        if pos >= 0:
+            return pos, pos + len(f)
+    anywhere, anchored = _path_forms(value)
+    for f in anywhere:
+        pos = text.find(f.lower()) if f else -1
+        if pos >= 0:
+            return pos, pos + len(f)
+    for f in anchored:
+        f = f.lower()
+        pos = text.find(f) if f else -1
+        while pos >= 0:
+            if _anchored(text, pos):
+                return pos, pos + len(f)
+            pos = text.find(f, pos + 1)
+    return None
 
 
 def held_form(value: str, text_lower: str) -> str:
-    """The form (value_forms) in which the value occurs in an already
-    lowered text, "" when none does."""
-    return next((f for f in value_forms(value) if f and f in text_lower), "")
+    """The form in which the value occurs in an already lowered text
+    (held_span), "" when none does."""
+    span = held_span(value, text_lower)
+    return text_lower[span[0]:span[1]] if span else ""
+
+
+def held_spans(value: str, text_lower: str) -> list[int]:
+    """Where every occurrence of the value starts in an already lowered
+    text, in any form held_span reads; a form found inside another form's
+    occurrence is that occurrence."""
+    text = text_lower or ""
+    anywhere, anchored = _path_forms(value)
+    out = set()
+    for f in [*value_forms(value), *(a.lower() for a in anywhere)]:
+        if f:
+            out |= {m.start() for m in re.finditer(re.escape(f), text)}
+    for f in anchored:
+        out |= {m.start() for m in re.finditer(re.escape(f.lower()), text) if _anchored(text, m.start())}
+    return sorted(p for p in out if not any(q < p < q + len(value) for q in out))
 
 
 def deterministic_cite_check(finding: str, supporting_evidence: str) -> dict:

@@ -126,12 +126,14 @@ _CAPABILITIES: list[dict] = [
         "id": "windows_usage_databases",
         "phases": ["Collect", "Analyze"],
         "evidence": ["disk", "file"],
-        "purpose": "Read the ESE databases Windows keeps usage in: SRUM (per-application network bytes, CPU and energy over about 30 days), Server User Access Logging (who used which server role from where, day by day), WebCache (legacy IE/Edge history), Windows.edb (search index) and any other .edb/.dat ESE store.",
+        "purpose": "Read the databases Windows keeps usage in: SRUM (per-application network bytes, CPU and energy over about 30 days), Server User Access Logging (who used which server role from where, day by day), WebCache (legacy IE/Edge history) and any other .edb/.dat ESE store; the search index (the ESE Windows.edb through ese.esedb_export, the SQLite Windows.db of Windows 11 through winsearch.index_export: indexed files with their paths, times and content summaries); and Explorer's thumbnail caches (thumbcache_*.db, Thumbs.db: pictures of files since deleted or moved, mapped to their paths through the search index by thumbcache.extract).",
         "tools": [
             "ez.srumecmd",
             "ez.sumecmd",
             "ese.esedb_info",
             "ese.esedb_export",
+            "winsearch.index_export",
+            "thumbcache.extract",
         ],
     },
     {
@@ -155,9 +157,11 @@ _CAPABILITIES: list[dict] = [
         "id": "tabular_export_analysis",
         "phases": ["Triage", "Collect", "Analyze"],
         "evidence": ["logs", "siem_export", "disk"],
-        "purpose": "Query SIEM/EDR/cloud exports shipped as xlsx, csv/tsv, or "
-                   "jsonl: schema discovery, filtered queries, group-by "
-                   "pivots, IOC regex sweeps.",
+        # The plan shows a tool with the first 100 characters of this line
+        # (core.question_plan.reading_tools): what the tools read comes first.
+        "purpose": "Query SIEM/EDR/cloud exports (xlsx, csv/tsv, jsonl) and "
+                   "SQLite databases: schema discovery, filtered queries, "
+                   "group-by pivots, IOC regex sweeps.",
         "tools": [
             "table.table_schema",
             "table.table_query",
@@ -200,6 +204,7 @@ _CAPABILITIES: list[dict] = [
             "misc.capa_analyze",
             "misc.pe_scanner",
             "misc.densityscout_scan",
+            "misc.defender_quarantine",
         ],
     },
     {
@@ -245,13 +250,14 @@ _CAPABILITIES: list[dict] = [
         "id": "archive_extraction",
         "phases": ["Triage", "Collect"],
         "evidence": ["file"],
-        "purpose": "Extract zip/tar/gz/7z/rar evidence archives — KAPE/triage collection bundles, zipped log exports, packed malware samples — before analysis. Zip Slip and zip-bomb guarded on the zip/tar/gz path.",
+        "purpose": "Extract zip/tar/gz/7z/rar evidence archives — KAPE/triage collection bundles, zipped log exports, packed malware samples — before analysis, and the other containers 7-Zip opens (cab, msi, chm, wim, cpio, rpm, deb, xar, lzh, arj, iso, single bz2/xz/lzma/Z streams). List an archive's members, sizes and encryption without writing anything before extracting it. Zip Slip and zip-bomb guarded on the zip/tar/gz path.",
         "tools": [
             "archive.zip_extract",
             "archive.tar_extract",
             "archive.gzip_extract",
             "archive.archive_extract_7z",
             "archive.archive_extract_rar",
+            "archive.archive_list_7z",
         ],
     },
     {
@@ -487,10 +493,9 @@ def annotate_directives_with_manifest(directives: dict) -> dict:
     return out
 
 
-# Always surface these in the DAIR/reason prompt even when a capability's
-# tool list is truncated — close-out must not disappear from the director's
-# vocabulary (write_projected past the 8-tool cut once produced a "not in
-# manifest" hallucination).
+# The close-out line of the prompt manifest: the tools that end a run. Three
+# of them (export_execution_log, ledger_status, mark_blocked) belong to no
+# capability, so this line is the only place the prompt names them.
 _CLOSEOUT_TOOLS_ALWAYS = (
     "misc.write_projected_final_report",
     "misc.write_final_report",
@@ -503,8 +508,11 @@ _CLOSEOUT_TOOLS_ALWAYS = (
 )
 
 
-def format_tool_manifest_for_prompt(max_tools_per_capability: int = 8) -> str:
-    """Compact text block for model system prompts."""
+def format_tool_manifest_for_prompt() -> str:
+    """Text block for model system prompts: every tool of every capability,
+    each with its availability mark. Never cut by position: every checker
+    (allowed_tool_names, reading_tools, the readers registry) accepts the
+    whole table, so the prompt names the whole table."""
     caps = _active_capabilities()
     try:
         _gone = unavailable_tools()
@@ -518,14 +526,8 @@ def format_tool_manifest_for_prompt(max_tools_per_capability: int = 8) -> str:
         "- Close-out (always available): " + ", ".join(_CLOSEOUT_TOOLS_ALWAYS),
     ]
     for cap in caps:
-        tools = list(cap["tools"][:max_tools_per_capability])
-        # Pin close-out tools that belong to this capability even past the cut.
-        for t in cap["tools"][max_tools_per_capability:]:
-            if t in _CLOSEOUT_TOOLS_ALWAYS and t not in tools:
-                tools.append(t)
-        if len(cap["tools"]) > max_tools_per_capability:
-            tools = tools + ["..."]
-        shown = [f"{t} (not installed)" if t in _gone else t for t in tools]
+        shown = [t if t not in _gone else f"{t} (not configured)" if _gone[t].startswith("no ")
+                 else f"{t} (not installed)" for t in cap["tools"]]
         lines.append(
             f"- {cap['id']} | phases={','.join(cap['phases'])} | "
             f"evidence={','.join(cap['evidence'])} | tools={', '.join(shown)}"
@@ -562,6 +564,7 @@ EXTERNAL_BINARIES: dict[str, tuple[str, ...]] = {
     "ese.esedb_export": ("esedbexport",),
     "ese.esedb_info": ("esedbinfo",),
     "evt.evt_export": ("evtexport",),
+    "thumbcache.extract": ("vinetto",),
     "velo": ("velociraptor",),
     "misc.pdfid_scan": ("pdfid.py|pdfid",),
     "misc.pdf_parser_analyze": ("pdf-parser.py|pdf-parser",),
@@ -592,6 +595,11 @@ EXTERNAL_BINARIES: dict[str, tuple[str, ...]] = {
     "misc.pff_export": ("pffexport",),
     "misc.readpst_extract": ("readpst",),
     "archive.archive_extract_rar": ("unrar",),
+    # The batch image extract's worker runs 7z too, for an entry the
+    # contents index listed with it (a UDF volume's); icat serves the rest,
+    # so the job itself needs no 7z.
+    "archive.archive_extract_7z": ("7z|7za",),
+    "archive.archive_list_7z": ("7z|7za",),
     "misc.chainsaw_hunt": ("chainsaw",),
     "misc.mft_rule_hunt": ("chainsaw",),
     "misc.analyzemft_parse": ("analyzemft",),
@@ -613,6 +621,7 @@ EXTERNAL_BINARIES: dict[str, tuple[str, ...]] = {
 EXTERNAL_MODULES: dict[str, tuple[str, ...]] = {
     "yara": ("yara",),
     "misc.pe_scanner": ("pefile",),
+    "misc.defender_quarantine": ("Crypto",),      # pycryptodome: RC4 with the format's 256-byte key
     # python-evtx: read in process (core.evtx_reader) — its console scripts
     # are broken in the distribution, so the module is the dependency.
     "misc.evtx_dump": ("Evtx",),
@@ -622,13 +631,30 @@ EXTERNAL_MODULES: dict[str, tuple[str, ...]] = {
 }
 # Namespaces whose program lives in a managed home rather than on PATH:
 # the wrapper module's own resolver decides (module, function, description).
-AVAILABILITY_PROBES: dict[str, tuple[str, str, str]] = {
+# A fourth element is the operator's route to a missing configuration (an
+# API key): core.tool_health shows it, the model never reads it.
+_KEY_ROUTE = ".env or Settings -> Enrichment keys"
+AVAILABILITY_PROBES: dict[str, tuple[str, ...]] = {
     "hayabusa": ("tools.hayabusa", "_binary", "hayabusa release under ~/.local/share/atlas/hayabusa"),
     # The vision role, resolved by the same function the tool uses, so the
     # mark and the tool agree; a "no ..." description is shown as it is.
     "images": ("tools.images", "_configured",
                "no vision model configured (set VISION_BACKEND to a registered provider whose model takes "
                "images, and VISION_MODEL for the id)"),
+    # The keyed look-ups, probed by the variables each one reads
+    # (tools.enrichment.KEY_VARS): without its key a look-up answers "not
+    # configured", so it is marked rather than offered.
+    **{tool: ("tools.enrichment", "_vt_configured", "no VIRUSTOTAL_API_KEY configured", _KEY_ROUTE)
+       for tool in ("enrich.vt_lookup_hash", "enrich.vt_lookup_ip", "enrich.vt_lookup_domain",
+                    "enrich.vt_lookup_url")},
+    **{tool: ("tools.enrichment", "_urlscan_configured", "no URLSCAN_API_KEY configured", _KEY_ROUTE)
+       for tool in ("enrich.urlscan_search", "enrich.urlscan_submit_scan", "enrich.urlscan_fetch_result")},
+    **{tool: ("tools.enrichment", "_otx_configured", "no OTX_API_KEY configured", _KEY_ROUTE)
+       for tool in ("enrich.otx_lookup", "enrich.passive_dns")},
+    "enrich.abuseipdb_check": ("tools.enrichment", "_abuseipdb_configured", "no ABUSEIPDB_API_KEY configured",
+                               _KEY_ROUTE),
+    "enrich.misp_lookup": ("tools.enrichment", "_misp_configured", "no MISP_URL and MISP_API_KEY configured",
+                           _KEY_ROUTE),
 }
 
 
@@ -636,7 +662,8 @@ def missing_probed() -> list[tuple[str, str]]:
     """``(namespace_or_tool, what)`` for every probed install that is absent."""
     import importlib
     out = []
-    for key, (module, func, what) in AVAILABILITY_PROBES.items():
+    for key, spec in AVAILABILITY_PROBES.items():
+        module, func, what = spec[:3]
         try:
             found = getattr(importlib.import_module(module), func)()
         except Exception:  # noqa: BLE001
@@ -688,7 +715,76 @@ def unavailable_tools() -> dict[str, str]:
     if case_dir:
         for tool in consent_withheld(None, case_dir):
             out.setdefault(tool, "withheld for this case: its consent row in the brief is off")
+    # A reader whose own call in this run said the host cannot run it
+    # (cannot_run_tools) is unavailable for the rest of the run, manifest
+    # tool or not.
+    for tool, fact in cannot_run_tools().items():
+        out.setdefault(tool, f"cannot run on this host: {fact}")
     return out
+
+
+# The failure class of a reader whose program says it cannot run on this
+# host: a fact about the host and none about the input
+# (core.coverage_ledger._HOST_FAULTS), set by the wrapper, the one place that
+# knows which program printed what.
+CANNOT_RUN = "reader_cannot_run"
+_READ_NOTHING = "; it read nothing, so this says nothing about the input"
+
+
+def cannot_run_result(result: dict, tool: str, fact: str, hint: str = "") -> dict:
+    """The one verdict of a reader whose program said it cannot run on this
+    host (a platform refusal, a native library that does not load, a data
+    set the install lacks): success False under CANNOT_RUN, the class
+    cannot_run_tools learns the mark from. ``fact`` is the program's own
+    word; ``hint`` names what reads the input here."""
+    result["success"] = False
+    result["failure_class"] = CANNOT_RUN
+    result["error"] = f"{tool} cannot run on this host: {fact}{_READ_NOTHING}"
+    if hint:
+        result["hint"] = hint
+    return result
+
+
+def cannot_run_tools() -> dict[str, str]:
+    """``{dotted tool: the fact}`` for the tools whose own call in this
+    run's trace ended under CANNOT_RUN. Learned per run: a fresh start
+    tries each reader once more (an install may have changed), a resumed
+    run keeps what its trace holds. Only the deliberate class teaches a
+    mark: a "program missing" refusal can be one method of a tool whose
+    other methods work.
+    One pass over the trace's tool calls per availability
+    question (memoise on the trace index version when a profile shows it),
+    and the run's system prompt and the manifests built at import
+    (tools/dair.py, tools/reasoning.py) keep the marks of the start: the
+    per-turn surfaces (reader lists, gate texts, the plan check, the parse
+    lane) read this. A host record across runs when the first call of each
+    run matters."""
+    try:
+        from core.execution_log import log
+        calls = log.index().by_type.get("tool_call") or []
+    except Exception:  # noqa: BLE001 - no trace: nothing learned
+        return {}
+    out: dict[str, str] = {}
+    for e in calls:
+        if e.get("failure_class") != CANNOT_RUN:
+            continue
+        cmd = str(e.get("cmd") or "")
+        name = str(e.get("mcp_tool") or "")
+        if not name and cmd.startswith("<py>:"):
+            name = (cmd[len("<py>:"):].split() or [""])[0]
+        if name:
+            fact = str(e.get("stderr") or "").split(_READ_NOTHING)[0].split(" cannot run on this host: ", 1)[-1]
+            out.setdefault(_dotted(name), fact.strip()[:200] or "its own call said so")
+    return out
+
+
+def runnable(readers: list[str], gone: set[str] | None = None) -> list[str]:
+    """``readers`` less the ones this host cannot run (is_installed: a
+    missing program or module, a withheld reader, a reader whose own call
+    said so), order kept, one availability pass per call. What a text that
+    tells the model which reader to call names."""
+    gone = _not_installed() if gone is None else gone
+    return [r for r in readers if is_installed(r, gone)]
 
 
 def missing_binaries() -> list[tuple[str, str]]:
@@ -697,9 +793,10 @@ def missing_binaries() -> list[tuple[str, str]]:
     Resolved through ``core.paths.tool_program`` — the same lookup the
     wrappers use. Asking PATH here while a wrapper hardcoded
     ``/usr/local/bin/<name>`` let the manifest and the tool disagree about
-    what exists.
+    what exists. A Python program that resolves and dies on an import
+    (``core.paths.program_fault``) is not installed either.
     """
-    from core.paths import tool_program
+    from core.paths import program_fault, tool_program
     out: list[tuple[str, str]] = []
     for ns, bins in EXTERNAL_BINARIES.items():
         for spec in bins:
@@ -708,7 +805,11 @@ def missing_binaries() -> list[tuple[str, str]]:
             # pdfid.py then pdfid). Marking such a tool unavailable because
             # the preferred name is absent hides a tool that works.
             alternatives = [a for a in str(spec).split("|") if a]
-            if any(tool_program(a) for a in alternatives):
+            # The first name that resolves is the one a Python pair's wrapper
+            # runs (pdfid.py then pdfid), so it is the one that has to start.
+            # A compiled pair (die|diec) is never started.
+            path = next((p for p in map(tool_program, alternatives) if p), None)
+            if path and not program_fault(path):
                 continue
             out.append((ns, " or ".join(alternatives)))
     return out
@@ -1028,7 +1129,7 @@ def withheld_tools(case_dir, tools: list[tuple] | None = None) -> set[str]:
     except Exception:  # noqa: BLE001
         pass
     try:
-        out |= {f"ns:{k}" for k, what in missing_probed() if str(what).startswith("no ")}
+        out |= {k if "." in k else f"ns:{k}" for k, what in missing_probed() if str(what).startswith("no ")}
     except Exception:  # noqa: BLE001
         pass
     return out
@@ -1085,10 +1186,44 @@ def text_readers(tools: list[tuple] | None = None) -> list[str]:
     generic text tools. Kept out of readers_by_format, whose block tells
     the analyst that a text search does not parse a format; a text file
     has nothing else to parse it."""
-    from core.work_order import is_reading_tool
     tools = tools if tools is not None else registered_tool_schemas()
-    return list(_memo("text", tools, lambda: list(dict.fromkeys(
-        _dotted(e[0]) for e in tools if is_generic_text_tool(e[0]) and is_reading_tool(e[0])))))
+    return list(_memo("text", tools, lambda: _text_readers(tools)))
+
+
+def _text_readers(tools: list[tuple]) -> list[str]:
+    from core.work_order import is_reading_tool
+    return list(dict.fromkeys(_dotted(e[0]) for e in tools if is_generic_text_tool(e[0]) and is_reading_tool(e[0])))
+
+
+def reader_registry_digest(tools: list[tuple] | None = None) -> str:
+    """One digest of everything a no_reader verdict reads (core.evidence_leave
+    .unit_readers): the reader table (readers_by_format), the input-name
+    declarations (input_name_declarations), the text readers (text_readers),
+    the extension table (tools.media_types.EXTENSIONS), the text formats
+    (core.artifact_value.TEXT_FORMATS) and the Atlas version, which stands
+    for the code that resolves a name against those tables: a release that
+    changes the resolver alone still has every stored verdict judged once.
+    Built from the raw tables, so a patched public function changes no
+    digest; once per registry (_memo). "" when the registry is empty or
+    cannot be read: no registry, no verdict, and a caller never skips or
+    re-judges on ""."""
+    import hashlib
+    import json
+    try:
+        tools = tools if tools is not None else registered_tool_schemas()
+        if not tools:
+            return ""
+
+        def build() -> str:
+            from core.artifact_value import TEXT_FORMATS
+            from core.plugins import ATLAS_VERSION
+            from tools.media_types import EXTENSIONS
+            parts = [_readers_by_format(tools), _input_name_declarations(tools), _text_readers(tools),
+                     sorted(EXTENSIONS.items()), sorted(TEXT_FORMATS), ATLAS_VERSION]
+            return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        return str(_memo("digest", tools, build))
+    except Exception:  # noqa: BLE001 - an unreadable registry is no registry
+        return ""
 
 
 MEMORY_FORMAT = "memory image"
@@ -1160,6 +1295,111 @@ def registered_tool_schemas() -> list[tuple[str, dict]]:
         except Exception:  # noqa: BLE001 - no registry, no block
             return []
     return _REGISTERED
+
+
+def tool_declares(tool: str, key: str) -> bool:
+    """Whether ``tool`` (any spelling) registered meta ``key`` as true (a
+    capability its registration states, such as ``digests_input`` or
+    ``writes_output``); False when the registry is not readable."""
+    try:
+        from core.coverage_ledger import listed_tool_name
+        want = listed_tool_name(tool)
+        return any(listed_tool_name(e[0]) == want and len(e) > 3 and isinstance(e[3], dict) and e[3].get(key)
+                   for e in registered_tool_schemas())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# No tool takes a folder alone today; a "folder" shape is added with one.
+INPUT_SHAPES = ("file", "either")
+# A folder-named input parameter: the naming convention _readers_by_format
+# already reads as "(folder)" (wiring, not analysis).
+_FOLDER_PARAM_RE = re.compile(r"^(?!output)(?:[a-z0-9_]+_dir|directory|dir_path|mount_root)$")
+
+
+def input_param(schema: dict | None) -> str:
+    """The parameter an item's target fills: the first parameter of the
+    schema that names the case's material (core.paths.CASE_MATERIAL_PARAM_NAMES,
+    an evidence or container input, never a rule text, a pattern or an
+    output; the schema's order, so a tool's main input comes before an
+    optional one), else the first required parameter, else the first, never
+    an ``output*`` one; "" when there is none."""
+    from core.paths import CASE_MATERIAL_PARAM_NAMES
+    props = list((schema or {}).get("properties") or {})
+    required = [p for p in (schema or {}).get("required") or [] if p in props]
+    return next((p for p in props if p in CASE_MATERIAL_PARAM_NAMES), "") or next(
+        (p for p in required + [p for p in props if p not in required] if not p.startswith("output")), "")
+
+
+def _registered(tool: str) -> tuple | None:
+    """The registry entry of ``tool`` (any spelling), None when unknown;
+    raises when the registry is not readable."""
+    from core.coverage_ledger import listed_tool_name
+    tools = registered_tool_schemas()
+    table = _memo("by_listed", tools, lambda: {listed_tool_name(e[0]): e for e in tools})
+    return table.get(listed_tool_name(tool))
+
+
+def input_shape(tool: str) -> str:
+    """The shape of input ``tool`` (any spelling) takes: its registration's
+    meta ``input_shape`` ("file": one file, its body refuses a folder;
+    "either": a file or a folder), else "either" for a tool whose input parameter is
+    folder-named (a file is not refused on a name alone), else "" (no
+    verdict, also when the registry is not readable)."""
+    try:
+        entry = _registered(tool)
+    except Exception:  # noqa: BLE001
+        return ""
+    return _entry_shape(entry) if entry else ""
+
+
+def _entry_shape(entry: tuple) -> str:
+    """input_shape of one registry entry."""
+    meta = entry[3] if len(entry) > 3 and isinstance(entry[3], dict) else {}
+    declared = str(meta.get("input_shape") or "")
+    if declared in INPUT_SHAPES:
+        return declared
+    return "either" if _FOLDER_PARAM_RE.match(input_param(entry[1])) else ""
+
+
+def reads_folder(entry: tuple | None) -> bool:
+    """Whether one call of a registry entry's tool on a folder reads the
+    files of its format there: it takes a folder (input_shape "either")
+    and shows what it reads, never a tool that declares ``rewrites_input``
+    (its output is its input written anew for another reader, as replayed
+    hives are: it takes a folder and shows no content of it). The one test
+    behind a one-call parse (core.evidence_depth.reader_takes_many) and a
+    folder's reader (folder_reader)."""
+    if not entry:
+        return False
+    meta = entry[3] if len(entry) > 3 and isinstance(entry[3], dict) else {}
+    return _entry_shape(entry) == "either" and not meta.get("rewrites_input")
+
+
+def tool_input_param(tool: str) -> str:
+    """input_param of ``tool``'s (any spelling) registered schema; "" when
+    the registry is not readable or does not know it."""
+    try:
+        entry = _registered(tool)
+    except Exception:  # noqa: BLE001
+        return ""
+    return input_param(entry[1]) if entry else ""
+
+
+def folder_reader(tool: str) -> str:
+    """A runnable reader of ``tool``'s input format (readers_by_format)
+    that reads a folder (reads_folder); "" when none."""
+    try:
+        from core.coverage_ledger import listed_tool_name
+        want = listed_tool_name(tool)
+        for readers in readers_by_format(registered_tool_schemas()).values():
+            if any(listed_tool_name(r) == want for r in readers):
+                for r in runnable(readers):
+                    if listed_tool_name(r) != want and reads_folder(_registered(r)):
+                        return r
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
 
 
 def readers_by_format_on() -> bool:
@@ -1267,23 +1507,51 @@ def readers_for_input(path: str, tools: list[tuple] | None = None,
     def installed(readers: list[str]) -> list[str]:
         return [r for r in readers if is_installed(r, gone)]
     heads = [(label, *_format_names(label)) for label in table if not is_media_label(label)]
-    for label, head, _names in heads:
-        if " " not in head and ext and ext == head and installed(table[label]):
-            return label, installed(table[label])
-    by_name = [(label, head) for label, head, names in heads
-               if " " not in head and (base in names or base == head or parent == head)]
     # A reader that declares the input's name (meta["input_names"]) is a
     # by-name candidate under its label, before the gloss names.
-    named = set(readers_by_input_name(base, input_name_declarations(tools)))
+    decl = input_name_declarations(tools)
+    named = set(readers_by_input_name(base, decl))
+    for label, head, _names in heads:
+        if " " not in head and ext and ext == head and installed(table[label]):
+            found = installed(table[label])
+            own = installed([r for r, _pats in decl if r in named]) if named else []
+            if own and all(r not in named and any(r == d for d, _p in decl) for r in found):
+                # One extension label names readers of different stores
+                # (the .db label: a SQLite and an ESE reader), each with
+                # its own names. A file whose name another reader declares
+                # (a thumbnail cache, the search index) is that reader's,
+                # whether or not the contents index classes it: the rule of
+                # the class route (core.evidence_leave.readers_for_name).
+                return next((lb for lb, *_r in heads if set(own) & set(table[lb])), base), own
+            return label, found
+    by_name = [(label, head) for label, head, names in heads
+               if " " not in head and (base in names or base == head or parent == head)]
     if named:
         by_name = [(label, head) for label, head, _names in heads
                    if named & set(table[label])] + [c for c in by_name if not (named & set(table[c[0]]))]
-    if by_name:
+    if by_name or named:
         cls = (index_class or _index_class)(p)
         if cls:
-            for label, _head in by_name:
-                if installed(table[label]):
-                    return label, installed(table[label])
+            # One parameter name labels readers of different stores (a
+            # database parameter: a SQLite reader and an ESE reader). Under
+            # a label reached by a declared name, a reader that declares
+            # names but not this one is no reader of it, the rule of the
+            # class route (core.evidence_leave.readers_for_name).
+            declaring = {r for r, _pats in decl} if named else set()
+            answers = [(label, installed([r for r in table[label] if r in named or r not in declaring]))
+                       for label, _head in by_name]
+            for label, found in answers:
+                if found and (not named or named & set(found)):
+                    return label, found
+            # No label's answer holds an installed declarer of the name:
+            # the installed declarers themselves, whatever their label (a
+            # reader that declares the name and no format parameter).
+            own = installed([r for r, _pats in decl if r in named])
+            if own:
+                return (by_name[0][0] if by_name else base), own
+            for label, found in answers:
+                if found:
+                    return label, found
     from tools.media_types import content_type, name_type
     # By content when the file is here (a carved file named by its carver,
     # a renamed payload), by name always (a handle, an inner path). Every

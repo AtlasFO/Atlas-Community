@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -371,9 +372,19 @@ def _merge_prior_images(
         if k in by_key:
             # Preserve durable access progress on the scanned entry.
             cur = by_key[k]
+            # The custody record stays while the image's files are the ones
+            # it was taken from (by stat; a record without that is not
+            # carried); whether it also spares a preflight is decided
+            # apart (_preflight_stands).
+            pre = old.get("hash_preflight")
+            if (isinstance(pre, dict) and pre.get("segments_stat") and cur.get("path")
+                    and not cur.get("hash_preflight")
+                    and pre["segments_stat"] == _segments_stat(str(cur["path"]))):
+                cur["hash_preflight"] = pre
             for field in (
                 "status", "origin", "source", "mount_result",
                 "opened_tool", "opened_at", "access_error", "container",
+                "repair_served",
             ):
                 if old.get(field) and not cur.get(field):
                     cur[field] = old[field]
@@ -443,6 +454,32 @@ def invalidate_missing_media(
     return {"success": True, "changed": changed, "images": kept}
 
 
+def image_row(root: str | os.PathLike, images: list, image_path: str | os.PathLike, *,
+              by_name: bool = True) -> Optional[int]:
+    """Index in ``images`` of the entry ``image_path`` names: the entry at
+    that path (a relative path is the case's, else the working
+    directory's), else at the same file behind a link, else (``by_name``)
+    the one entry with that file name, for a path a tool spelled another
+    way. A file name several entries share (one image name in every host's
+    folder is a usual layout) names none of them."""
+    def forms(p: Any) -> set[str]:
+        p = os.path.expanduser(str(p))
+        return {os.path.abspath(os.path.join(root, p)), os.path.abspath(p)}
+    want = forms(image_path)
+    rows = [(i, forms(img["path"])) for i, img in enumerate(images)
+            if isinstance(img, dict) and img.get("path")]
+    hit = [i for i, f in rows if f & want]
+    if not hit:
+        real = {os.path.realpath(p) for p in want}
+        hit = [i for i, f in rows if {os.path.realpath(p) for p in f} & real]
+    if hit:
+        return hit[0]
+    name = os.path.basename(str(image_path))
+    named = [i for i, img in enumerate(images)
+             if isinstance(img, dict) and os.path.basename(str(img.get("path") or "")) == name]
+    return named[0] if by_name and name and len(named) == 1 else None
+
+
 @_plan_writer
 def mark_image_opened(
     case_dir: str | os.PathLike,
@@ -451,32 +488,24 @@ def mark_image_opened(
     tool: str = "tsk.fsstat",
     persist: bool = True,
 ) -> dict[str, Any]:
-    """Record successful disk open (TSK / mount) on the access plan."""
+    """Record successful disk open (TSK / mount) on the access plan, on
+    the entry the path names (image_row)."""
     root = Path(case_dir).resolve()
     plan = load_mount_plan(root)
     images = list(plan.get("images") or [])
-    target = os.path.abspath(os.path.expanduser(str(image_path)))
-    base = os.path.basename(target)
-    updated = False
-    for i, img in enumerate(images):
-        ip = str(img.get("path") or "")
-        try:
-            ip_abs = os.path.abspath(os.path.expanduser(ip)) if ip else ""
-        except Exception:
-            ip_abs = ip
-        if ip_abs == target or os.path.basename(ip) == base:
-            images[i] = {
-                **img,
-                "status": "opened",
-                "opened_tool": tool,
-                "opened_at": _utcnow(),
-            }
-            updated = True
-            break
-    if not updated:
+    target = os.path.abspath(os.path.join(root, os.path.expanduser(str(image_path))))
+    i = image_row(root, images, image_path)
+    if i is not None:
+        images[i] = {
+            **images[i],
+            "status": "opened",
+            "opened_tool": tool,
+            "opened_at": _utcnow(),
+        }
+    else:
         # Register a minimal opened entry so access stage is durable.
         p = Path(target)
-        entry = _classify_image(p if p.exists() else Path(base))
+        entry = _classify_image(p if p.exists() else Path(p.name))
         entry["path"] = target
         entry["status"] = "opened"
         entry["opened_tool"] = tool
@@ -498,30 +527,42 @@ def mark_image_access_failed(
     tool: str = "",
     persist: bool = True,
 ) -> dict[str, Any]:
-    """Record a failed open/mount attempt on the access plan."""
+    """Record a failed open/mount attempt on the access plan, on the entry
+    the path names (image_row); a path that names none records nothing."""
     root = Path(case_dir).resolve()
     plan = load_mount_plan(root)
     images = list(plan.get("images") or [])
-    target = os.path.abspath(os.path.expanduser(str(image_path)))
-    base = os.path.basename(target)
-    for i, img in enumerate(images):
-        ip = str(img.get("path") or "")
-        try:
-            ip_abs = os.path.abspath(os.path.expanduser(ip)) if ip else ""
-        except Exception:
-            ip_abs = ip
-        if ip_abs == target or os.path.basename(ip) == base:
-            images[i] = {
-                **img,
-                "status": "access_failed",
-                "access_error": (error or "")[:400],
-                "opened_tool": tool or img.get("opened_tool"),
-                "opened_at": _utcnow(),
-            }
-            break
+    i = image_row(root, images, image_path)
+    if i is not None:
+        images[i] = {
+            **images[i],
+            "status": "access_failed",
+            "access_error": (error or "")[:400],
+            "opened_tool": tool or images[i].get("opened_tool"),
+            "opened_at": _utcnow(),
+        }
     plan["images"] = images
     if persist:
         save_mount_plan(root, plan)
+    return plan
+
+
+@_plan_writer
+def drop_image(case_dir: str | os.PathLike, image_path: str | os.PathLike, *,
+               persist: bool = True) -> dict[str, Any]:
+    """Remove a file's entry from the access plan: the file is not disk
+    media (a memory tool read it, core.evidence_profile.settle_kind), so
+    neither its open nor the access_failed a disk tool's failed open wrote
+    is owed any more. Only the entry of that path, never a basename match."""
+    root = Path(case_dir).resolve()
+    plan = load_mount_plan(root)
+    target = os.path.abspath(os.path.expanduser(str(image_path)))
+    images = [img for img in (plan.get("images") or [])
+              if not (isinstance(img, dict) and img.get("path") and _image_key(img) == target)]
+    if len(images) != len(plan.get("images") or []):
+        plan["images"] = images
+        if persist:
+            save_mount_plan(root, plan)
     return plan
 
 
@@ -693,10 +734,68 @@ def mounted_volumes(case_dir: str | os.PathLike) -> list[dict[str, Any]]:
     return out
 
 
-def _preflight_hash_before_mount(path: str) -> dict[str, Any]:
-    """Custody fingerprint before auto-mount (sampled OK for large images)."""
+def _segments_stat(path: str) -> str:
+    """The identity of an image's files as they are now, from stat alone: a
+    digest over the sorted (name, device, inode, size, mtime_ns, ctime_ns)
+    of the first segment and its segments (core.paths.image_set; the file
+    alone for a single image). "" when a file cannot be statted, which
+    matches no record."""
     try:
-        from tools.hashing import verify_evidence_hash
+        from core.paths import image_set
+        p = os.path.abspath(os.path.expanduser(path))
+        rows = []
+        for f in image_set(p):
+            s = os.stat(f)
+            rows.append((os.path.basename(f), s.st_dev, s.st_ino, s.st_size,
+                         s.st_mtime_ns, s.st_ctime_ns))
+    except (OSError, ValueError, TypeError):
+        return ""
+    return hashlib.sha256(json.dumps(sorted(rows)).encode()).hexdigest()
+
+
+def _preflight_stands(record: Any, path: str) -> bool:
+    """Whether the custody record an entry carries spares the image a new
+    preflight: it is of these files (``segments_stat``) and a success with
+    no acquisition error (a missing ewfverify or no verdict is asked again;
+    an image that stores no digest is a fact of the file and stands). The
+    size cap is read only for a record the cap shaped: a sampled record and
+    a stored digest ewfverify skipped must be made under the cap in force,
+    and a sampled record no longer stands once the hash cache holds full
+    digests for the file (an intake with --full-hash took them). A full
+    digest and an ewfverify verdict do not depend on the cap. Any other
+    record is replaced by the preflight."""
+    from tools.hashing import NO_ACQUISITION_DIGEST
+    if not (isinstance(record, dict) and record.get("success") and record.get("segments_stat")
+            and record.get("acquisition_error") in (None, "", NO_ACQUISITION_DIGEST)):
+        return False
+    if record["segments_stat"] != _segments_stat(path):
+        return False
+    from core.paths import FULL_HASH_MAX_GB
+    cap_shaped = bool(record.get("deferred") or (
+        record.get("acquisition_hashes") and record.get("acquisition_verified") is None))
+    if cap_shaped and record.get("cap_gb") != FULL_HASH_MAX_GB:
+        return False
+    if record.get("deferred"):
+        from tools.hashing import cached_hashes
+        return cached_hashes(path) is None
+    return True
+
+
+def _preflight_hash_before_mount(path: str) -> dict[str, Any]:
+    """Custody fingerprint before auto-mount (sampled OK for large images).
+
+    Beside the digest the record keeps which files it is of
+    (``segments_stat``, taken before the read), the size cap it was made
+    under (``cap_gb``), whether the hash cache served it (``cache_hit``),
+    when the read that made it began (``hashed_at``: the evidence catalog's
+    intake read for a digest that read seeded; None for a cache entry that
+    predates the stamp) and when ewfverify gave its verdict
+    (``verified_at``). None of it enters a tool result."""
+    try:
+        from core.paths import FULL_HASH_MAX_GB
+        from tools.hashing import cached_hashes, verify_evidence_hash
+        identity = _segments_stat(path)
+        started = _utcnow()
         result = verify_evidence_hash(path)
         out = {
             "success": bool(result.get("success")),
@@ -704,11 +803,20 @@ def _preflight_hash_before_mount(path: str) -> dict[str, Any]:
             "deferred": result.get("deferred"),
             "md5": result.get("md5") or result.get("sampled_sha256"),
             "error": result.get("error") or result.get("stderr"),
+            "cache_hit": result.get("cache_hit"),
+            "segments_stat": identity,
+            "cap_gb": FULL_HASH_MAX_GB,
         }
         # The image's own integrity statement, when it carries one.
-        for key in ("acquisition_hashes", "acquisition_verified", "media_size_bytes"):
+        for key in ("acquisition_hashes", "acquisition_verified", "media_size_bytes",
+                    "acquisition_error"):
             if result.get(key) is not None:
                 out[key] = result[key]
+        if out["success"]:
+            entry = cached_hashes(path, sampled=bool(result.get("deferred"))) or {}
+            out["hashed_at"] = entry.get("hashed_at") or (None if result.get("cache_hit") else started)
+        if result.get("acquisition_verified") is not None:
+            out["verified_at"] = _utcnow()
         return out
     except Exception as e:
         return {"success": False, "error": str(e)[:200]}
@@ -764,8 +872,8 @@ def build_mount_plan(
     if not images:
         ev = root / "evidence"
         if ev.is_dir():
-            from core.evidence_profile import classify_path, declared_kinds
-            declared = declared_kinds(root)
+            from core.evidence_profile import classify_path, known_kinds
+            declared = known_kinds(root)
             for p in sorted(ev.rglob("*")):
                 if not p.is_file():
                     continue
@@ -784,6 +892,16 @@ def build_mount_plan(
 
     # Preserve export/open handoffs that evidence/ scans miss.
     images = _merge_prior_images(images, prior)
+    # A prior entry (an access_failed a disk tool's failed open wrote) for a
+    # file the profile now calls memory (a memory tool read it, or the brief
+    # declares it) is not disk media: it leaves with the rebuild.
+    memory: set[str] = set()
+    for f in profile.get("files") or []:
+        if isinstance(f, dict) and f.get("class") == "memory" and f.get("path"):
+            p = Path(str(f["path"]))
+            memory.add(os.path.abspath(p if p.is_absolute() else root / p))
+    if memory:
+        images = [i for i in images if not (i.get("path") and _image_key(i) in memory)]
     _assign_mount_stems(root, images)
     _classify_containers(root, images)
 
@@ -886,6 +1004,8 @@ def build_mount_plan(
                 entry["mount_result"] = {"success": False, "error": str(e)[:300]}
                 errors.append(str(e)[:300])
 
+    _refresh_mounted_volumes(root, images)
+
     plan = {
         "schema_version": SCHEMA_VERSION,
         "case_id": root.name,
@@ -952,6 +1072,79 @@ def mounted_volume(fs_mount_point: str) -> Optional[int]:
         return None
 
 
+# The sector sizes a partition table counts in (512 on most disks, 2048 on
+# optical media, 4096 on 4Kn disks): universal, not case knowledge.
+_SECTOR_UNITS = (512, 2048, 4096)
+
+
+def _own_mount_point(root: Path, entry: dict[str, Any]) -> str:
+    """The entry's filesystem mount point, resolved, when it lies under the
+    case's mnt/; "" for a mount elsewhere (a foreign reuse)."""
+    mr = entry.get("mount_result") or {}
+    mp = os.path.realpath(str(mr.get("mount_point") or root / "mnt" / _mount_stem(entry) / "fs"))
+    return mp if mp.startswith(os.path.realpath(root / "mnt") + os.sep) else ""
+
+
+def live_mounted_volume(root: Path, entry: dict[str, Any]) -> Optional[int]:
+    """The volume (start sector) the entry's filesystem mount holds now.
+    The record in its mount result is a copy, taken at mount time, of a
+    fact the kernel keeps for the mount's life: the loop device backing the
+    mount of the image's device names its byte offset. When the kernel
+    places a loop at the entry's own mount point, a record that is that
+    offset in a sector unit stands. Otherwise (no record: a plan written
+    before the volume was recorded, a reuse whose record is gone; or a
+    record the offset contradicts: another partition mounted at the point
+    since) the answer is the one volume the contents index lists for the
+    image that the offset maps onto in a sector unit, None when none or
+    several do or the index does not list the image yet. When the kernel
+    places nothing there (a mount made without a loop device, a mount at
+    another point) or the question fails, the record is the answer. Only a
+    mount under the case's mnt/ is asked about."""
+    mr = entry.get("mount_result") or {}
+    record = mr.get("volume_offset_sectors")
+    try:
+        mp = _own_mount_point(root, entry)
+        if not mp:
+            return record
+        from tools.ewf import _existing_mount_of
+        found = _existing_mount_of(str(mr.get("ewf_device") or root / "mnt" / _mount_stem(entry) / "ewf" / "ewf1"))
+        if not found or found[2] is None or os.path.realpath(found[0]) != mp:
+            return record
+        # The record first: a proved volume the index does not list is not
+        # replaced by a listed one the offset reaches in another unit.
+        # Ceiling: the unit is a candidate set, so a stale record whose
+        # sector count times one unit equals the new offset stands, and
+        # volumes whose starts differ by a ratio of two units (2, 4, 8)
+        # give several candidates (None). The sector size of the listing in
+        # the image's index meta would make both exact.
+        if record is not None and any(int(record) * u == found[2] for u in _SECTOR_UNITS):
+            return record
+        from core.contents_index import _image_volumes, _rel
+        hits = ({found[2] // u for u in _SECTOR_UNITS if found[2] % u == 0}
+                & set(_image_volumes(root, _rel(root, str(entry.get("path") or "")))))
+        return hits.pop() if len(hits) == 1 else None
+    except Exception:  # noqa: BLE001
+        return record
+
+
+def _refresh_mounted_volumes(root: Path, images: list[dict[str, Any]]) -> None:
+    """Each "mounted" entry carries the volume its mount holds now
+    (live_mounted_volume); a change is recorded beside the mount, an
+    unknown volume removes that record. No failure here reaches the build."""
+    for entry in images:
+        if entry.get("status") != "mounted":
+            continue
+        mr = entry.get("mount_result") or {}
+        volume = live_mounted_volume(root, entry)
+        if volume == mr.get("volume_offset_sectors"):
+            continue
+        mr["volume_offset_sectors"] = volume
+        entry["mount_result"] = mr
+        mp = _own_mount_point(root, entry)
+        if mp:
+            _record_mounted_volume(mp, volume)
+
+
 def _auto_mount_e01(case_dir: Path, entry: dict[str, Any]) -> dict[str, Any]:
     """Mount one E01 under case/mnt/<mount_stem>/{ewf,fs}/ using
     ewf.mount_full_image.
@@ -964,9 +1157,12 @@ def _auto_mount_e01(case_dir: Path, entry: dict[str, Any]) -> dict[str, Any]:
     ewf_mp.mkdir(parents=True, exist_ok=True)
     fs_mp.mkdir(parents=True, exist_ok=True)
     path = str(entry.get("path") or "")
-    hash_preflight = _preflight_hash_before_mount(path) if path else {
-        "success": False, "error": "missing path",
-    }
+    if path and _preflight_stands(entry.get("hash_preflight"), path):
+        hash_preflight = entry["hash_preflight"]
+    else:
+        hash_preflight = _preflight_hash_before_mount(path) if path else {
+            "success": False, "error": "missing path",
+        }
     try:
         from tools.ewf import mount_full_image
         result = mount_full_image(path, str(ewf_mp), str(fs_mp))
@@ -1126,15 +1322,19 @@ def volume_offset(case_dir: str | os.PathLike | None, image_path: str | os.PathL
 
 # Version of the stored container probe: a probe written by another rule set
 # is probed again.
-_PROBE_VERSION = 2
+_PROBE_VERSION = 3
 _NOT_CONTAINERS = ("ewf", "ewf_segment", "non_disk_artifact", "iso")
+# Raw-named images are probed for one thing only: an NTFS boot sector
+# without its end marker, which gets a repaired view (core.raw_views.probe).
+_REPAIR_RAW_RE = re.compile(r"\.(raw|dd)$", re.I)
 
 
 def _container_candidate(img: dict[str, Any]) -> bool:
     path = str(img.get("path") or "")
     return (bool(path) and img.get("media_role", "disk") == "disk"
             and img.get("image_type") not in _NOT_CONTAINERS
-            and img.get("origin") != "export_raw" and bool(_CONTAINER_RE.search(path))
+            and img.get("origin") != "export_raw"
+            and bool(_CONTAINER_RE.search(path) or _REPAIR_RAW_RE.search(path))
             and os.path.isfile(path))
 
 
@@ -1166,6 +1366,19 @@ def _classify_containers(root: Path, images: list[dict[str, Any]]) -> None:
             c = rv.probe(str(img["path"]))
             c["v"] = _PROBE_VERSION
             img["container"] = c
+        else:
+            # A repair that failed is tried again by the first read after
+            # each plan build, never per read: its cause may be gone (space,
+            # a view that could not be read), and evidence that does not
+            # change is never probed again.
+            c.pop("repair_error", None)
+    # A raw-named image whose probe found nothing to repair is what it was
+    # before: read as it is, no container record.
+    for img in list(cands):
+        if (img["container"].get("format") == "raw" and not img["container"].get("chain")
+                and not _CONTAINER_RE.search(str(img["path"]))):
+            img.pop("container", None)
+            cands.remove(img)
     real = {os.path.realpath(str(img["path"])): img for img in cands}
     part_of: dict[str, dict] = {}
     bases: set[str] = set()
@@ -1237,29 +1450,46 @@ def _describe_container(root: Path, img: dict[str, Any]) -> None:
     if ours:
         for key in ("status", "access_error", "opened_tool", "opened_at"):
             img.pop(key, None)
-    if fmt == "raw":
+    if fmt == "raw" and not c.get("chain"):
         what = {".vhd": "a fixed VHD: the disk's bytes and a footer",
                 ".vmdk": "a flat extent: the disk's bytes"}.get(ext, "no container header")
         img["image_type"] = "raw_or_container"
         img["recommended_tool"] = "tsk.mmls"
         img["reason"] = f"raw disk bytes under a {ext} name ({what}): tsk.mmls reads it as it is"
         return
-    img["image_type"] = fmt
+    img["image_type"] = "raw_or_container" if fmt == "raw" else fmt
     if c.get("unsupported"):
         img["recommended_tool"] = "img.vmdk_export_raw"
         img["reason"] = (f"{c['unsupported']}; img.vmdk_export_raw copies it to a raw image "
                          "the Sleuth Kit reads")
         return
     view = _case_rel(root, rv.view_path(root, img))
-    reason = (f"{rv.LABELS.get(fmt, fmt.upper())} container: tsk.*, plaso and the contents index read "
-              f"it through its read-only raw view {view}")
+    what = "raw disk image" if fmt == "raw" else f"{rv.LABELS.get(fmt, fmt.upper())} container"
+    reason = f"{what}: tsk.*, plaso and the contents index read it through its read-only raw view {view}"
     if img.get("earlier_state_of"):
         reason += (f"; an earlier state of {img['earlier_state_of']} (a snapshot that image builds "
                    "on): read on demand, not listed at intake")
     for note in c.get("notes") or []:
         reason += f"; {note}"
+    reason += _repair_clause(c)
     img["recommended_tool"] = "tsk.mmls"
     img["reason"] = reason
+
+
+def _repair_clause(c: dict[str, Any]) -> str:
+    """The observation a repaired view rests on, for the entry's reason: the
+    sectors, the two bytes the view restores, or why no repaired view is
+    served. The bytes only, no cause and no next step."""
+    offsets = [int(o) for o in c.get("repair") or []]
+    if not offsets:
+        return ""
+    sectors = ", ".join(str(o // 512) for o in offsets)
+    where = (f"its NTFS boot sector at sector {sectors} lacks" if len(offsets) == 1
+             else f"its NTFS boot sectors at sectors {sectors} lack")
+    if c.get("repair_error"):
+        return (f"; {where} the 0x55AA end marker; no repaired view is served ({c['repair_error']}): "
+                "the Sleuth Kit refuses it as it is")
+    return f"; {where} the 0x55AA end marker; the view restores those two bytes and nothing else"
 
 
 @_plan_writer
@@ -1282,6 +1512,24 @@ def update_image(case_dir: str | os.PathLike, image_path: str | os.PathLike, *,
     return False
 
 
+@_plan_writer
+def update_container(case_dir: str | os.PathLike, image_path: str | os.PathLike,
+                     container: dict[str, Any]) -> bool:
+    """Write one image's container record (a view's boot-sector check and
+    repair are known only once the view is up) and its reason from it."""
+    root = Path(case_dir).resolve()
+    plan = load_mount_plan(root)
+    target = os.path.abspath(os.path.expanduser(str(image_path)))
+    for img in plan.get("images") or []:
+        if isinstance(img, dict) and img.get("path") \
+                and os.path.abspath(os.path.expanduser(str(img["path"]))) == target:
+            img["container"] = dict(container)
+            _describe_container(root, img)
+            save_mount_plan(root, plan)
+            return True
+    return False
+
+
 def _container_entry(case_dir: str | os.PathLike, image_path: str | os.PathLike
                      ) -> Optional[dict[str, Any]]:
     """The plan entry of the container ``image_path`` names: the container
@@ -1297,7 +1545,7 @@ def _container_entry(case_dir: str | os.PathLike, image_path: str | os.PathLike
         return None
     for img in images:
         c = img.get("container") or {}
-        if not c.get("format") or c.get("format") == "raw" or not img.get("path"):
+        if not c.get("format") or (c.get("format") == "raw" and not c.get("chain")) or not img.get("path"):
             continue
         ip = os.path.abspath(os.path.expanduser(str(img["path"])))
         if ip == target or (real and os.path.realpath(ip) == real):
@@ -1307,22 +1555,122 @@ def _container_entry(case_dir: str | os.PathLike, image_path: str | os.PathLike
     return None
 
 
+# ── raw CD images: the 2048-byte copy the readers read ──────────────────
+
+CD_COPY_NAME = "user-data.iso"
+_CD_SIDECAR = "user-data.json"
+# One lock for every copy this process writes, per-copy locks if
+# two discs ever need copying at once; other processes keep apart by their
+# own part files and the atomic replace.
+_CD_COPY_LOCK = threading.Lock()
+
+
+def _cd_copy_folder(root: Path, real: str) -> Path:
+    """The image's own mount folder (mount_dir_for, by its plan entry's
+    mount_stem) when the plan holds the image, else mnt/<stem>-<8 hex of
+    the sha1 of its real path>: two images of one name never share a copy."""
+    try:
+        images = load_mount_plan(root).get("images") or []
+    except Exception:  # noqa: BLE001
+        images = []
+    for img in images:
+        if isinstance(img, dict) and img.get("path") and os.path.realpath(
+                os.path.abspath(os.path.expanduser(str(img["path"])))) == real:
+            return Path(mount_dir_for(root, real, img))
+    digest = hashlib.sha1(real.encode("utf-8")).hexdigest()[:8]
+    return root / "mnt" / f"{_safe_stem(Path(real).stem)[:71]}-{digest}"
+
+
+def cd_user_data(case_dir: str | os.PathLike, image_path: str | os.PathLike,
+                 data_at: int) -> tuple[Optional[str], str]:
+    """The copy of a raw CD image's user data, 2048 bytes of each 2352-byte
+    sector from ``data_at`` (core.artifact_kind.cd_sector_layout), which the
+    readers read in the image's place: ``(copy, "")``, or ``(None, why)``
+    when it cannot be written. Kept while the sidecar beside it names the
+    same source (real path, size, mtime_ns, layout) and the copy has its
+    length; else written again, to a part file of this writer's own, then
+    moved into place. Refused before a byte is written when the copy would
+    take the case volume below the disk-space floor (core.diskguard)."""
+    from core import diskguard
+    from core.artifact_kind import CD_SECTOR
+    from core.raw_views import CD_COPY_FAILED, CD_NO_ROOM
+    root = Path(case_dir)
+    real = os.path.realpath(os.path.abspath(os.path.expanduser(str(image_path))))
+    folder = _cd_copy_folder(root, real)
+    copy, sidecar = folder / CD_COPY_NAME, folder / _CD_SIDECAR
+    try:
+        st = os.stat(real)
+    except OSError as e:
+        return None, f"{CD_COPY_FAILED}: the image cannot be read ({e.strerror or e})"
+    want = {"source": real, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "data_at": data_at}
+    length = st.st_size // CD_SECTOR * 2048
+    with _CD_COPY_LOCK:
+        try:
+            if json.loads(sidecar.read_text(encoding="utf-8")) == want and copy.stat().st_size == length:
+                return str(copy), ""
+        except (OSError, ValueError):
+            pass
+        room = diskguard.check(str(folder))
+        if room.get("free_bytes") is not None and room["free_bytes"] - length < room["required_bytes"]:
+            return None, (f"{CD_NO_ROOM} {length / 2**20:.0f} MB, the case volume has "
+                          f"{room['free_mb']:.0f} MB free and keeps {room['required_mb']:.0f} MB free "
+                          "(the disk-space floor)")
+        tag = f".{os.getpid()}.{threading.get_ident()}.part"
+        part, side_part = folder / (CD_COPY_NAME + tag), folder / (_CD_SIDECAR + tag)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(real, "rb") as src, open(part, "wb") as out:
+                while True:
+                    chunk = memoryview(src.read(CD_SECTOR * 512))
+                    n = len(chunk) // CD_SECTOR
+                    if not n:
+                        break
+                    out.write(b"".join(chunk[i * CD_SECTOR + data_at:i * CD_SECTOR + data_at + 2048]
+                                       for i in range(n)))
+            os.replace(part, copy)
+            side_part.write_text(json.dumps(want), encoding="utf-8")
+            os.replace(side_part, sidecar)
+        except OSError as e:
+            for leftover in (part, side_part):
+                with contextlib.suppress(OSError):
+                    leftover.unlink()
+            return None, f"{CD_COPY_FAILED}: writing it failed ({e.strerror or e})"
+    return str(copy), ""
+
+
 def raw_device_for(case_dir: str | os.PathLike | None, image_path: str | os.PathLike
                    ) -> tuple[Optional[str], str]:
     """The raw view a reader reads for a disk container (or for the view's
     own path), started when it is not up: ``(view, "")``; ``(None, why)``
     when the container has none (refused, or no views on this host);
-    ``(None, "")`` for anything read as it is. An Expert Witness image is
-    the EWF device's business (ewf_device_for)."""
+    ``(None, "")`` for anything read as it is, a raw image whose repaired
+    view is not served included. A raw CD image of 2352-byte
+    sectors answers with the copy of its user data (cd_user_data), written
+    when it is missing or stale, or with why it cannot be. An Expert Witness
+    image is the EWF device's business (ewf_device_for)."""
     if not case_dir or not image_path or is_ewf_image(image_path):
         return None, ""
+    from core.artifact_kind import cd_sector_layout
+    data_at = cd_sector_layout(str(image_path))
+    if data_at is not None:
+        return cd_user_data(case_dir, image_path, data_at)
     from core import raw_views as rv
     if not rv.views_on():
         return None, ""
     entry = _container_entry(case_dir, image_path)
     if entry is None:
         return None, ""
-    return rv.ensure(Path(case_dir), entry)
+    view, why = rv.ensure(Path(case_dir), entry)
+    c = entry.get("container") or {}
+    if not view and c.get("format") == "raw" and c.get("chain"):
+        # Raw bytes have a view for the repair alone: without one (no views
+        # on this host, a start that failed) the image is read as it is,
+        # also by a call that named the view's path. The volume the view
+        # would have repaired fails with its explanation; the others read.
+        src = str(c["chain"][0]["path"])
+        named = os.path.realpath(os.path.abspath(os.path.expanduser(str(image_path)))) == os.path.realpath(src)
+        return (None if named else src), ""
+    return view, why
 
 
 def ensure_raw_views(case_dir: str | os.PathLike) -> dict[str, str]:
@@ -1353,9 +1701,10 @@ def live_raw_view(case_dir: str | os.PathLike | None, image_path: str | os.PathL
     view = str(mr.get("raw_view") or "")
     if not view:
         return ""
-    from core.raw_views import _alive, view_state
+    from core.raw_views import _alive, view_state, view_top
     chain = ((entry or {}).get("container") or {}).get("chain") or []
-    same = bool(chain) and mr.get("raw_view_source") == chain[0]["path"]
+    same = (bool(chain) and mr.get("raw_view_source") == chain[0]["path"]
+            and (mr.get("raw_view_top") or mr.get("raw_view_source")) == view_top(case_dir, entry))
     try:
         pid = int(mr.get("raw_view_pid") or 0)
     except (TypeError, ValueError):

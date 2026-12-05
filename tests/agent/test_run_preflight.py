@@ -348,6 +348,69 @@ def test_a_rerun_whose_session_cannot_start_ends_the_running_record(tmp_path):
     assert status["stopped_reason"] == "crashed" and "no API key" in status["error"]
 
 
+def test_the_intake_record_names_its_process_and_the_ending_keeps_the_name(tmp_path):
+    """The record names its process by pid and kernel start time, the field
+    the reader compares: with another start in it the record is no live
+    run. The ending is merged onto the record and keeps the name."""
+    from agent import cli as cli_mod
+    from core import run_state
+    case = tmp_path / "CASE-A"
+    (case / ".atlas").mkdir(parents=True)
+    path = case / ".atlas" / "run_status.json"
+    mine = run_state.proc_state(os.getpid())[0]
+    cli_mod._IntakeStatus(case)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert mine and (record["pid"], record["pid_start"]) == (os.getpid(), mine)
+    assert run_state.run_process_alive(case) is True
+    path.write_text(json.dumps(dict(record, pid_start=str(int(mine) + 1))), encoding="utf-8")
+    assert run_state.run_process_alive(case) is False
+    path.write_text(json.dumps(record), encoding="utf-8")
+    cli_mod._persist_run_status(case, {"finish_status": "complete", "stopped_reason": "finished",
+                                       "turns": 3, "duration_seconds": 1.0})
+    ended = json.loads(path.read_text(encoding="utf-8"))
+    assert ended["stopped_reason"] == "finished"
+    assert (ended["pid"], ended["pid_start"]) == (os.getpid(), mine)
+
+
+def test_a_teardown_that_fails_still_puts_the_answer_key_back(tmp_path, monkeypatch):
+    """A graded run moves the case's answer key out of the analyst's tree
+    and owes it back whatever its teardown does: an unmount that raises
+    must not leave the key in the stash."""
+    from agent import cli as cli_mod
+    monkeypatch.setenv("ATLAS_EFFORT_AGENT", "default")
+    monkeypatch.setenv("ATLAS_ANSWER_KEY_STASH_DIR", str(tmp_path / "stash"))
+    case = _finished_case(tmp_path)
+    key = case / "ground_truth.json"
+    key.write_text('{"case_id": "CASE-A", "expected_findings": []}', encoding="utf-8")
+    seen = {}
+
+    def session(_args, _case, _agent, _system, _user, *, cleanup=None):
+        seen["stashed"] = not key.exists()
+        cleanup()
+
+    args = SimpleNamespace(json=False, quiet=False, remote=None, output_dir=None,
+                           question=None, case_id="")
+    agent = SimpleNamespace(ui=MagicMock(), stats=None, interactive=False,
+                            toolbox=SimpleNamespace(namespace_summary=lambda: "ns"))
+    try:
+        with patch("core.incremental.plane_a_scan", return_value={"success": True, "case_id": "CASE-A"}), \
+             patch("core.evidence_inventory_gate.clear_inventory_stamp"), \
+             patch.object(cli_mod, "_configure_remote", return_value=None), \
+             patch.object(cli_mod, "_make_agent", return_value=agent), \
+             patch.object(cli_mod, "_resolve_case_question", return_value="What happened?"), \
+             patch("agent.prompts.build_system_prompt", return_value="sys"), \
+             patch("agent.prompts.initial_user_message", return_value="user"), \
+             patch.object(cli_mod, "_teardown_local_mounts", side_effect=OSError("target is busy")), \
+             patch.object(cli_mod, "_run_agent_session", session), \
+             pytest.raises(OSError, match="target is busy"):
+            cli_mod._run_investigation(args, case, command="train")
+        assert seen == {"stashed": True}
+        assert key.is_file() and "expected_findings" in key.read_text(encoding="utf-8")
+    finally:
+        from core import paths
+        paths.clear_registered_answer_keys()      # the registry is process-wide
+
+
 # ── a session never clears its own case ──────────────────────────────────────
 
 def test_no_session_toolbox_offers_or_resolves_the_clear():

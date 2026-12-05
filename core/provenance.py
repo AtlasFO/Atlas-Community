@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from core.store_lock import locked as _locked
 
+import bisect
 import functools
 import json
 import os
@@ -159,6 +160,19 @@ def _is_interpreter(token: str) -> bool:
     return program in INTERPRETERS or program.rstrip("0123456789.") in INTERPRETERS
 
 
+def inline_code_at(words: list[str], i: int) -> bool:
+    """Whether ``words[i]`` is code an interpreter runs inline: the word after
+    its ``-c``/``-e`` flag (``-lc``, ``-ne``; public syntax) with only options
+    between the interpreter and the flag, as ``_installed_script`` skips them.
+    A script's own ``-e``/``-file`` option value is an argument, not code."""
+    if i < 2 or not re.fullmatch(r"-[A-Za-z]*[ce]", words[i - 1]):
+        return False
+    j = i - 2
+    while j > 0 and words[j].startswith("-"):
+        j -= 1
+    return _is_interpreter(words[j])
+
+
 def _simple_commands(cmd: str) -> list[list[str]]:
     """``cmd`` split into its simple commands at the shell's list and pipe
     operators, each as its tokens (quotes honoured, redirects as their own
@@ -253,21 +267,25 @@ def is_scripted(entry: dict, case_dir: str | os.PathLike | None = None) -> bool:
 # Runtimes that are handed a tool's own program file (an assembly, a jar):
 # the file is the program, not an input. Universal tool names.
 _PROGRAM_RUNTIMES = frozenset({"dotnet", "mono", "java"})
-# Options that name a tool's own resources (Volatility 3's symbol, plugin
-# and cache directories): never an input the call read evidence from.
-# Public command-line options of a published tool, not case knowledge.
-_RESOURCE_OPTIONS = frozenset({"-s", "--symbol-dirs", "-p", "--plugin-dirs", "--cache-path"})
-# The programs those options belong to (Volatility 3 as a binary, a script or
-# an installed module): other programs use the same letters for other things
-# (ls -s, du -s, unzip -p name a size or a pipe, not a resource directory).
-_RESOURCE_OPTION_PROGRAMS = frozenset({"vol", "vol3", "volatility", "volatility3"})
+# Options that name a tool's own files (Volatility 3's symbol, plugin and
+# cache directories; hindsight's log and the folder it copies a profile's
+# stores into): never an input the call read evidence from. Public
+# command-line options of published tools, not case knowledge. Keyed by the
+# program they belong to (a binary, a script or an installed module): other
+# programs use the same letters for other things (ls -s, du -s, unzip -p,
+# unzip -l name a size, a pipe or a listing, not a file of the tool).
+_VOLATILITY_OPTIONS = frozenset({"-s", "--symbol-dirs", "-p", "--plugin-dirs", "--cache-path"})
+_OWN_FILE_OPTIONS = {
+    **dict.fromkeys(("vol", "vol3", "volatility", "volatility3"), _VOLATILITY_OPTIONS),
+    "hindsight": frozenset({"-l", "--log", "--temp_dir"}),
+}
 
 
 def _not_inputs(cmd: str) -> set[str]:
     """The tokens of ``cmd`` that are a program rather than a file it read:
     each simple command's program (behind assignments and wrapper
     programs), the assembly or jar a runtime is handed, and the value of an
-    option naming the tool's own resource directory."""
+    option naming one of the tool's own files (_OWN_FILE_OPTIONS)."""
     out: set[str] = set()
     for words in _simple_commands(cmd):
         i = 0
@@ -287,10 +305,9 @@ def _not_inputs(cmd: str) -> set[str]:
                 out.add(rest[k + 1])
         runtime = _program_name(words[i])
         module = rest[rest.index("-m") + 1] if "-m" in rest[:2] and rest.index("-m") + 1 < len(rest) else ""
-        volatility = (runtime in _RESOURCE_OPTION_PROGRAMS
-                      or _program_name(module) in _RESOURCE_OPTION_PROGRAMS
-                      or (_is_interpreter(words[i]) and rest
-                          and _program_name(rest[0]) in _RESOURCE_OPTION_PROGRAMS))
+        script = rest[0] if _is_interpreter(words[i]) and rest else ""
+        options = next((_OWN_FILE_OPTIONS[p] for p in (runtime, _program_name(module), _program_name(script))
+                        if p in _OWN_FILE_OPTIONS), frozenset())
         if runtime in _PROGRAM_RUNTIMES:
             if runtime == "java" and "-jar" in rest and rest.index("-jar") + 1 < len(rest):
                 out.add(rest[rest.index("-jar") + 1])
@@ -298,10 +315,10 @@ def _not_inputs(cmd: str) -> set[str]:
                 first = next((w for w in rest if not w.startswith("-")), "")
                 if first:
                     out.add(first)
-        for k, w in enumerate(rest if volatility else []):
-            if w in _RESOURCE_OPTIONS and k + 1 < len(rest):
+        for k, w in enumerate(rest if options else []):
+            if w in options and k + 1 < len(rest):
                 out.add(rest[k + 1])
-            elif "=" in w and w.split("=", 1)[0] in _RESOURCE_OPTIONS:
+            elif "=" in w and w.split("=", 1)[0] in options:
                 out.add(w.split("=", 1)[1])
     return {t for t in out if t}
 
@@ -310,9 +327,18 @@ def _ledger_path(root: str) -> Path:
     return Path(root) / LEDGER_FILE
 
 
-# {ledger path: ((size, mtime), files)}: the output ledger is read per trace
-# call by the read rule (input_tokens); one parse per version of the file.
-_LEDGER_MEMO: dict[str, tuple[tuple, dict[str, dict[str, Any]]]] = {}
+# {ledger path: [(size, mtime), files, sorted paths or None]}: the output
+# ledger is read per trace call by the read rule (input_tokens); one parse
+# per version of the file, and the sorted path list (ledger_paths_under)
+# once per version, on first use.
+_LEDGER_MEMO: dict[str, list] = {}
+
+
+class _Ledger(dict):
+    """load_ledger's copy of one version of the ledger file. ``version`` is
+    (file, (size, mtime_ns)) of what it was read from: how
+    ledger_paths_under finds that version's sorted paths."""
+    __slots__ = ("version",)
 
 
 def load_ledger(case_dir: str | os.PathLike | None) -> dict[str, dict[str, Any]]:
@@ -328,18 +354,43 @@ def load_ledger(case_dir: str | os.PathLike | None) -> dict[str, dict[str, Any]]
     except OSError:
         return {}
     hit = _LEDGER_MEMO.get(str(path))
-    if hit is not None and hit[0] == version:
-        return dict(hit[1])
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    files = data.get("files") if isinstance(data, dict) else None
-    files = files if isinstance(files, dict) else {}
-    if len(_LEDGER_MEMO) > 64:
-        _LEDGER_MEMO.clear()
-    _LEDGER_MEMO[str(path)] = (version, files)
-    return dict(files)
+    if hit is None or hit[0] != version:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        files = data.get("files") if isinstance(data, dict) else None
+        files = files if isinstance(files, dict) else {}
+        if len(_LEDGER_MEMO) > 64:
+            _LEDGER_MEMO.clear()
+        hit = [version, files, None]
+        _LEDGER_MEMO[str(path)] = hit
+    out = _Ledger(hit[1])
+    out.version = (str(path), version)
+    return out
+
+
+def ledger_paths_under(ledger: dict[str, dict[str, Any]], prefix: str) -> list[str]:
+    """The ledger's paths under ``prefix`` (a folder, "/"-terminated, so
+    "a/jpg/" never reaches "a/jpg2/"), sorted. When ``ledger`` is the copy
+    load_ledger made of a version still remembered and holds as many paths
+    (none added since), the answer comes from that version's sorted paths:
+    bisect to the prefix, then while it holds, O(log n + k) instead of a
+    scan of the ledger per folder. Any other dict (a caller's own, one a
+    writer added paths to, a version since replaced) is scanned."""
+    version = getattr(ledger, "version", None)
+    hit = _LEDGER_MEMO.get(version[0]) if version else None
+    if hit is not None and hit[0] == version[1] and len(hit[1]) == len(ledger):
+        if hit[2] is None:
+            hit[2] = sorted(hit[1])
+        keys = hit[2]
+        i = bisect.bisect_left(keys, prefix)
+        out: list[str] = []
+        while i < len(keys) and keys[i].startswith(prefix):
+            out.append(keys[i])
+            i += 1
+        return out
+    return sorted(p for p in ledger if p.startswith(prefix))
 
 
 def _save_ledger(root: str, files: dict[str, dict[str, Any]]) -> None:
@@ -450,6 +501,20 @@ def record_outputs(case_dir: str | os.PathLike | None,
             _save_ledger(root, files)
             _CACHE.clear()  # the class of a call reading these files may change
             _FOLDER_MEMO.clear()
+    try:
+        from core.contents_index import copy_map, copy_provenance_on
+        if copy_provenance_on() and any(p.replace(os.sep, "/").casefold() in copy_map(root) for p in changed):
+            # A registered copy's path was written again (by any call, the
+            # recording one too, so outside the ledger guard): the copies
+            # table keeps its row, so every memo that resolved the path
+            # through it is told (core.evidence_identity.copies_rewritten),
+            # and the folder verdicts that counted the copy are dropped.
+            from core.evidence_identity import copies_rewritten
+            copies_rewritten()
+            with _LOCK:
+                _FOLDER_MEMO.clear()
+    except Exception:  # noqa: BLE001
+        pass
     return changed
 
 
@@ -506,7 +571,7 @@ def path_tokens(entry: dict, root: str | os.PathLike | None = None) -> list[str]
     from core.coverage_ledger import _blob_paths
     from core.evidence_identity import call_args
     # The arguments as the lenient reader gives them: a value the record's
-    # 400-character cut ended inside is dropped, never read as a shorter
+    # cut (core.execution_log.TRACE_ARGS_CHARS) ended inside is dropped, never read as a shorter
     # path (a folder above the file the call read).
     parsed = call_args(entry) if entry.get("args") else {}
     args = json.dumps(parsed, default=str) if parsed else str(entry.get("args") or "")
@@ -527,13 +592,44 @@ def path_tokens(entry: dict, root: str | os.PathLike | None = None) -> list[str]
         ref = str(entry.get("evidence_ref") or "").strip()
         if " " in ref and "\n" not in ref and ref not in whole:
             whole.append(ref)
+        # A word core.executor.command_line quotes (it holds a space, a quote
+        # or a shell character), which the text tokenizer cuts: one that
+        # exists is one path whole. One that does not exist now (a mount gone
+        # after the run, a case read elsewhere) is one path whole only when
+        # the line writes it as command_line quotes it (its boundaries are
+        # the argument's; an older line's bare `x.csv|head` is no word), it
+        # is path-shaped from its first character (the case root or a
+        # case-relative tree; an image handle names its case image first),
+        # and it names no second path: never an interpreter's inline code
+        # (inline_code_at; a script's own option value is an argument), never
+        # a word holding the case root again (`sh -c '<root>/run.sh
+        # <root>/x.csv'`). A pattern, a filter or code stays text the
+        # tokenizer reads, so the paths inside it are credited as before.
+        # A case-relative second start is not tested (a folder may
+        # be named "Old exports"), so a non-interpreter command string that
+        # starts with a case-relative path and names another one is taken
+        # whole when it does not exist; test it at a whitespace boundary if
+        # such a writer appears.
+        import shlex
+        from core.coverage_ledger import _CASE_REL_PREFIX
+        from core.executor import _NEEDS_QUOTING, command_words
+        cmd = str(entry.get("cmd") or "")
+        words = command_words(cmd)
+        case_start = re.compile(rf"{re.escape(base)}|{_CASE_REL_PREFIX}/")
+        root_again = re.compile(rf"(?<![\w/.-]){re.escape(base)}")
+        for i, w in enumerate(words):
+            if "\n" in w or w in whole or not _NEEDS_QUOTING.search(w):
+                continue
+            if os.path.exists(w if os.path.isabs(w) else os.path.join(str(root), w)) or (
+                    not inline_code_at(words, i) and shlex.quote(w) in cmd and case_start.match(w)
+                    and not root_again.search(w, 1)):
+                whole.append(w)
         def in_case(t: str) -> str:
             return (t[len(base):] if t.startswith(base) else t).rstrip("/")
-        # A path the command line holds unquoted with a space in it (the
+        # A path an older record holds unquoted with a space in it (the
         # program's argument list joined back with spaces): the token cut at
         # the space, extended over the next words while that names an
         # existing path of the case (at most four words).
-        cmd = str(entry.get("cmd") or "")
         for t in list(found):
             here = t if os.path.isabs(t) else os.path.join(str(root), t)
             if os.path.exists(here) or t not in cmd:
@@ -612,22 +708,34 @@ def _rederived(record: dict[str, Any], real: str, root: str, by_call: dict[int, 
     return "derived" if inputs in ("evidence", "derived") else "own"
 
 
-_FOLDER_MEMO: dict[tuple, tuple[tuple[tuple[str, int], ...], Any]] = {}
+# {folder key: ((path, (size, mtime_ns)) of every directory and file the
+# walk saw, the verdict)}: _recorded_folder.
+_FOLDER_MEMO: dict[tuple, tuple[tuple[tuple[str, tuple[int, int]], ...], Any]] = {}
+
+
+def _stamp(path: str) -> tuple[int, int]:
+    st = os.stat(path)
+    return (st.st_size, st.st_mtime_ns)
 
 
 def _recorded_folder(rel: str, real: str, root: str, ledger: dict[str, dict[str, Any]],
                      by_call: dict[int, dict], depth: int, tool: str) -> tuple[str, frozenset[str], None] | None:
     """A folder the attribution ledger holds files of, by the files on disk
     under it: derived, with the producers' hosts, when every file of the
-    kind the tool reads is a derived record or a registered copy; own when
-    one is neither (a file the run wrote there by a shell redirect or a
-    script has no record); None when it holds no file of that kind.
-    Remembered per folder while the directories the walk saw keep their
-    mtimes (a file added or removed anywhere below changes its own
-    directory's), the ledger file is unchanged (a record rewritten in place
-    keeps the ledger's length) and the copies keep their count."""
+    kind the tool reads is a derived record or a registered copy still that
+    copy (contents_index.copy_unchanged); own when one is neither (a file
+    the run wrote there by a shell redirect or a script has no record; a
+    copy rewritten by a recorded call is own by its record); None when it
+    holds no file of that kind. Remembered per folder while the directories
+    the walk saw keep their mtimes (a file added or removed anywhere below
+    changes its own directory's) and the files it saw keep their size and
+    mtime (an edit in place changes no directory, and no record when no
+    snapshot diff saw the writer), the ledger file is unchanged (a record
+    rewritten in place keeps the ledger's length) and the copies keep their
+    count. Every file the walk passes is stamped, those of other kinds too
+    (reads_kind opens a file for its magic: an edit can change the kind)."""
     try:
-        from core.contents_index import copy_map, copy_provenance_on
+        from core.contents_index import copy_map, copy_provenance_on, copy_unchanged
         registered = copy_map(root) if copy_provenance_on() else {}
     except Exception:  # noqa: BLE001
         registered = {}
@@ -640,12 +748,12 @@ def _recorded_folder(rel: str, real: str, root: str, ledger: dict[str, dict[str,
     hit = _FOLDER_MEMO.get(key)
     if hit is not None:
         try:
-            if all(os.stat(d).st_mtime_ns == m for d, m in hit[0]):
+            if all(_stamp(p) == s for p, s in hit[0]):
                 return hit[1]
         except OSError:
             pass
     from core.input_kind import reads_kind
-    dirs: list[tuple[str, int]] = []
+    stamps: list[tuple[str, tuple[int, int]]] = []
     hosts: set[str] = set()
     of_kind = 0
     result: tuple[str, frozenset[str], None] | None = None
@@ -653,7 +761,7 @@ def _recorded_folder(rel: str, real: str, root: str, ledger: dict[str, dict[str,
     while stack and result is None:
         d = stack.pop()
         try:
-            dirs.append((d, os.stat(d).st_mtime_ns))
+            stamps.append((d, _stamp(d)))
             with os.scandir(d) as it:
                 entries = list(it)
         except OSError:
@@ -662,11 +770,16 @@ def _recorded_folder(rel: str, real: str, root: str, ledger: dict[str, dict[str,
             if e.is_dir(follow_symlinks=False):
                 stack.append(e.path)
                 continue
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            stamps.append((e.path, (st.st_size, st.st_mtime_ns)))
             path = rel.rstrip("/") + "/" + os.path.relpath(e.path, real).replace(os.sep, "/")
             if reads_kind(tool, e.path) is False:
                 continue
             copy = registered.get(path.casefold())
-            if copy is not None:
+            if copy is not None and copy_unchanged(root, copy, path):
                 hosts.add(str(copy.get("host") or ""))
             elif path in ledger:
                 klass, found, _p = _classify(path, root, [], [], ledger, by_call, depth, tool)
@@ -682,42 +795,57 @@ def _recorded_folder(rel: str, real: str, root: str, ledger: dict[str, dict[str,
         result = ("derived", frozenset(h for h in hosts if h), None)
     if len(_FOLDER_MEMO) > 1000:
         _FOLDER_MEMO.clear()
-    if not stack:                       # a stopped walk saw only part of the tree
-        _FOLDER_MEMO[key] = (tuple(dirs), result)
+    # A walk that stopped at an own verdict stamped only the files up to
+    # it; the partial list is sound: an edit moves a record only toward
+    # own (_rederived), and a file added or removed below changes its
+    # directory's stamp. A walk stopped with directories unseen stores
+    # nothing (their later state is unknown).
+    if not stack:
+        _FOLDER_MEMO[key] = (tuple(stamps), result)
     return result
 
 
 def _classify_dir(rel: str, real: str, root: str, ledger: dict[str, dict[str, Any]],
                   by_call: dict[int, dict], depth: int, tool: str) -> tuple[str, frozenset[str], int | None]:
     """A folder a call names: the contents index decides. Registered copies
-    of the kind the tool reads make it derived, with every copy's host,
-    unless a file under it that is no registered copy, of that kind, is the
-    run's own (a same-kind mix is own). Files of other kinds (a partial
-    download, a note) are not what the tool reads. A folder with no
-    registered copy that the attribution ledger holds files of is classed by
+    of the kind the tool reads that are still those copies
+    (contents_index.copy_unchanged) make it derived, with every such copy's
+    host, unless a file under it that is no such copy, of that kind, is the
+    run's own (a same-kind mix is own; a copy rewritten since is walked
+    like any other file: by its record, or by the mtime rule without one;
+    a copy no longer on disk is no input and decides nothing).
+    Files of other kinds (a partial
+    download, a note) are not what the tool reads. A folder with no copy
+    still standing that the attribution ledger holds files of is classed by
     its files (_recorded_folder: an extractor's output folder is derived
     like each file in it); any other keeps the mtime rule; an empty one
     holds no input."""
+    copies: list[dict[str, str]] = []
+    rewritten: list[str] = []
     try:
-        from core.contents_index import copies_under, copy_map, copy_provenance_on
-        copies = copies_under(root, rel, tool) if copy_provenance_on() else []
-        registered = copy_map(root) if copies else {}
+        from core.contents_index import copies_under, copy_provenance_on, copy_state
+        for c in copies_under(root, rel, tool) if copy_provenance_on() else []:
+            state = copy_state(root, c, str(c["copy_path"]))
+            if state == "same":
+                copies.append(c)
+            elif state == "changed":
+                rewritten.append(str(c["copy_path"]))
     except Exception:  # noqa: BLE001
-        copies, registered = [], {}
+        copies, rewritten = [], []
+    prefix = rel.rstrip("/") + "/"
+    below = ledger_paths_under(ledger, prefix)
     if copies:
         from core.input_kind import reads_kind
-        prefix = rel.rstrip("/") + "/"
-        for path, record in ledger.items():
-            if (not path.startswith(prefix) or record.get("class") == "derived"
-                    or path.casefold() in registered):
+        registered = {str(c["copy_path"]).casefold() for c in copies}
+        for path in below + [p for p in rewritten if p not in ledger]:
+            if (ledger.get(path) or {}).get("class") == "derived" or path.casefold() in registered:
                 continue
             full = os.path.join(root, path)
             if reads_kind(tool, full) is not False and _classify(
                     path, root, [], [], ledger, by_call, depth, tool)[0] != "derived":
                 return "own", frozenset(), None
         return "derived", frozenset(c["host"] for c in copies if c.get("host")), None
-    prefix = rel.rstrip("/") + "/"
-    if any(p.startswith(prefix) for p in ledger):
+    if below:
         found = _recorded_folder(rel, real, root, ledger, by_call, depth, tool)
         if found is not None:
             return found
@@ -865,10 +993,14 @@ def input_tokens(entry: dict, root: str | os.PathLike | None, args: dict | None 
 
 def call_provenance(entry: dict, case_dir: str | os.PathLike | None = None, *,
                     produced: Iterable[str] = (), _depth: int = 0) -> dict[str, Any]:
-    """``{"class", "paths", "hosts", "inherited"}`` of a call: its class by
-    its inputs, the resolved paths it read, the hosts behind them, and the
-    request strings of every call in its derived inputs' producer chain
-    (so a value a program named reaches the reader of the file it wrote).
+    """``{"class", "paths", "hosts", "inherited", "sources"}`` of a call: its
+    class by its inputs, the resolved paths it read, the hosts behind them,
+    the request strings of every call in its derived inputs' producer chain
+    (so a value a program named reaches the reader of the file it wrote),
+    and ``sources``: the resolved paths of its evidence and derived inputs
+    plus, for each derived input, its producer's ``sources`` (the evidence
+    file a parsed table was made from), a producer taken only when its call
+    id is below this call's. A rewritten file is own and adds none.
     ``produced`` names files (case-relative) this call is being attributed
     at the moment, before the ledger holds them. Cached per call id and case
     for the process; a call with ``produced`` is not cached."""
@@ -877,7 +1009,8 @@ def call_provenance(entry: dict, case_dir: str | os.PathLike | None = None, *,
     key = (root, int(cid)) if isinstance(cid, int) and not produced else None
     if key is not None and key in _CACHE:
         return _CACHE[key]
-    result: dict[str, Any] = {"class": "unplaced", "paths": frozenset(), "hosts": set(), "inherited": frozenset()}
+    result: dict[str, Any] = {"class": "unplaced", "paths": frozenset(), "hosts": set(), "inherited": frozenset(),
+                              "sources": frozenset()}
     if not isinstance(entry, dict):
         return result
     tokens = input_tokens(entry, root, produced=produced)
@@ -896,6 +1029,7 @@ def call_provenance(entry: dict, case_dir: str | os.PathLike | None = None, *,
     paths: set[str] = set()
     hosts: set[str] = set()
     inherited: set[str] = set()
+    sources: set[str] = set()
     tool = str(entry.get("mcp_tool") or entry.get("cmd") or "")
     for token in tokens:
         real = _forms(token, root)[1]
@@ -903,12 +1037,17 @@ def call_provenance(entry: dict, case_dir: str | os.PathLike | None = None, *,
         classes.add(klass)
         paths.add(real)
         hosts |= found
+        if klass in ("evidence", "derived"):
+            sources.add(real)
         if klass == "derived" and producer is not None and _depth < 8:
             chain = by_call.get(producer)
             if chain:
                 from core.indicators import request_strings
                 inherited |= request_strings(chain)
-                inherited |= call_provenance(chain, root, _depth=_depth + 1)["inherited"]
+                behind = call_provenance(chain, root, _depth=_depth + 1)
+                inherited |= behind["inherited"]
+                if isinstance(cid, int) and producer < cid:
+                    sources |= behind["sources"]
     if "outside" in classes:
         # A file outside the case is the analyst's own material when it is
         # the call's only input, or when the call runs a program the analyst
@@ -936,10 +1075,54 @@ def call_provenance(entry: dict, case_dir: str | os.PathLike | None = None, *,
         klass = "evidence"
     else:
         klass = "derived"
-    result = {"class": klass, "paths": frozenset(paths), "hosts": hosts, "inherited": frozenset(inherited)}
+    result = {"class": klass, "paths": frozenset(paths), "hosts": hosts, "inherited": frozenset(inherited),
+              "sources": frozenset(sources)}
     if key is not None:
         _CACHE[key] = result
     return result
+
+
+def case_form(path: str | os.PathLike, case_dir: str | os.PathLike | None) -> str:
+    """How a file is named in a record kept with the case, so the record
+    still names it when the case is opened elsewhere: relative to the case
+    root when its spelling or its resolved form lies under it (a link from
+    the case into the evidence keeps the link's spelling); a file reached
+    through a filesystem the access plan mounted, as ``<image>::<path
+    inside the volume>``; any other path as it resolves."""
+    root = _case_root(case_dir)
+    absolute, real = _forms(str(path), root)
+    for form in (absolute, real):
+        if root and _under(form, root):
+            return os.path.relpath(form, root)
+    for mount, image, _offset in plan_mounts(root) if root else []:
+        if _under(real, mount) and real != mount:
+            return f"{image}::{os.path.relpath(real, mount)}"
+    return real
+
+
+def table_origin(path: str | os.PathLike, case_dir: str | os.PathLike | None,
+                 by_call: dict[int, dict] | None = None) -> dict[str, Any]:
+    """``{"class", "host", "call", "recorded"}`` of one file a reader is
+    about to take as a table: its class as an input (_classify), the one
+    host behind it ("" for none or several), the call that produced it, and
+    whether the output ledger holds it (a file without a record is classed
+    by the fail-closed rule for citations, which says nothing about who
+    wrote it). ``by_call``: the case's calls by id, for a reader outside
+    the running log."""
+    root = _case_root(case_dir)
+    if by_call is None:
+        try:
+            from core.execution_log import log
+            by_call = log.index().by_call_id or {}
+        except Exception:  # noqa: BLE001
+            by_call = {}
+    ledger = load_ledger(root)
+    reach, images = _plan_reach(root)
+    klass, hosts, producer = _classify(str(path), root, reach, images, ledger, by_call, 0)
+    real = _forms(str(path), root)[1]
+    rel = os.path.relpath(real, root) if _under(real, root) else ""
+    return {"class": klass, "host": next(iter(hosts)) if len(hosts) == 1 else "", "call": producer,
+            "recorded": bool(rel) and (rel in ledger or _registered_copy(root, rel) is not None)}
 
 
 def reset_cache() -> None:

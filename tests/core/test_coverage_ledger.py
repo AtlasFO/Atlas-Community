@@ -20,8 +20,10 @@ def test_an_integrity_hash_is_not_a_probe():
     """Hashing reads every byte to compare and examines nothing, and a call
     that only identifies an image (its partition table, its volume, its
     symbols) reads no file in it; only a tool that opens or parses the unit
-    moves it off unseen, whichever spelling of its name the call carries."""
+    moves it off unseen, whichever spelling of its name the call carries.
+    A format conversion likewise copies every byte and opens no filesystem."""
     from core.coverage_ledger import is_probe_tool
+    assert not is_probe_tool("img_img_vmdk_export_raw")
     assert not is_probe_tool("hash_verify_evidence_hash")
     assert not is_probe_tool("hash_hash_file")
     assert not is_probe_tool("misc_inventory_evidence")
@@ -840,3 +842,51 @@ def test_the_derived_summary_keys_only_extension_shaped_names(tmp_path):
     (d / "plain").write_bytes(b"p")
     s = _describe_dir(d)
     assert s == "5 files: 2 gif, 2 other, 1 no extension"
+
+
+def test_a_folder_entity_blocks_a_class_leave_by_its_two_components_and_a_file_by_its_name(tmp_path, monkeypatch):
+    """The extracted-class leave reads the sweep's terms: a member below the
+    unit folder at kit/DC/... is the attacker's folder, a member under
+    another folder named DC is not, and the attacker's file blocks by its
+    name wherever it lies."""
+    from core import coverage_ledger as cl
+    from core import evidence_leave
+    unit = tmp_path / "exports" / "carve"
+    kit = unit / "kit" / "DC" / "run.bin"
+    adobe = unit / "Adobe" / "Color" / "DC" / "cache.bin"
+    exe = unit / "bin" / "svc_kit.exe"
+    for f in (kit, adobe, exe):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"")
+    monkeypatch.setattr(evidence_leave, "attacker_entities", lambda c: [
+        "C:\\Users\\jane.doe\\AppData\\Roaming\\kit\\DC", "C:\\Users\\jane.doe\\Downloads\\svc_kit.exe"])
+    facts = cl._LeaveFacts(tmp_path, set())
+    assert cl._class_left(str(unit), [str(kit)], {}, facts, {}) == {}                   # the folder: read it
+    assert cl._class_left(str(unit), [str(adobe)], {}, facts, {})["kind"] == "empty"    # another DC folder
+    assert cl._class_left(str(unit), [str(exe)], {}, facts, {}) == {}                   # the file, by its name
+    assert facts.names_entity("kit/DC/run.bin") and not facts.names_entity("Adobe/Color/DC/cache.bin")
+    assert cl.entity_in_members(str(unit), [str(adobe), str(kit)], facts.entity_values(), [], root=tmp_path) == (
+        "C:\\Users\\jane.doe\\AppData\\Roaming\\kit\\DC", str(kit))
+
+
+def test_a_url_blocks_an_extracted_class_by_its_host_never_by_a_file_name(tmp_path, monkeypatch):
+    """An extracted member named as an attacker URL's last segment does not
+    block its class's leave (a file of that name stands in any archive or
+    capture); a member under a folder named as the URL's host does."""
+    from core import coverage_ledger as cl
+    from core import evidence_leave
+    unit = tmp_path / "exports" / "http_objects"
+    obj, other, mirrored = unit / "svc_kit.exe", unit / "gate" / "index", unit / "dl.example.net" / "svc_kit.exe"
+    for f in (obj, other, mirrored):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"")
+    url = "http://dl.example.net/kit/svc_kit.exe"
+    monkeypatch.setattr(evidence_leave, "attacker_entities", lambda c: [url, "http://dl.example.net/gate/"])
+    facts = cl._LeaveFacts(tmp_path, set())
+    assert cl.entity_in_members(str(unit), [str(other), str(obj)], facts.entity_values(), [], root=tmp_path) is None
+    hit = cl.entity_in_members(str(unit), [str(obj), str(mirrored)], facts.entity_values(), [], root=tmp_path)
+    assert hit is not None and hit[1] == str(mirrored)
+    assert facts.names_entity("dl.example.net/svc_kit.exe")
+    assert not facts.names_entity("svc_kit.exe") and not facts.names_entity("gate/index")
+    assert cl._class_left(str(unit), [str(obj)], {}, facts, {})["kind"] == "empty"
+    assert cl._class_left(str(unit), [str(mirrored)], {}, facts, {}) == {}

@@ -97,6 +97,7 @@ def _projection_summary(case_dir: str | os.PathLike) -> dict[str, Any]:
         "counts": {k: len(v) for k, v in by_status.items()},
         "stale_sections": by_status.get("stale") or [],
         "missing_sections": by_status.get("missing") or [],
+        "incomplete_sections": by_status.get("incomplete") or [],
         "current_sections": by_status.get("current") or [],
     }
 
@@ -188,6 +189,9 @@ def build_current_investigation_state(
     has_beliefs = bool(claim_snap.get("has_graph"))
     open_conflict_n = len(claim_snap.get("open_conflicts") or [])
     needs_n = len(needs_review)
+    # The report gate holds on claims and conclusions under review
+    # (core.dependency_index.reviews_open); other kinds are only counted.
+    held_n = sum(1 for n in needs_review if n.get("kind") in ("claim", "conclusion"))
 
     guidance = [
         "You are the investigator — explore freely; this snapshot grounds the report.",
@@ -207,11 +211,14 @@ def build_current_investigation_state(
         guidance.append(
             f"Open Conflict Findings ({open_conflict_n}) must appear in the main report body."
         )
-    if needs_n:
+    if held_n:
         guidance.append(
-            f"{needs_n} node(s) are needs_review — re-validate (claim.revalidate, "
-            "citing the calls that re-read the evidence) or supersede; what stays "
-            "under review is reported as a limitation."
+            f"{held_n} finding(s) or conclusion(s) are needs_review — the report gate "
+            "holds until each is settled: re-validate (claim.revalidate, citing "
+            "the calls that re-read the evidence), record again with supersedes= what "
+            "a re-read shows instead, or withdraw last; a conclusion whose basis was "
+            "withdrawn or revised is promoted again (claim.promote_conclusion with "
+            "supersedes=)."
         )
     actionable_n = sum(
         task_counts.get(s, 0)
@@ -303,7 +310,15 @@ def record_deliverable(
 
     Does not treat Markdown as source of truth — only tracks path/hash/source
     on the report projection manifest for continuity.
+
+    The record of a case report is written whole: a report the analyst's
+    tools wrote is finished and has no stage, so the stage an earlier write
+    left (an exit report on this same path in a one-host case) is cleared
+    and the stage slot names this file. A host's report is one deliverable
+    of several and never holds the stage slot: its write leaves the stage
+    with the case report it names, which a reader still shows first.
     """
+    from core.report_exit import is_host_deliverable
     from core.report_projection import load_manifest, save_manifest
 
     root = Path(case_dir).resolve()
@@ -317,9 +332,17 @@ def record_deliverable(
     manifest["last_assembled_path"] = str(output_path)
     manifest["last_assembled_format"] = "markdown"
     manifest["last_deliverable_source"] = source
+    if not is_host_deliverable(output_path, root):
+        for key in ("report_stage", "report_stage_at", "report_stage_reason"):
+            manifest.pop(key, None)
+        manifest["report_stage_path"] = str(output_path)
     if digest:
         manifest["last_deliverable_sha256"] = digest
     save_manifest(root, manifest)
+    # Every deliverable also under its own name, with the state it was
+    # written from: a host report's standing outlives the next write.
+    from core.report_exit import stamp_deliverable
+    stamp_deliverable(root, output_path, source, content)
     return {
         "success": True,
         "output_path": str(output_path),

@@ -18,10 +18,11 @@ import os
 import re
 import shutil
 import time
+from functools import partial
 from typing import Any, Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
-mcp = FastMCP("enrichment")
+mcp = ToolServer("enrichment")
 
 
 def _env(var: str) -> Optional[str]:
@@ -34,6 +35,34 @@ def _env(var: str) -> Optional[str]:
     counts as unset.
     """
     return (os.environ.get(var) or "").strip() or None
+
+
+# The variables each keyed service reads. One table for the look-ups, the
+# availability probes (tools.tool_capabilities.AVAILABILITY_PROBES: the
+# manifest mark, the tool board, the run-start line) and atlas doctor, so a
+# mark and a look-up cannot disagree.
+KEY_VARS: dict[str, tuple[str, ...]] = {
+    "virustotal": ("VIRUSTOTAL_API_KEY",),
+    "abuseipdb": ("ABUSEIPDB_API_KEY",),
+    "otx": ("OTX_API_KEY",),
+    "urlscan": ("URLSCAN_API_KEY",),
+    "misp": ("MISP_URL", "MISP_API_KEY"),
+}
+
+
+def configured(service: str) -> str:
+    """The names of ``service``'s variables when every one is set (read as
+    the look-ups read them), else "". Never a value."""
+    names = KEY_VARS[service]
+    return ", ".join(names) if all(_env(v) for v in names) else ""
+
+
+# The availability probes, one per service.
+_vt_configured = partial(configured, "virustotal")
+_abuseipdb_configured = partial(configured, "abuseipdb")
+_otx_configured = partial(configured, "otx")
+_urlscan_configured = partial(configured, "urlscan")
+_misp_configured = partial(configured, "misp")
 
 
 # Retried statuses: a throttle or a transient server fault is worth one more
@@ -183,6 +212,10 @@ def _persist(kind: str, indicator: str, result: dict) -> Optional[str]:
         return None
 
 
+# The digests VirusTotal's file look-up takes, in hex.
+_FILE_HASH = re.compile(r"[0-9A-Fa-f]{32}|[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64}")
+
+
 @mcp.tool()
 def vt_lookup_hash(file_hash: str) -> dict:
     """
@@ -193,6 +226,14 @@ def vt_lookup_hash(file_hash: str) -> dict:
     key = _env("VIRUSTOTAL_API_KEY")
     if not key:
         return _no_key("VirusTotal")
+    file_hash = str(file_hash).strip()
+    if not _FILE_HASH.fullmatch(file_hash):
+        # A path or a file name is no digest: the service would answer 404,
+        # which reads as "never seen this file", and a case path would leave
+        # the host. Refused before any request.
+        return {"success": False, "hash": file_hash,
+                "error": "file_hash is not an MD5, SHA-1 or SHA-256 in hex; nothing was looked up. "
+                         "hash.hash_file prints the hashes of a file."}
     data, err = _request_json(
         "VirusTotal", "GET",
         f"https://www.virustotal.com/api/v3/files/{file_hash}",
@@ -825,18 +866,17 @@ def enrichment_status() -> dict:
         "/var/lib/ieee-data/oui.txt",
     )
     oui_ok = any(os.path.isfile(p) for p in oui_paths)
+    from core.paths import program_fault
     return {
         # Empty-string .env entries must count as unset (bool("") is False).
         # Read live, like every lookup does — a key added through the
         # dashboard takes effect without restarting the process, and this
         # never reports a service as configured that a lookup would then
         # reject.
-        "virustotal": bool(_env("VIRUSTOTAL_API_KEY")),
-        "abuseipdb": bool(_env("ABUSEIPDB_API_KEY")),
-        "otx": bool(_env("OTX_API_KEY")),
-        "urlscan": bool(_env("URLSCAN_API_KEY")),
-        "misp": bool(_env("MISP_URL") and _env("MISP_API_KEY")),
-        "machinae": shutil.which("machinae") is not None,
+        **{service: bool(configured(service)) for service in KEY_VARS},
+        # Installed means it starts: a machinae that resolves and dies on an
+        # import answers every lookup with a refusal.
+        "machinae": bool((prog := shutil.which("machinae")) and not program_fault(prog)),
         "whois": _whois_binary() is not None,
         "oui_lookup": oui_ok,
         "note": ("Set VIRUSTOTAL_API_KEY, ABUSEIPDB_API_KEY, OTX_API_KEY, "

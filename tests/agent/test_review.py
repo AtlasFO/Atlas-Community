@@ -640,3 +640,59 @@ def test_the_recorded_objective_is_the_question_when_none_is_given(case_dir, mon
     reviewer, client = _reviewer(case_dir)
     reviewer.review(RUN_STATS, trace_path=other)
     assert "(not provided)" in client.messages[1]["content"]
+
+
+def test_the_reviewer_is_given_the_questions_without_the_answers_to_confirm(tmp_path):
+    """The recorded objective carries the analyst's list of answers to
+    confirm with its tool how-to; the review grades against the questions."""
+    from agent import cli
+    from agent.review import recorded_question
+    from core.investigation_tasks import WEAK_HEADER, strip_weak_block, weak_answer_block
+    from core.run_state import record_objective
+    from types import SimpleNamespace
+    from tests import _weak_case as wc
+    case = wc.make_case(tmp_path)
+    wc.close(case, 0, wc.WEAK, "SUSPECTED")
+    objective = cli._resolve_case_question(SimpleNamespace(question=None), case)
+    assert WEAK_HEADER in objective and objective.endswith(weak_answer_block(case))
+    record_objective(case, text=objective, source="tasks", trace_path=str(case / "analysis" / "CASE-A_trace.json"))
+    assert recorded_question(case) == wc.Q_ACC == strip_weak_block(objective)
+    # a request that quotes the header inside a line is not cut
+    assert strip_weak_block(f"Review the '{WEAK_HEADER} (' list of the last report.") \
+        == f"Review the '{WEAK_HEADER} (' list of the last report."
+
+
+def test_the_run_objective_adds_the_answers_to_confirm_and_a_question_flag_is_untouched(tmp_path):
+    """Run and resume: an answered request whose answer rests below the
+    answer floor follows the objective (the open requests, or every request
+    of the brief when none is open); -q is the objective as given."""
+    from types import SimpleNamespace
+    from agent import cli
+    from core.investigation_tasks import weak_answer_block
+    from tests import _weak_case as wc
+    case = wc.make_case(tmp_path)
+    args = SimpleNamespace(question=None)
+    wc.close(case, 0, wc.WEAK, "SUSPECTED")
+    block = weak_answer_block(case)
+    assert block and cli._resolve_case_question(args, case) == wc.Q_ACC + block
+    wc.close(case, 1, wc.ACCOUNT, "CONFIRMED")
+    assert cli._resolve_case_question(args, case) == (
+        "Investigate the following open requests:\n- " + wc.Q_IP + "\n- " + wc.Q_ACC + block)
+    assert cli._resolve_case_question(SimpleNamespace(question="Who ran the beacon?"), case) == "Who ran the beacon?"
+    assert not cli.question_was_defaulted(args, case) and cli._objective_source(args, case) == "tasks"
+
+
+def test_a_defaulted_objective_is_read_without_the_answers_to_confirm(tmp_path):
+    from types import SimpleNamespace
+    from agent import cli
+    from core.investigation_tasks import DEFAULT_OBJECTIVE, weak_answer_block
+    from tests import _weak_case as wc
+    case = wc.make_case(tmp_path, (wc.Q_IP,))
+    args = SimpleNamespace(question=None)
+    wc.close(case, 0, wc.WEAK, "SUSPECTED")
+    block = weak_answer_block(case)
+    assert block and cli._resolve_case_question(args, case) == wc.Q_IP + block
+    # the brief no longer names a request; the store still holds the weak answer
+    (case / "CASE.md").write_text("**Case ID:** CASE-A\n", encoding="utf-8")
+    assert cli._resolve_case_question(args, case) == DEFAULT_OBJECTIVE + block
+    assert cli.question_was_defaulted(args, case) and cli._objective_source(args, case) == "default"

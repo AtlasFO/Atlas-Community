@@ -77,7 +77,12 @@ def test_conflict_and_resolve(tmp_path: Path):
     assert r["success"]
     g2 = load_graph(case)
     assert g2["nodes"][x["node_id"]]["status"] == "superseded"
-    assert g2["nodes"][a["node_id"]]["status"] == "superseded"
+    # The loser is shown wrong by the winner: withdrawn with a reason that
+    # names the winner and the conflict, never superseded by it.
+    assert g2["nodes"][a["node_id"]]["status"] == "withdrawn"
+    assert g2["nodes"][a["node_id"]]["withdraw_reason"].startswith(f"shown wrong by {b['node_id']} ({x['node_id']})")
+    assert not g2["nodes"][a["node_id"]].get("superseded_by")
+    assert g2["nodes"][x["node_id"]]["winning_claim_id"] == b["node_id"]
     assert g2["nodes"][b["node_id"]]["status"] in ("new", "unchanged", "updated")
 
 

@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 from ._match import lineage_evidence_text, printed_name
 
@@ -50,10 +50,88 @@ class _ExternalFactRule:
     evidence_ok: re.Pattern[str]
     remediation: str
     name_group: int = 0
+    # A rule whose evidence is a tool's verdict, not a marker: called with
+    # the cited calls and the run start, it replaces ``evidence_ok``.
+    verdict: Optional[Callable[[list, Optional[float]], bool]] = None
 
 
 def _re(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern, re.IGNORECASE | re.DOTALL)
+
+
+# ── Family-name grammar ──────────────────────────────────────────────────────
+
+# Names of network protocols, transport and application layers, Windows
+# management interfaces and runtimes a DFIR reader uses as adjectives
+# ("an SMB beacon", "the PowerShell loader"): universal knowledge, not a
+# list of families. They are plain words, never a name.
+_PROTOCOL_WORDS = frozenset({
+    "smb", "http", "https", "dns", "tcp", "udp", "rdp", "ssh", "ftp", "smtp", "imap", "ldap",
+    "kerberos", "ntlm", "wmi", "winrm", "powershell", ".net", "net", "tls", "ssl", "socks",
+    "icmp", "webdav", "vpn", "api",
+})
+_PROTO = r"(?i:\.NET|" + "|".join(sorted((w for w in _PROTOCOL_WORDS if w != ".net"), key=len,
+                                          reverse=True)) + r")\b"
+# A class noun before the name ("the implant is X", "Malware identified as
+# X"), in any case; a countable noun singular or plural ("the implants are X").
+_NOUN_FIRST = (r"malware|ransomware|"
+               r"(?:implant|beacon|trojan|backdoor|loader|stealer|rootkit|rat|toolkit|framework)s?")
+# A class noun after the name ("a X loader", "the X RAT"): lowercase, which
+# keeps a product's title-case name ("Microsoft Malware Protection") out;
+# RAT is the one class acronym written in capitals. Limit: a title-case
+# class noun ("The X Loader dropped") binds nothing.
+_CLASS_NOUN = r"(?:malware|ransomware|(?:implant|beacon|trojan|backdoor|loader|stealer|rootkit|rat|RAT)s?)\b"
+# A name word: capitalised, with '&' (ATT&CK) and dotted segments inside, so
+# a scanner's dotted name ("Win.Trojan.X-1") and a file name ("X.dll") stay
+# one word and printed_name decides on the whole. Limit: a vendor name joined
+# by ':' or '/' ("Trojan:Win32/X.A", "Gen:Variant.X") binds only its first
+# segment, which any cited output printing that word grounds.
+_NAME_WORD = r"[A-Z][\w&-]{2,}(?:\.[\w-]{2,})*"
+# The detection a verb names before the name: "matches the YARA rule X" and
+# "matches signature X" bind X, the rule name a scanner prints. A scanner's
+# verdict verb ("detected as X", "flagged as X") binds like "identified as".
+_HOP = r"(?:(?:[\w&.-]+\s+)?(?i:rules?|signatures?|detection|verdict)\s+)?"
+_VERB = (r"(?:(?:was|is|were|are)\s+)?(?:(?:identified|classified|attributed|recogni[sz]ed|known|"
+         r"named|confirmed|assessed|detected|flagged|reported|labell?ed|tagged)\s+(?:as|to\s+be|to)|"
+         r"consistent\s+with|matches|is|was|are|were|named|called)\s+(?:the\s+|a\s+|an\s+)?" + _HOP)
+
+
+def _family_claim(name: str, protocol_run: bool) -> re.Pattern[str]:
+    """Both orders of a name bound to a class noun, each match a lookahead:
+    finditer tries every position, so an opener that binds nothing ("The
+    implant") does not consume the "implant is X" after it. With
+    ``protocol_run`` a run of protocol words may stand between the name and
+    the noun ("X SMB beacon" binds X). Limit: a verb that does not follow the
+    class noun directly ("... and is X", "X was the implant") binds nothing."""
+    after = rf"\s+(?:{_PROTO}\s+)*" if protocol_run else r"\s+"
+    body = (rf"\b(?i:{_NOUN_FIRST})\b(?:\s+family)?\s+{_VERB}{name}"
+            rf"|\b{name}{after}{_CLASS_NOUN}")
+    return re.compile(rf"(?=(?:{body}))", re.DOTALL)
+
+
+# ATLAS_EXTERNAL_LOOKUP_FIRST: a protocol word is never the name's second
+# word. Switched off, it may be ("X SMB beacon" binds "X SMB").
+_FAMILY_CLAIM_V2 = _family_claim(rf"({_NAME_WORD}(?:\s+(?!{_PROTO}){_NAME_WORD})?)", True)
+_FAMILY_CLAIM_V1 = _family_claim(rf"({_NAME_WORD}(?:\s+{_NAME_WORD})?)", False)
+
+def _file_verdict(cited: list[dict], run_start: Optional[float]) -> bool:
+    """A cited call returned a verdict on a file: a yara match of a rule the
+    analyst did not write (the match fields printed_name reads), or a
+    VirusTotal hash result some engine calls malicious. A scan with no
+    match, a look-up that found nothing (a 404) or that failed verified
+    nothing: that the check ran is not its result. Limit: the verdict is
+    not tied to the hash the finding states."""
+    from core.indicators import _output_text
+    from ._match import analyst_authored_rule, yara_matches
+    for e in cited:
+        if str(e.get("cmd") or "").startswith("<py>:yara_"):
+            if not analyst_authored_rule(e, run_start) and yara_matches(e):
+                return True
+        elif "vt_lookup_hash" in str(e.get("mcp_tool") or e.get("cmd") or "") and e.get("success") is not False:
+            text = _output_text(e, 4_000_000)
+            if any(int(n) > 0 for n in re.findall(r"[\"']malicious[\"']\s*:\s*(\d+)", text)):
+                return True
+    return False
 
 
 # ── Claim detectors + required evidence markers ──────────────────────────────
@@ -152,13 +230,10 @@ _RULES: tuple[_ExternalFactRule, ...] = (
             r"\b(?:MD5|SHA-?1|SHA-?256|hash|[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64})\b"
             r")"
         ),
-        evidence_ok=_re(
-            r"(?:vt_lookup_hash|enrich\.vt_lookup_hash|virustotal|"
-            r"last_analysis_stats|malicious[\"']?\s*:\s*\d|"
-            r"yara\.scan|yara_scan)"
-        ),
+        evidence_ok=_re(r"(?!x)x"),   # a verdict must occur; see _file_verdict
+        verdict=_file_verdict,
         remediation=(
-            "Cite enrich.vt_lookup_hash (or a yara.scan_* hit that names the "
+            "Cite enrich.vt_lookup_hash (or a yara.scan_file hit that names the "
             "family) before asserting malware identity at CONFIRMED/LIKELY."
         ),
     ),
@@ -168,21 +243,12 @@ _RULES: tuple[_ExternalFactRule, ...] = (
     # the cited evidence printed it. Grammar only - no list of families.
     _ExternalFactRule(
         id="malware_family_attribution",
-        claim=re.compile(
-            r"(?:\b(?:malware|implant|beacon|trojan|backdoor|loader|stealer|"
-            r"ransomware|rootkit|rat|toolkit|framework)\b(?:\s+family)?\s+"
-            r"(?:(?:was|is|were|are)\s+)?(?:(?:identified|classified|attributed|"
-            r"recogni[sz]ed|known|named|confirmed|assessed)\s+(?:as|to\s+be|to)|"
-            r"consistent\s+with|matches|is|was|named|called)\s+(?:the\s+|a\s+|an\s+)?"
-            r"([A-Z][\w-]{2,}(?:\s+[A-Z][\w-]{2,})?)"
-            r"|\b([A-Z][\w-]{2,}(?:\s+[A-Z][\w-]{2,})?)\s+"
-            r"(?:malware|implant|beacon|trojan|backdoor|loader|stealer|ransomware|"
-            r"rootkit|rat)\b)",
-            re.DOTALL),
+        claim=_FAMILY_CLAIM_V1,
         evidence_ok=_re(r"(?!x)x"),   # the name itself must occur; see check()
         remediation=(
             "Name the family only when a cited scanner, rule hit or lookup "
-            "(yara, capa, clamscan, enrich.vt_lookup_hash) printed that name, "
+            "(yara.scan_file, misc.capa_analyze, misc.clamscan_file, "
+            "enrich.vt_lookup_hash) printed that name, "
             "and cite that call - or downgrade to SUSPECTED and state the "
             "attribution as a hypothesis."
         ),
@@ -213,33 +279,6 @@ _RULES: tuple[_ExternalFactRule, ...] = (
     ),
 )
 
-# Names of network protocols, transport and application layers, Windows
-# management interfaces and runtimes a DFIR reader uses as adjectives
-# ("an SMB beacon", "the PowerShell loader"): universal knowledge, not a
-# list of families. They are plain words, never a name.
-_PROTOCOL_WORDS = frozenset({
-    "smb", "http", "https", "dns", "tcp", "udp", "rdp", "ssh", "ftp", "smtp", "imap", "ldap",
-    "kerberos", "ntlm", "wmi", "winrm", "powershell", ".net", "net", "tls", "ssl", "socks",
-    "icmp", "webdav", "vpn", "api",
-})
-_PROTO = r"(?i:\.NET|" + "|".join(sorted((w for w in _PROTOCOL_WORDS if w != ".net"), key=len,
-                                          reverse=True)) + r")\b"
-_CLASS_NOUN = r"(?:malware|implant|beacon|trojan|backdoor|loader|stealer|ransomware|rootkit|rat)\b"
-_NAME_WORD = r"[A-Z][\w-]{2,}"
-_NAME_V2 = rf"({_NAME_WORD}(?:\s+(?!{_PROTO}){_NAME_WORD})?)"
-# ATLAS_EXTERNAL_LOOKUP_FIRST: a run of protocol words may stand between the
-# name and the class noun ("<Name> SMB beacon" binds "<Name>"), and a
-# protocol word is never the name's second word.
-_FAMILY_CLAIM_V2 = re.compile(
-    r"(?:\b(?:malware|implant|beacon|trojan|backdoor|loader|stealer|"
-    r"ransomware|rootkit|rat|toolkit|framework)\b(?:\s+family)?\s+"
-    r"(?:(?:was|is|were|are)\s+)?(?:(?:identified|classified|attributed|"
-    r"recogni[sz]ed|known|named|confirmed|assessed)\s+(?:as|to\s+be|to)|"
-    r"consistent\s+with|matches|is|was|named|called)\s+(?:the\s+|a\s+|an\s+)?"
-    + _NAME_V2 + r"|\b" + _NAME_V2 + rf"\s+(?:{_PROTO}\s+)*" + _CLASS_NOUN + ")",
-    re.DOTALL)
-
-
 def _lookup_first() -> bool:
     from core.envfile import env_flag
     return env_flag("ATLAS_EXTERNAL_LOOKUP_FIRST")
@@ -263,8 +302,10 @@ def check(ctx) -> Optional[dict]:
     desc = ctx.description or ""
     # What the cited calls printed, and which tools they were: that a
     # verifying tool ran is the trace's record of the call, not the
-    # analyst's words; its arguments are left out.
-    evidence = f"{lineage_evidence_text(ctx)} \n {_cited_tool_names(ctx)}"
+    # analyst's words; its arguments are left out. A call recorded as failed
+    # verified nothing: a look-up without its key is recorded with the
+    # service's name in its error.
+    evidence = f"{lineage_evidence_text(ctx, successful_only=True)} \n {_cited_tool_names(ctx)}"
 
     if _PARAMETRIC_SOURCE_RE.search(desc):
         return {
@@ -296,7 +337,7 @@ def check(ctx) -> Optional[dict]:
                          if n and not any(printed_name(e, n, run_start) for e in cited)]
                 if not names:
                     continue
-                return _lookup_first_refusal(rule, names[0], desc, cited)
+                return _lookup_first_refusal(rule, names[0], desc, cited, ctx)
             printed = _cited_tool_text(ctx).lower()
             names = [_claimed_name(m) for m in rule.claim.finditer(desc)]
             names = [n for n in names if n and n.lower() not in printed]
@@ -306,18 +347,20 @@ def check(ctx) -> Optional[dict]:
         else:
             if not rule.claim.search(desc):
                 continue
-            if rule.evidence_ok.search(evidence):
+            if (rule.verdict(_cited_entries(ctx), _run_start(ctx)) if rule.verdict
+                    else rule.evidence_ok.search(evidence)):
                 continue
             if rule.id in _INTEL_RATEABLE and _intel_grounded(ctx, desc):
                 continue
         return {
             "gate": "external_knowledge_grounding",
             "success": False,
-            "error": (
+            "error": _mark_unavailable(
                 f"[external_knowledge_grounding:{rule.id}] CONFIRMED/LIKELY "
                 f"external-world fact requires a verifying tool result in the rows of "
                 f"a cited call (input_call_ids; text in supporting_evidence is not a row). "
-                + (f"No cited output prints the name {named!r}. " if named else "")
+                + (f"No cited output prints the name {named!r}. {_brief_sentence(ctx, named)[0]}"
+                   if named else "")
                 + rule.remediation
                 + ("" if "SUSPECTED" in rule.remediation
                    else " Or record it at SUSPECTED, naming what would verify it.")
@@ -362,12 +405,14 @@ def _cited_tool_text(ctx) -> str:
 
 def _cited_tool_names(ctx) -> str:
     """The names of the tools the cited calls ran (a typed tool's name, else
-    the program a command line starts with), without their arguments."""
+    the program a command line starts with), without their arguments. A
+    call recorded as failed is left out: a look-up that answered "not
+    configured" ran no check."""
     by_id = getattr(ctx.idx, "by_call_id", {}) or {}
     names = []
     for c in list(ctx.input_call_ids or []) + [ctx.linked_call_id]:
         e = by_id.get(c) if c else None
-        if not isinstance(e, dict):
+        if not isinstance(e, dict) or e.get("success") is False:
             continue
         cmd = str(e.get("mcp_tool") or e.get("cmd") or "").strip()
         cmd = cmd[len("<py>:"):] if cmd.startswith("<py>:") else cmd
@@ -429,22 +474,51 @@ def _file_to_scan(desc: str, cited: list[dict]) -> str:
     return files[0] if files else ""
 
 
-def _lookup_first_refusal(rule, name: str, desc: str, cited: list[dict]) -> dict:
+# The scanners a family refusal names for a file, in the order it offers
+# them; a hash goes to enrich.vt_lookup_hash.
+_SCAN_TOOLS = ("yara.scan_file", "misc.capa_analyze", "misc.clamscan_file")
+_VT_HASH = "enrich.vt_lookup_hash"
+
+
+def _lookup_first_refusal(rule, name: str, desc: str, cited: list[dict], ctx=None) -> dict:
     """The refusal leads with the check to run, ready to call; the
-    downgrade comes last."""
+    downgrade comes last. A check this run cannot call is named once with
+    its mark and never offered; with none left the SUSPECTED route leads.
+    What a second gate's refusal keeps of this one is its head, so the name,
+    the brief's id, the marks and the route come before the long arguments."""
     target = _file_to_scan(desc, cited)
     hashes = _HASH_RE.findall(desc)
+    gone = _unavailable((*_SCAN_TOOLS, _VT_HASH))
+    scanners = [t for t in _SCAN_TOOLS if t not in gone]
+    vt_ok = _VT_HASH not in gone
     checks, ready = [], None
-    if target:
-        ready = {"tool": "yara.scan_file", "args": {"file_path": target}}
-        checks.append(f"yara.scan_file(file_path={target!r}) with the installed rule set (leave "
-                      "rules_path out), or misc.capa_analyze or misc.clamscan_file on it")
-    if hashes:
-        ready = ready or {"tool": "enrich.vt_lookup_hash", "args": {"file_hash": hashes[0]}}
-        checks.append(f"enrich.vt_lookup_hash({hashes[0]!r})")
+    if target and scanners:
+        if scanners[0] == "yara.scan_file":
+            ready = {"tool": "yara.scan_file", "args": {"file_path": target}}
+            rest = " or ".join(scanners[1:])
+            checks.append(f"yara.scan_file(file_path={target!r}) with the installed rule set (leave "
+                          "rules_path out)" + (f", or {rest} on it" if rest else ""))
+        else:
+            checks.append(f"{' or '.join(scanners)} on {target!r}")
+    if hashes and vt_ok:
+        ready = ready or {"tool": _VT_HASH, "args": {"file_hash": hashes[0]}}
+        checks.append(f"{_VT_HASH}({hashes[0]!r})")
     if not checks:
-        checks.append("yara.scan_file, misc.capa_analyze or misc.clamscan_file on the file that "
-                      "carries it, or enrich.vt_lookup_hash on its hash")
+        # No check fits the file or hash the finding states (or it states
+        # neither): the other check still runs on what the model can fetch,
+        # the file or the file's hash, with no ready call (its argument is
+        # not known).
+        if scanners:
+            checks.append(" or ".join(scanners) + " on the file that carries it")
+        if vt_ok:
+            checks.append(f"{_VT_HASH} on " + (f"the SHA-256 of {target!r} (hash.hash_file prints it)" if target
+                                             else "its hash"))
+    # The checks the finding's file or hash calls for (both when it names
+    # neither); of these, the ones this run cannot call are named once. With
+    # no check left, every one of them is named.
+    named = ((_SCAN_TOOLS if target or not hashes else ()) + ((_VT_HASH,) if hashes or not target else ())
+             if checks else (*_SCAN_TOOLS, _VT_HASH))
+    cannot = [t for t in named if t in gone]
     item_id = None
     try:
         from core.deferred_intents import work_order_on
@@ -457,40 +531,159 @@ def _lookup_first_refusal(rule, name: str, desc: str, cited: list[dict]) -> dict
                                         status="proposed")["call_id"]
     except Exception:  # noqa: BLE001 - the refusal stands without its item
         item_id = None
+    brief, ac = _brief_sentence(ctx, name)
+    route = ("record what the output shows without the name at the tier it supports, and the attribution "
+             f"as a SUSPECTED hypothesis {f'citing {ac} in the text and ' if ac else ''}naming what would verify it.")
+    if checks:
+        body = ((f"Do not call {' or '.join(cannot)}. " if cannot else "")
+                + f"Check it: {'; '.join(checks)}. Cite that call; the name is grounded by a match or a "
+                f"result that prints it, not by a rule you write. Without a scanner result, {route}")
+    else:
+        body = (f"No check can run in this run{': ' + ', '.join(cannot) if cannot else ''}. "
+                f"{route[:1].upper()}{route[1:]} A name is grounded only by a cited match or result that "
+                "prints it, not by a rule you write.")
     return {
         "gate": "external_knowledge_grounding",
         "success": False,
         **({"work_item": item_id} if item_id else {}),
-        "error": (
+        "error": _mark_unavailable(
             f"[external_knowledge_grounding:{rule.id}] No cited output prints the name {name!r}. "
-            f"Check it: {'; '.join(checks)}. Cite that call; the name is grounded by a match or "
-            "a result that prints it, not by a rule you write. Without a scanner result, record "
-            "what the output shows without the name at the tier it supports, and the attribution "
-            "as a SUSPECTED hypothesis naming what would verify it."),
+            f"{brief}{body}", gone),
         "detail_gate": rule.id,
         "unverified_name": name,
         **({"ready_call": ready} if ready else {}),
     }
 
 
+def _brief_sentence(ctx, name: str) -> tuple[str, str]:
+    """``(sentence, ac-id)`` when the analyst's prior knowledge names
+    ``name`` (word-bounded, any case): the id of the active analyst-context
+    entry whose text carries it, else a bullet of the brief's prior-knowledge
+    section with no entry (no id). ``("", "")`` otherwise; the brief's
+    questions and scope are never read. The statement stays the analyst's
+    word: it is a hypothesis until a cited output prints the name
+    (core.case_knowledge.CONTRACT)."""
+    import os
+    from .negative_completeness import _case_dir
+    case = _case_dir(ctx) if ctx is not None else None
+    if not name or not isinstance(case, (str, os.PathLike)):
+        return "", ""
+    word = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)", re.IGNORECASE)
+    try:
+        from core.analyst_context import list_context
+        ac = next((str(e.get("id") or "") for e in list_context(case, active_only=True)
+                   if word.search(str(e.get("text") or ""))), "")
+        if not ac:
+            from core.case_knowledge import section_text
+            from core.investigation_tasks import read_case_markdown
+            if not word.search(section_text(read_case_markdown(case))):
+                return "", ""
+    except Exception:  # noqa: BLE001 - no readable brief, no sentence
+        return "", ""
+    return (f"The brief names it{f' ({ac})' if ac else ''}: the analyst's word, not evidence, so at most "
+            "a SUSPECTED hypothesis until a cited output prints it. "), ac
+
+
+# A tool a refusal of this gate names, with its call expression when one
+# follows (quoted arguments kept whole).
+_TOOL_CALL_RE = re.compile(r"\b(?:enrich|yara|misc)\.\w+(?:\((?:[^()'\"]|'[^']*'|\"[^\"]*\")*\))?")
+
+
+def _unavailable(tools) -> dict[str, str]:
+    """``{tool: why}`` for each of ``tools`` this run cannot call: the
+    availability mark's own words (tools.tool_capabilities.unavailable_tools,
+    a missing key included), else a program or module the tool needs. {}
+    when the marks cannot be read."""
+    try:
+        from tools.tool_capabilities import _not_installed, is_installed, unavailable_tools
+        marks, missing = unavailable_tools(), _not_installed()
+    except Exception:  # noqa: BLE001 - no marks, nothing marked
+        return {}
+    out = {}
+    for t in dict.fromkeys(tools):
+        why = marks.get(t) or ("" if is_installed(t, missing) else "not installed on this host")
+        if why:
+            out[t] = why
+    return out
+
+
+def _mark_unavailable(text: str, gone: Optional[dict[str, str]] = None) -> str:
+    """``text`` with each tool it names that this run cannot call marked
+    once, after its first call expression ("enrich.vt_lookup_hash('...')
+    (unavailable in this run: no VIRUSTOTAL_API_KEY configured)"), so a
+    refusal never sends the model to a call that fails."""
+    if gone is None:
+        gone = _unavailable(m.group(0).split("(", 1)[0] for m in _TOOL_CALL_RE.finditer(text))
+    seen: set[str] = set()
+
+    def mark(m: "re.Match[str]") -> str:
+        tool = m.group(0).split("(", 1)[0]
+        if tool not in gone or tool in seen:
+            return m.group(0)
+        seen.add(tool)
+        return f"{m.group(0)} (unavailable in this run: {gone[tool]})"
+    return _TOOL_CALL_RE.sub(mark, text) if gone else text
+
+
+# A negation opening a binding ("is NOT X") denies the name it would bind,
+# and so does one directly before it ("is not a X loader", "No X loader
+# was found"). Limit: a negation further back ("found no sign of a X
+# loader") does not reach the binding, and "not only a X loader" binds
+# nothing.
+_NEGATIONS = frozenset({"not", "no", "never"})
+_NEGATED = re.compile(r"\b(?i:not|no|never|neither|nor|without)\s+(?:(?i:a|an|the|any)\s+)?$")
+_ATTACK_ID = re.compile(r"T\d{4}(?:\.\d{3})?")
+_PARTICIPLE = re.compile(r"[A-Z][a-z]+ed")
+_BARE_COPULA = re.compile(r"\b(?:is|was|were|are)\s+(?:the\s+|a\s+|an\s+)?$")
+# Where a sentence opens: a word there is capitalised by grammar.
+_SENTENCE_OPEN = re.compile(r"(?:^|[.;:!?]\s+|\n\s*)$")
+
+
 def _claimed_name(m: "re.Match[str]") -> str:
     """The family or tool name a match binds to a malware-class noun, or ''
-    when the capitalised words are sentence grammar rather than a name."""
+    when the capitalised words are sentence grammar rather than a name.
+    A compound binds its head ("X-based", "X-derived" -> X; "UPX-packed" ->
+    UPX, grounded once a cited output prints it); the ATT&CK id shape and
+    the words of the shared vocabularies are plain. Limits: a hyphenated
+    two-word head keeps its hyphen ("A-B-like" -> A-B, which an output
+    printing "A B" does not ground); a one-word name ending in -ed after
+    the class noun's verb ("is Shredded", "reported as Shredded"), after a
+    bare copula ("is a Shredded loader") or opening a sentence ("Shredded
+    loader ran") is read as a participle and binds nothing, while "found a
+    Shredded loader" binds; a two-word name whose first word ends in -ed
+    ("Scattered X") binds its second word, which an output printing the
+    whole name grounds; any other capitalised word after the verb that no
+    vocabulary holds ("is Persistent") binds, and a cited output printing
+    it grounds it."""
     from .named_actor_attribution_grounding import _NAME_STOPS
-    name = next((g for g in m.groups() if g), "") or ""
-    name = name.strip()
-    words = name.split()
-    if _lookup_first():
-        def plain(w: str) -> bool:
-            return w in _NAME_STOPS or w.lower() in _GENERIC_WORDS or w.lower() in _PROTOCOL_WORDS
-        while words and plain(words[-1]):
-            words.pop()
-        while words and plain(words[0]):
-            words.pop(0)
-        return " ".join(words)
-    if not words or all(w in _NAME_STOPS or w.lower() in _GENERIC_WORDS for w in words):
+    idx = next((i for i, g in enumerate(m.groups(), 1) if g), 0)
+    words = m.group(idx).split() if idx else []
+    before = m.string[:m.start(idx)] if idx else ""
+    if not words or words[0].lower() in _NEGATIONS or _NEGATED.search(before):
         return ""
-    return name
+    # A participle opening the binding is the sentence's verb ("Recovered X
+    # loader", "Observed beacon"), never the name.
+    if _PARTICIPLE.fullmatch(words[0]) and (len(words) > 1 or _SENTENCE_OPEN.search(before)):
+        words.pop(0)
+        if not words:
+            return ""
+    # A lone participle after the class noun's verb (group 1, every _VERB
+    # form) is a state or a scanner's action ("reported as Quarantined"),
+    # as it is after a bare copula in the name-first order.
+    if (len(words) == 1 and _PARTICIPLE.fullmatch(words[0])
+            and (idx == 1 or _BARE_COPULA.search(before))):
+        return ""
+    words = [re.split(r"-(?=[a-z])", w, maxsplit=1)[0] for w in words]
+
+    def plain(w: str) -> bool:
+        return (w in _NAME_STOPS or w.lower() in _GENERIC_WORDS or w.lower() in _PROTOCOL_WORDS
+                or _ATTACK_ID.fullmatch(w) is not None)
+    # Switched off, a plain word after the name stays part of it ("X SMB").
+    while _lookup_first() and words and plain(words[-1]):
+        words.pop()
+    while words and plain(words[0]):
+        words.pop(0)
+    return " ".join(words)
 
 
 # Capitalised words that describe a malware-class noun without naming a
@@ -501,4 +694,25 @@ _GENERIC_WORDS = frozenset({
     "resident", "injected", "packed", "encrypted", "commodity", "remote",
     "access", "http", "https", "tcp", "dns", "powershell", "python", "java",
     "the", "this", "that", "an", "another", "its", "their", "our",
+    # Universal vocabularies (no family among them); a gap fails to a
+    # refusal that names the word, never to a pass. Atlas's tiers, scanner
+    # verdicts and severities:
+    "confirmed", "unconfirmed", "hunch", "suspicious", "benign", "clean", "legitimate",
+    "high", "medium", "low", "critical",
+    # the ATT&CK framework's own name:
+    "mitre", "att&ck",
+    # encodings and ciphers:
+    "base64", "hex", "xor", "aes", "rc4", "des", "utf-8", "utf-16", "unicode", "ascii", "gzip", "zlib",
+    # file formats:
+    "dll", "exe", "elf", "pe", "msi", "lnk", "iso", "zip", "jar", "apk", "macho",
+    # platforms, runtimes and servers:
+    "linux", "unix", "macos", "android", "rust", "golang", "nim", "iis", "apache", "nginx", "docker",
+    # counts and quantifiers ("Two X loaders"):
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "several", "multiple",
+    "many", "few", "some", "other",
+    # states of a process, service, session or connection, as tools print
+    # them (limit: a family written as one of these words alone binds nothing):
+    "active", "inactive", "running", "idle", "listening", "online", "offline",
+    # public scanners, rule formats and detection products:
+    "yara", "sigma", "clamav", "capa", "defender", "virustotal", "suricata", "snort", "edr",
 })

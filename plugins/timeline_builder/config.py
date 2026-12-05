@@ -7,51 +7,9 @@ from pathlib import Path
 
 import yaml
 
-# Report-quality Windows Security / Sysmon event IDs (extend via YAML).
-DEFAULT_INCLUDE_EVENT_TYPES: frozenset[str] = frozenset({
-    "process_execution",
-    "process_termination",
-    "successful_logon",
-    "failed_logon",
-    "network_logon",
-    "network_connection",
-    "network_share_access",
-    "persistence_run_key",
-    "persistence_service",
-    "persistence_scheduled_task",
-    "powershell_activity",
-    "office_document",
-    "usb_activity",
-    "privilege_escalation",
-    "remote_access",
-    "lateral_movement",
-    "executable_created",
-    "executable_deleted",
-    "security_policy_change",
-    "file_created",
-    "file_modified",
-    "file_accessed",
-    "investigation_finding",
-    "session_activity",
-})
-
 DEFAULT_MFT_TIMESTAMP_FIELDS: frozenset[str] = frozenset({
     "Created0x10",
     "LastModified0x10",
-})
-
-DEFAULT_MFT_EXTENSIONS: frozenset[str] = frozenset({
-    ".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jar",
-    ".zip", ".rar", ".7z", ".iso", ".msi", ".scr", ".hta", ".lnk",
-})
-
-DEFAULT_INCLUDE_EIDS: frozenset[int] = frozenset({
-    4624, 4625, 4634, 4647, 4648, 4672,
-    4688, 4689, 4697, 4698, 4699, 4700, 4701, 4702,
-    4720, 4722, 4723, 4724, 4728, 4732,
-    4769, 4776,
-    5140, 5145, 5156,
-    7045,
 })
 
 DEFAULT_EXCLUDE_EIDS: frozenset[int] = frozenset({0})
@@ -59,14 +17,22 @@ DEFAULT_EXCLUDE_EIDS: frozenset[int] = frozenset({0})
 
 @dataclass
 class TimelineConfig:
-    include_event_types: frozenset[str] = DEFAULT_INCLUDE_EVENT_TYPES
-    include_eids: frozenset[int] = DEFAULT_INCLUDE_EIDS
+    # No list by default: every event id, event type and file extension a
+    # reader maps enters the store, and what the timeline shows of them is
+    # decided at curation (claim values, the incident window, the fold).
+    # A case's timeline_config.yaml may name lists; an empty list admits.
+    include_event_types: frozenset[str] = frozenset()
+    include_eids: frozenset[int] = frozenset()
     exclude_eids: frozenset[int] = DEFAULT_EXCLUDE_EIDS
-    max_rows_per_artifact: int = 5000
-    max_session_rows_per_artifact: int = 800
+    # How many events the store holds beside the rows calls returned: one
+    # bound for the whole store, shared between the tables so that each
+    # keeps what it has up to an equal share (plugins.timeline_builder.seed).
+    # Not a limit on the run: every table is read to its end, and the
+    # bound decides which of its events are kept.
+    max_store_events: int = 50000
     llm_enrich: bool = False
     mft_timestamp_fields: frozenset[str] = DEFAULT_MFT_TIMESTAMP_FIELDS
-    mft_extensions: frozenset[str] = DEFAULT_MFT_EXTENSIONS
+    mft_extensions: frozenset[str] = frozenset()
     collapse_keep_interior: int = 2
     collapse_bulk_keep_interior: int = 1
     collapse_max_gap_seconds: int = 1800
@@ -77,14 +43,14 @@ class TimelineConfig:
     curate_max_unmatched_noise: int = 0
     curate_aggregate: bool = True
     curate_aggregate_min_group: int = 8
-    curate_aggregate_bucket_seconds: int = 600
+    curate_aggregate_bucket_seconds: int = 86400
 
     def passes_filter(self, event_type: str, event_id: int | None = None) -> bool:
         if event_id is not None and event_id in self.exclude_eids:
             return False
         if event_id is not None and self.include_eids and event_id not in self.include_eids:
             return False
-        return event_type in self.include_event_types
+        return not self.include_event_types or event_type in self.include_event_types
 
     @classmethod
     def load(cls, case_dir: Path | None = None) -> "TimelineConfig":
@@ -110,8 +76,7 @@ class TimelineConfig:
         inc_types = raw.get("include_event_types")
         inc_eids = raw.get("include_eids")
         exc_eids = raw.get("exclude_eids")
-        max_rows = raw.get("max_rows_per_artifact")
-        max_sess = raw.get("max_session_rows_per_artifact")
+        max_store = raw.get("max_store_events")
         mft_fields = raw.get("mft_timestamp_fields")
         mft_ext = raw.get("mft_extensions")
         collapse = raw.get("collapse") or {}
@@ -120,10 +85,7 @@ class TimelineConfig:
             include_event_types=frozenset(inc_types) if inc_types else self.include_event_types,
             include_eids=frozenset(int(x) for x in inc_eids) if inc_eids else self.include_eids,
             exclude_eids=frozenset(int(x) for x in exc_eids) if exc_eids else self.exclude_eids,
-            max_rows_per_artifact=int(max_rows) if max_rows else self.max_rows_per_artifact,
-            max_session_rows_per_artifact=(
-                int(max_sess) if max_sess else self.max_session_rows_per_artifact
-            ),
+            max_store_events=int(max_store) if max_store else self.max_store_events,
             llm_enrich=bool(raw.get("llm_enrich", self.llm_enrich)),
             mft_timestamp_fields=(
                 frozenset(mft_fields) if mft_fields else self.mft_timestamp_fields

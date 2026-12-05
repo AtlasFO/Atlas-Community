@@ -117,6 +117,21 @@ class TestObligationAndNudge:
     def test_nothing_partial_means_no_message(self):
         assert ss.format_series_nudge([]) == ""
 
+    def test_the_nudges_disposition_settles_the_rest_of_the_series(self, tmp_path):
+        """The nudge's own remedy: one member read, then a disposition
+        (misc.record_agent_message) that names the others and says why they
+        cannot change the answer. No partial series is left to nudge on."""
+        from core.execution_log import args_record
+        case = _case(tmp_path, files=WEEK)
+        rest = ", ".join(p.rsplit("/", 1)[-1] for p in WEEK[1:])
+        (case / "analysis" / "CASE_trace.json").write_text(json.dumps([
+            {"type": "tool_call", "call_id": 1, "cmd": f"strings {WEEK[0]}", "success": True},
+            {"type": "tool_call", "call_id": 2, "cmd": "<py>:misc_record_agent_message", "success": True,
+             "args": args_record({"content": f"{rest} cannot change the answer: they start after the "
+                                             "window the question asks about.", "disposition": True})}]),
+            encoding="utf-8")
+        assert ss.partially_examined_series(case) == []
+
 
 class TestResilience:
     def test_missing_case_is_inert(self, tmp_path):

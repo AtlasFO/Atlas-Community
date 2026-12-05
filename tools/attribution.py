@@ -10,12 +10,12 @@ from __future__ import annotations
 import json
 import os
 import re
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import output_safe
 from tools.mitre import load_groups, load_software, load_techniques
 
-mcp = FastMCP("attribution")
+mcp = ToolServer("attribution")
 
 _TID_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b")
 

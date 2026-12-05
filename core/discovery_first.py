@@ -516,33 +516,47 @@ def try_resolve_missing_path(
       hint: str
     """
     path = _norm(missing_path)
+    # Discovery resolves to, offers and lists only paths a tool may read
+    # (the case-scope gate's roots): it runs after that gate, so a near-miss
+    # of a file on this machine taken here would reach the tool unchecked.
+    from core.paths import OUTSIDE_ROOTS_HINT, allowed_input_roots, within_roots
+    roots = allowed_input_roots(str(case_dir) if case_dir else None)
+
+    def inside(p: str) -> bool:
+        return within_roots(p, roots)
+
+    parent = os.path.dirname(path)
+    if parent and not inside(parent):
+        hint = f"Path and parent do not exist in the case: {parent} is outside it. {OUTSIDE_ROOTS_HINT}"
+        parent = ""
+    else:
+        hint = format_missing_path_hint(path)
     result: dict[str, Any] = {
         "guessed": path,
         "resolved": None,
         "method": None,
         "candidates": [],
         "discovery_next": None,
-        "hint": format_missing_path_hint(path),
+        "hint": hint,
     }
 
     # 1) Prior discovery knowledge (compat-checked)
     if case_dir:
         known = lookup_known(case_dir, path)
-        if known:
+        if known and inside(known):
             result["resolved"] = known
             result["method"] = "known"
             return result
 
-    parent = os.path.dirname(path)
     guessed_name = os.path.basename(path)
-    parallel = _parallel_parsed_dirs(path, case_dir)
+    parallel = [d for d in _parallel_parsed_dirs(path, case_dir) if inside(d)]
 
     # 2) Unique high-confidence *compatible* sibling in existing parent
     sibling_hits: list[tuple[int, str]] = []
     if parent and os.path.isdir(parent):
         raw = _list_compatible_in_dir(parent, guessed_name)
         sibling_hits = [
-            (_rank_candidate(path, full), full) for _, full in raw
+            (_rank_candidate(path, full), full) for _, full in raw if inside(full)
         ]
         result["candidates"] = [p for _, p in sorted(
             sibling_hits, key=lambda t: t[0], reverse=True)[:8]]
@@ -556,7 +570,8 @@ def try_resolve_missing_path(
     parallel_hits: list[tuple[int, str]] = []
     for d in parallel:
         for s, full in _list_compatible_in_dir(d, guessed_name):
-            parallel_hits.append((_rank_candidate(path, full), full))
+            if inside(full):
+                parallel_hits.append((_rank_candidate(path, full), full))
     if parallel_hits:
         parallel_hits = sorted(set(parallel_hits), key=lambda t: t[0], reverse=True)
         # merge into candidates for refusal payloads
@@ -575,7 +590,7 @@ def try_resolve_missing_path(
 
     # 3) Inventory / catalog (always — even when parent exists)
     if case_dir:
-        inv_hits = _candidates_from_inventory(case_dir, path)
+        inv_hits = [p for p in _candidates_from_inventory(case_dir, path) if inside(p)]
         if inv_hits:
             result["candidates"] = list(dict.fromkeys(
                 result["candidates"] + inv_hits
@@ -601,7 +616,7 @@ def try_resolve_missing_path(
     # 5) Climb to nearest existing ancestor for listing
     climb = parent
     while climb and climb not in ("/", ""):
-        if os.path.isdir(climb):
+        if os.path.isdir(climb) and inside(climb):
             result["discovery_next"] = {
                 "tool": "misc.list_evidence_dir",
                 "arguments": {"path": climb},
@@ -673,7 +688,10 @@ def check_and_resolve_input_paths(
     Raises ``ValueError`` with a JSON-serialisable refusal dict when blocked
     (caller turns that into ToolError + PROTOCOL_MARKER).
     """
-    from core.paths import INPUT_PATH_PARAM_NAMES
+    # The evidence-role inputs only (core.paths.INPUT_PATH_PARAMS), none of a
+    # tool whose paths are remote: a container's reader resolves it, a
+    # resource may live anywhere, and a live tool's path is the endpoint's.
+    from core.paths import EVIDENCE_PATH_PARAM_NAMES, path_args
 
     # Discovery tools: still require existing *parent* when listing, but do
     # not apply invent-path auto-resolve loops against themselves.
@@ -685,9 +703,8 @@ def check_and_resolve_input_paths(
     repeat = False
 
     from core.stack import population_word
-    for key in INPUT_PATH_PARAM_NAMES:
-        val = new_args.get(key)
-        if not isinstance(val, str) or population_word(tool_name, key, val):
+    for key, val in path_args(tool_name, new_args, EVIDENCE_PATH_PARAM_NAMES):
+        if population_word(tool_name, key, val):
             continue
         path = _norm(val)
         if not path:

@@ -25,9 +25,10 @@ class OptionsError(Exception):
     outside a select field's choices — safe to show the caller."""
 
 
-# The two ways to start and what each does, in one sentence each: the mode
-# picker's labels and help come from here, so the page and the CLI's own
-# descriptions say the same thing.
+# The two ways to start and what each does: the mode picker's labels and
+# help come from here, so the page and the CLI's own descriptions say the
+# same thing. "run" also carries the start mode field, whose resume wipes
+# nothing; its help says so, since the label and first sentence say a wipe.
 MODES: tuple[dict, ...] = (
     {"id": "rerun", "label": "Continue",
      "help": "Picks up what changed since the last run: evidence added under "
@@ -37,7 +38,8 @@ MODES: tuple[dict, ...] = (
     {"id": "run", "label": "Start over",
      "help": "A full run: wipes the previous run's working files and report, "
              "keeps the findings and questions, and examines all evidence "
-             "again."},
+             "again. With start mode resume it continues the prior run's "
+             "trace instead and wipes nothing."},
 )
 
 # Typed into the start dialog and written into the brief before the run
@@ -76,8 +78,10 @@ RUN_OPTIONS: tuple[dict, ...] = (
     {"id": "start_mode", "flag": None, "type": "select", "group": "basic",
      "label": "Start mode", "choices": ["", "fresh", "resume"],
      "help": "fresh: wipe analysis/exports/reports + ledger statuses before "
-             "starting (claims/tasks kept). resume: continue an unfinished "
-             "run's trace. Default: fresh unless a prior run is unfinished."},
+             "starting (claims/tasks kept). resume: continue the prior run's "
+             "trace. Left blank: a case that has run before starts over like "
+             "fresh, a new case just starts. Starting over asks for the case "
+             "name first."},
     _MODEL,
     {"id": "case_id", "flag": "--case-id", "type": "text", "group": "advanced",
      "label": "Case ID override",

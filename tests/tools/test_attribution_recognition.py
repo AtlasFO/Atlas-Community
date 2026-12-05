@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from tools._gates._match import named_things_in_text
+from tools._gates._match import labelled_quote_words, named_things_in_text
 from tools._gates.named_actor_attribution_grounding import actor_names
 from tools._gates.principal_attribution_grounding import binds_account_to_person
 
@@ -42,3 +42,24 @@ def test_a_person_before_a_date_or_a_number_in_prose_stays_a_candidate():
     assert {"Jane", "Doe"} & actor_names(_ctx("Jane Doe 2031-03-04 staged the archive on CORP-SRV01."))
     assert "Doe" in actor_names(_ctx("Account Jane Doe 4720 staged the archive."))
     assert actor_names(_ctx("The Application log (Windows Error Reporting 1001) shows the archive staged.")) == set()
+
+
+def test_a_name_pair_is_read_past_a_stop_word_neighbour():
+    """Each neighbour of a token is read apart: a clause opener before the
+    first name does not hide the pair it opens."""
+    assert actor_names(_ctx("Then Jane Doe uploaded the archive.")) == {"Jane", "Doe"}
+    for desc in ("In Germany, the archive was uploaded.", "At Midnight the archive was copied.",
+                 "Microsoft Windows Defender logs show the archive was copied."):
+        assert actor_names(_ctx(desc)) == set(), desc
+
+
+def test_an_owners_folder_labels_nothing():
+    for text in ('the profile folder "Jane Doe"', "the user's folder \"Jane Doe\"",
+                 "the user\u2019s folder \"Jane Doe\""):
+        assert labelled_quote_words(text) == set(), text
+    # No label; the gate leaves it unaccused only because Default and User
+    # are stop words.
+    assert labelled_quote_words('The profile folder "Default User" was copied.') == set()
+    assert labelled_quote_words('her home directory "Jane Doe"') == set()
+    assert labelled_quote_words('the home share "Jane Doe"') == {"jane", "doe"}
+    assert labelled_quote_words('the user setting "Auto Upload"') == {"auto", "upload"}

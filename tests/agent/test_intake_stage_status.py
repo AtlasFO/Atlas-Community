@@ -123,3 +123,19 @@ def test_both_intakes_hand_their_record_the_later_steps():
         given = {k.arg: ast.unparse(k.value) for k in call.keywords}
         # The intake's own listener, not a placeholder such as stage=None.
         assert "intake.stage" in given.get("stage", ""), ast.unparse(call)[:80]
+
+
+def test_a_kept_listing_takes_the_host_the_links_give_now(case, monkeypatch):
+    """A listing built before the case had a host keeps its entries, and
+    its host column follows the links (a table added, or the hosts the
+    evidence layout gives) without a relist."""
+    _stub(case, monkeypatch)
+    ci.build(case)
+    with ci._connect(case) as con:
+        assert {r[0] for r in con.execute("SELECT DISTINCT host FROM entries WHERE origin = 'image'")} == {""}
+    from core.evidence_links import sync_evidence_links
+    (case / "CASE.md").write_text("# Case: CASE-A\n\n**Case ID:** CASE-A\n", encoding="utf-8")
+    sync_evidence_links(case, persist=True)                         # evidence/disk -> host "disk"
+    assert ci.build(case)["kept"] == ["evidence/disk/corp-ws01.raw"]
+    with ci._connect(case) as con:
+        assert {r[0] for r in con.execute("SELECT DISTINCT host FROM entries WHERE origin = 'image'")} == {"disk"}

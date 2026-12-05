@@ -92,6 +92,24 @@ def test_an_availability_mark_is_matched_by_the_listed_name_whatever_its_spellin
     assert T.readers_for_input("img::C/a.jpg", TOOLS) == ("image/jpeg", ["strings.exiftool_metadata"])
 
 
+def test_without_7z_both_7z_tools_count_as_not_installed(monkeypatch):
+    """Both tools start their argv with the resolved binary, so the table
+    names it for each: a host with neither 7z nor 7za marks both tools, and
+    a cab then has no installed reader; 7za alone serves both."""
+    import core.paths as P
+    assert T.EXTERNAL_BINARIES["archive.archive_extract_7z"] == T.EXTERNAL_BINARIES["archive.archive_list_7z"] == ("7z|7za",)
+    monkeypatch.setattr(P, "program_fault", lambda path: "")
+    for there in ((), ("7za",)):
+        monkeypatch.setattr(P, "tool_program", lambda name, *dirs: f"/usr/bin/{name}" if name in there else None)
+        missing = {k for k, _b in T.missing_binaries()}
+        assert ({"archive.archive_extract_7z", "archive.archive_list_7z"} <= missing) is (not there)
+        gone = {k for k in missing if "." in k}
+        assert T.is_installed("archive.extract_7z", gone) is bool(there)
+        assert T.is_installed("archive.list_7z", gone) is bool(there)
+        installed = [r for r in T.declared_readers_for_extension("cab") if T.is_installed(r, gone)]
+        assert installed == (["archive.extract_7z"] if there else [])
+
+
 def test_every_availability_key_names_a_registered_tool_or_namespace():
     """The registry test the marks rest on: a key no listed name resolves
     would mark nothing, and the tool would pass as installed."""
@@ -126,10 +144,12 @@ def test_declarations_are_capability_vocabulary_only():
         assert is_reading_tool(name), name
 
 
-def test_a_spreadsheet_has_its_sheet_readers_and_csv_stays_undeclared():
-    assert {"table.schema", "table.query"} <= set(T.declared_readers_for_extension("xlsx"))
-    assert {"table.schema", "table.query"} <= set(T.declared_readers_for_extension("xlsm"))
-    assert "table.schema" not in T.declared_readers_for_extension("xls")         # openpyxl reads OOXML only
+def test_a_spreadsheet_has_its_sheet_reader_and_csv_stays_undeclared():
+    # A schema names structure (a listing) and declares no format; the class line offers readers.
+    assert "table.query" in T.declared_readers_for_extension("xlsx") and \
+        "table.schema" not in T.declared_readers_for_extension("xlsx")
+    assert "table.query" in T.declared_readers_for_extension("xlsm")
+    assert "table.query" not in T.declared_readers_for_extension("xls")          # openpyxl reads OOXML only
     assert T.declared_readers_for_extension("csv") == [] and T.readers_for_input("exports/x/a.csv") == ("", [])
 
 
@@ -146,12 +166,13 @@ OFFICE_TOOLS = [
 def test_the_class_line_names_one_reader_per_namespace_in_registration_order():
     """A namespace is one toolkit: its second tool is the same way in, so the
     line reaches the third toolkit instead of repeating the second."""
+    # A schema is a listing, not a reader: the line offers the namespace's reader (table_query) in its place.
     assert T.class_readers("img::C/Users/jane.doe/a.doc", OFFICE_TOOLS) == [
-        ("strings_exiftool_metadata", True), ("misc_olevba_scan", False), ("table_schema", False)]
+        ("strings_exiftool_metadata", True), ("misc_olevba_scan", False), ("table_query", False)]
     assert T.class_readers("img::C/Users/jane.doe/a.doc", OFFICE_TOOLS, limit=2) == [
         ("strings_exiftool_metadata", True), ("misc_olevba_scan", False)]
     assert T.readers_for_input("img::C/Users/jane.doe/a.doc", OFFICE_TOOLS)[1] == [
-        "strings.exiftool_metadata", "misc.olevba_scan", "misc.mraptor_scan", "table.schema", "table.query"]
+        "strings.exiftool_metadata", "misc.olevba_scan", "misc.mraptor_scan", "table.query"]
 
 
 def test_a_reader_set_of_many_types_shows_a_few_and_a_count():

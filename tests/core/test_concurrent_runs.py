@@ -99,6 +99,69 @@ def test_nothing_clears_a_case_another_process_is_running(tmp_path):
     assert (case / "analysis" / "CASE_trace.json").exists()
 
 
+def _mirror_of(tmp_path, real, name="CASE-OUT"):
+    """An --output-dir mirror of ``real``: a full case folder whose marker
+    names the real case."""
+    import json
+
+    from core.handling_stop import MIRROR_MARKER
+    mirror = _case(tmp_path, name)
+    (mirror / ".atlas" / MIRROR_MARKER).write_text(json.dumps({"real_case": str(real)}), encoding="utf-8")
+    (mirror / "analysis" / "CASE_trace.json").write_text("{}", encoding="utf-8")
+    return mirror
+
+
+def test_nothing_clears_a_mirror_while_its_real_case_is_running(tmp_path, monkeypatch):
+    """A run of the real case with --output-dir holds the real case's lock
+    and writes into the mirror: a clear of the mirror from another process is
+    refused and names that lock."""
+    from tools.misc import clear_case_run
+    unmounts = []
+    monkeypatch.setattr("core.mounts.unmount_all_under",
+                        lambda path, *a, **k: unmounts.append(path) or {"remaining": [], "unmounted": []})
+    real = _case(tmp_path)
+    mirror = _mirror_of(tmp_path, real)
+    trace = mirror / "analysis" / "CASE_trace.json"
+    other = _held_by_another(real)
+    try:
+        result = clear_case_run(str(mirror), clear_memory=False)
+    finally:
+        os.close(other)
+    assert result["success"] is False and result["gate"] == "run_lock"
+    assert str(real / ".atlas" / "run.lock") in result["error"]
+    assert unmounts == [] and trace.exists()
+
+    # Guard of the held_here skip (it passes on a clear that never asks the
+    # real case's lock): the run that holds that lock clears its own mirror.
+    fd = run_lock.acquire(real)
+    try:
+        assert clear_case_run(str(mirror), clear_memory=False)["success"] is True
+    finally:
+        run_lock.release(fd)
+    assert not trace.exists()
+
+
+def test_nothing_clears_a_folder_while_a_case_below_it_is_running(tmp_path, monkeypatch):
+    """A folder that holds cases and carries .atlas/ passes as a case root,
+    and the clear's unmount reaches every case under it: it is refused while
+    another process holds the run lock of a folder directly below."""
+    from tools.misc import clear_case_run
+    unmounts = []
+    monkeypatch.setattr("core.mounts.unmount_all_under",
+                        lambda path, *a, **k: unmounts.append(path) or {"remaining": [], "unmounted": []})
+    cases = tmp_path / "cases"
+    case = _case(cases)
+    (cases / ".atlas").mkdir()
+    other = _held_by_another(case)
+    try:
+        result = clear_case_run(str(cases), clear_memory=False)
+    finally:
+        os.close(other)
+    assert result["success"] is False and result["gate"] == "run_lock"
+    assert str(case / ".atlas" / "run.lock") in result["error"]
+    assert unmounts == []
+
+
 def test_the_dashboard_neither_moves_nor_deletes_a_running_case(tmp_path):
     from dashboard import case_admin
     root = tmp_path / "cases"

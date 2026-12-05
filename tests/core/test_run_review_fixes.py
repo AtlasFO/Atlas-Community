@@ -79,6 +79,29 @@ def test_close_out_reopens_unsupported_answers(tmp_path):
     assert store["tasks"][1]["status"] == "reopened"
 
 
+def test_close_out_keeps_an_answer_made_through_parts_alone_until_its_belief_goes(tmp_path):
+    from core.claim_graph import add_claim, supersede
+    from core.investigation_tasks import load_tasks, reconcile_case_md
+    case = tmp_path / "P"
+    (case / ".atlas").mkdir(parents=True)
+    (case / "CASE.md").write_text("**Case ID:** P\n\nAccounts are out of scope for this engagement.\n\n"
+                                  "## Investigation Requests\n- Baseline — timezone, accounts.\n", encoding="utf-8")
+    tid = reconcile_case_md(case)["tasks"][0]["id"]
+    cid = add_claim(case, "The time zone of the notebook is Pacific Standard Time (SYSTEM TimeZoneInformation).",
+                    confidence="LIKELY", enforce_validation=False)["node_id"]
+    r = update_task(case, tid, parts={"p1": {"claim_ids": [cid]}, "p2": {"limitation": {
+        "basis": "out_of_scope", "reason": "the brief puts the accounts out of scope"}}})
+    task = load_tasks(case)["tasks"][0]
+    # The part holds the belief; the task's own related ids hold nothing.
+    assert r["success"] and task["status"] == "answered" and task["related_claim_ids"] == []
+    assert repair_unsupported_answers(case) == []
+    assert load_tasks(case)["tasks"][0]["status"] == "answered"
+    assert supersede(case, cid, reason="the hive read was of another machine")["success"]
+    # The withdrawal reopens it at once; close-out finds nothing left to do.
+    assert load_tasks(case)["tasks"][0]["status"] == "reopened"
+    assert repair_unsupported_answers(case) == []
+
+
 # ── one finding, once ────────────────────────────────────────────────────
 
 def test_rerecorded_finding_with_more_detail_updates_not_duplicates(tmp_path):

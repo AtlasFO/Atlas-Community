@@ -45,6 +45,12 @@ from typing import Any, Optional
 
 VIEW_NAME = "disk"
 LOCK_NAME = ".disk.lock"      # beside the view: one reader at a time checks, starts and records it
+# Beside the view: the copy-on-write overlay that restores an NTFS boot
+# sector's end marker (core.artifact_kind.NTFS_END_MARKER) in the view and
+# nowhere else. The readers refuse an NTFS volume without the marker; the
+# evidence is never written, so the two bytes live here and the daemon
+# serves the overlay with the evidence as its read-only backing.
+REPAIR_NAME = "repair.qcow2"
 # The formats a view is made for: the drivers whose read-only export of the
 # whole disk was exercised on qemu 8.2 (monolithic, split, flat and stream
 # VMDK and VMDK deltas; dynamic VHD; VHDX; QCOW2 with backing chains;
@@ -71,6 +77,12 @@ _PROTOCOL_RE = re.compile(r"^[^:/\\]*:")   # qemu's own test: a colon before any
 # copy reads it the same way).
 NO_HOST_VIEWS = "this host serves no raw views"
 START_FAILED = "its raw view did not start"
+# A raw CD image (2352-byte sectors) is read through a copy of its user
+# data (core.mount_plan.cd_user_data); without the copy no reader opens it.
+CD_COPY_FAILED = "its 2048-byte copy could not be written"
+# The cause that is the host's: the copy would take the case volume below
+# the disk-space floor (core.diskguard). Said nothing about the image.
+CD_NO_ROOM = f"{CD_COPY_FAILED}: it needs"
 
 
 def views_on() -> bool:
@@ -177,6 +189,12 @@ def pinned_format(path: str) -> tuple[str, str]:
 # What qemu reads of a VMDK descriptor (block/vmdk.c vmdk_read_desc): at most
 # this many bytes, up to the first NUL.
 _DESC_WINDOW = (1 << 20) - 1
+# Where qemu reads the CID lines (vmdk_read_cid, vmdk_parent_open): DESC_SIZE
+# = 20 sectors from byte 0 of a text descriptor or byte 512 of a sparse file
+# (s->desc_offset, never the header's descriptor offset), the last byte made
+# NUL, searched with strstr, so up to the first NUL; a miss fails the open
+# with no message.
+_CID_WINDOW = 20 * 512
 _EXTENT_ACCESS = frozenset({"RW", "RDONLY", "NOACCESS"})
 # The one extent-line form this check reads, the way qemu's sscanf reads it
 # (vmdk_parse_extents): unsigned sectors, a known type, a quoted name of at
@@ -201,7 +219,9 @@ def _vmdk_descriptor(path: str) -> tuple[str, bool, str]:
     descriptor offset whenever that is nonzero, its size field ignored.
     ``opened`` when qemu opens the extents the text names: a text
     descriptor's, a sparse file's of capacity 0. Refused when no NUL ends
-    the text within the window and the file goes on."""
+    the text within the window and the file goes on, or when qemu's CID
+    window (_CID_WINDOW, up to its first NUL) holds no parentCID line. A
+    sparse header with no descriptor offset goes to qemu unchecked."""
     try:
         with open(path, "rb") as f:
             head = f.read(512)
@@ -215,11 +235,16 @@ def _vmdk_descriptor(path: str) -> tuple[str, bool, str]:
                 opened = capacity == 0
             f.seek(start)
             data = f.read(_DESC_WINDOW + 1)
+            f.seek(512 if head[:4] == b"KDMV" else 0)
+            cid_window = f.read(_CID_WINDOW - 1)
     except (OSError, OverflowError) as e:
         return "", False, f"its descriptor cannot be read ({getattr(e, 'strerror', None) or e})"
     text, nul, _rest = data.partition(b"\0")
     if not nul and len(data) > _DESC_WINDOW:
         return "", False, "its descriptor runs past what qemu reads of it"
+    if b"parentCID" not in cid_window.partition(b"\0")[0]:
+        return "", False, ("qemu finds no parentCID line where it reads the CID lines: the first 10 KiB from "
+                           "the file's start (from its second sector in a sparse file), up to the first NUL byte")
     return text.decode("utf-8", "surrogateescape"), opened, ""
 
 
@@ -414,6 +439,19 @@ def probe(path: str) -> dict[str, Any]:
                            "unsupported": "", "files": {}, "probed_at": _utcnow()}
     top_dir = os.path.dirname(top)
     if fmt == "raw":
+        # Raw bytes are read as they are, unless an NTFS boot sector lacks
+        # the marker the readers check: then the one-node chain gets a view
+        # that restores it. The check is on the file itself, so it is done.
+        try:
+            from core.artifact_kind import unsigned_ntfs_boot_sectors
+            offsets = unsigned_ntfs_boot_sectors(top)
+        except OSError:
+            offsets = []
+        if offsets:
+            st = os.stat(top)
+            out["chain"] = [{"path": top, "format": "raw", "virtual_size": st.st_size,
+                             "actual_size": st.st_blocks * 512}]
+            out.update(repair=offsets, repair_checked=True, files={top: _fp(top)})
         return out
     # A refusal stays until the image or its folder changes (a file added,
     # removed or renamed beside it): a probe that waited out a FIFO named as
@@ -551,14 +589,15 @@ def mounted(path: str) -> bool:
     return any(mp == want for mp, _t, _o in _proc_mounts())
 
 
-def view_sources(path: str) -> Optional[list[str]]:
-    """The files a live raw view reads, for the evidence guard to compare in
-    the view's place (core.evidence_guard): qemu's FUSE export reports the
-    current time as the view's mtime and ctime on every stat. Only for a
-    mnt/<stem>/disk mounted once and served by exactly one
-    qemu-storage-daemon of this user that exports it with writable false;
-    None for anything else (a writable export, a second mount on top, a
-    placeholder), which is compared as itself."""
+def view_sources(path: str) -> Optional[tuple[int, list[str]]]:
+    """``(daemon pid, the files it reads)`` of a live raw view, for the
+    evidence guard to record the daemon and compare the files in the view's
+    place (core.evidence_guard): qemu's FUSE export reports the current time
+    as the view's mtime and ctime on every stat. Only for a mnt/<stem>/disk
+    mounted once and served by exactly one qemu-storage-daemon of this user
+    that exports it with writable false; None for anything else (a writable
+    export, a second mount on top, a placeholder), which is compared as
+    itself."""
     p = _norm(path)
     if os.path.basename(p) != VIEW_NAME or os.path.basename(os.path.dirname(os.path.dirname(p))) != "mnt":
         return None
@@ -567,7 +606,8 @@ def view_sources(path: str) -> Optional[list[str]]:
         return None
     if [mp for mp, _t, _o in _proc_mounts()].count(p) != 1:
         return None
-    return held_files(hits[0]["pid"]) or None
+    files = held_files(hits[0]["pid"])
+    return (hits[0]["pid"], files) if files else None
 
 
 def held_files(pid: int, proc: str = "/proc") -> list[str]:
@@ -629,18 +669,25 @@ def daemons(proc: str = "/proc") -> list[dict]:
         argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
         if not argv or os.path.basename(argv[0]) != "qemu-storage-daemon":
             continue
-        mountpoint, source, writable = "", "", None
+        mountpoint, files, writable = "", [], None
         for flag, value in zip(argv, argv[1:]):
             if flag == "--export":
                 export = _arg_json(value)
                 mountpoint = str(export.get("mountpoint") or "")
                 writable = export.get("writable")
             elif flag == "--blockdev":
-                node = _arg_json(value)
-                f = node.get("file")
-                source = str((f or {}).get("filename") if isinstance(f, dict) else node.get("file.filename") or "")
+                # The top node's file, then its backing nodes' files: a
+                # repaired view's top is the overlay, the evidence below it.
+                node, files = _arg_json(value), []
+                while isinstance(node, dict):
+                    f = node.get("file")
+                    name = (f or {}).get("filename") if isinstance(f, dict) else node.get("file.filename")
+                    if name:
+                        files.append(str(name))
+                    node = node.get("backing")
         if mountpoint:
-            out.append({"pid": int(d), "mountpoint": _norm(mountpoint), "source": source, "writable": writable})
+            out.append({"pid": int(d), "mountpoint": _norm(mountpoint), "source": files[0] if files else "",
+                        "files": files, "writable": writable})
     return out
 
 
@@ -734,10 +781,32 @@ def _start(chain: list[dict], view: str) -> str:
     return "" if p.returncode == 0 else (_one_line(text) or f"qemu-storage-daemon exit {p.returncode}")
 
 
-def _serving(view: str, source: str) -> Optional[int]:
+def _serving(view: str, top: str) -> Optional[int]:
+    """The one daemon exporting ``view`` whose top file is ``top``: the
+    overlay for an entry with a repair, else the evidence. A plain daemon
+    on an entry that records a repair is not the view wanted."""
     want = _norm(view)
     hits = [d for d in daemons() if d["mountpoint"] == want]
-    return hits[0]["pid"] if len(hits) == 1 and hits[0]["source"] == source else None
+    return hits[0]["pid"] if len(hits) == 1 and hits[0]["source"] == top else None
+
+
+def overlay_path(root: str | os.PathLike, entry: dict) -> str:
+    """The repair overlay beside the view, in one spelling whatever the
+    root's (the _norm convention): a daemon's top file is compared as the
+    string it was started with, and readers name one case by several
+    spellings (a symlinked case folder)."""
+    return os.path.join(os.path.realpath(os.path.dirname(view_path(root, entry))), REPAIR_NAME)
+
+
+def view_top(root: str | os.PathLike, entry: dict) -> str:
+    """The file the daemon of this entry must export: the repair overlay
+    when the entry records a repair and its overlay was built, else the
+    evidence top. With a recorded repair error the plain view stands until
+    the next plan build drops the error (or the probe changes)."""
+    c = entry.get("container") or {}
+    if c.get("repair") and not c.get("repair_error"):
+        return overlay_path(root, entry)
+    return str((c.get("chain") or [{}])[0].get("path") or "")
 
 
 def ensure(root: str | os.PathLike, entry: dict) -> tuple[Optional[str], str]:
@@ -756,7 +825,7 @@ def ensure(root: str | os.PathLike, entry: dict) -> tuple[Optional[str], str]:
         return None, f"{NO_HOST_VIEWS}: {why}"
     view = view_path(root, entry)
     source = c["chain"][0]["path"]
-    if _reusable(entry, view, source):
+    if _reusable(entry, view, view_top(root, entry)):
         _clear_own_failure(root, entry)
         return view, ""
     try:
@@ -775,25 +844,37 @@ def ensure(root: str | os.PathLike, entry: dict) -> tuple[Optional[str], str]:
         os.close(lock)
 
 
-def _reusable(entry: dict, view: str, source: str) -> bool:
-    """The recorded view is up and its daemon is alive. The mount table and
-    a stat are not enough: the kernel answers a stat from its FUSE attribute
-    cache for about a second after the daemon died."""
+def _reusable(entry: dict, view: str, top: str) -> bool:
+    """The recorded view is up, serves ``top`` and its daemon is alive, and
+    its boot sectors were checked (or the check failed and is on record):
+    an unchecked view goes through the lock once. The mount table and a stat
+    are not enough: the kernel answers a stat from its FUSE attribute cache
+    for about a second after the daemon died."""
+    c = entry.get("container") or {}
+    if not (c.get("repair_checked") or c.get("repair_error")):
+        return False
     mr = entry.get("mount_result") or {}
     try:
         pid = int(mr.get("raw_view_pid") or 0)
     except (TypeError, ValueError):
         pid = 0
-    return (mr.get("raw_view") == view and mr.get("raw_view_source") == source and pid > 1
-            and _alive(pid) and view_state(view) == "live")
+    return (mr.get("raw_view") == view and (mr.get("raw_view_top") or mr.get("raw_view_source")) == top
+            and pid > 1 and _alive(pid) and view_state(view) == "live")
 
 
-def _ensure_locked(root, entry: dict, view: str, source: str) -> tuple[Optional[str], str]:
-    try:
-        from core.mount_plan import _container_entry
-        current = _container_entry(root, str(entry.get("path") or ""))
-    except Exception:  # noqa: BLE001 - the caller's copy of the entry stands
-        current = None
+def _ensure_locked(root, entry: dict, view: str, source: str, reload: bool = True) -> tuple[Optional[str], str]:
+    """``reload=False`` is the second pass of one ensure (after the check
+    found a stub, after a start over the overlay failed): the entry in hand
+    carries what this pass just learned, and a plan that could not be
+    written (a full case disk) would hand back the entry without it and
+    start the same daemons again without end."""
+    current = None
+    if reload:
+        try:
+            from core.mount_plan import _container_entry
+            current = _container_entry(root, str(entry.get("path") or ""))
+        except Exception:  # noqa: BLE001 - the caller's copy of the entry stands
+            current = None
     if current is not None:              # what another reader left in the plan
         entry.clear()
         entry.update(current)
@@ -801,14 +882,25 @@ def _ensure_locked(root, entry: dict, view: str, source: str) -> tuple[Optional[
     if not c.get("chain") or c["chain"][0]["path"] != source:
         return None, _fail(root, entry, f"{START_FAILED}: its plan entry changed while it was read; "
                                         "the next read takes the new one")
-    if _reusable(entry, view, source):
+    top = view_top(root, entry)
+    if _reusable(entry, view, top):
         _clear_own_failure(root, entry)
         return view, ""
     if view_state(view) == "live":
-        pid = _serving(view, source)
-        if pid:
-            _record(root, entry, view, source, pid)
+        pid = _serving(view, top)
+        if pid and (c.get("repair_checked") or c.get("repair_error")):
+            _record(root, entry, view, source, pid, top)
             return view, ""
+        if pid:
+            # A plain view not yet checked (started by an earlier rule set,
+            # or by another reader): checked where it is; a stub found
+            # restarts it with the overlay, unless a job reads it now.
+            _record(root, entry, view, source, pid, top)
+            if not _check_repair(root, entry, view) or _held(root, view):
+                return view, ""
+            top = view_top(root, entry)
+        elif c.get("repair") and _serving(view, source) and _held(root, view):
+            return view, ""                  # the plain view a job reads: restarted on the next ensure
     # The files are checked again right before the daemon opens them: a
     # descriptor or header changed since the plan probed it could name a
     # file outside the folder that qemu reads at start.
@@ -825,6 +917,29 @@ def _ensure_locked(root, entry: dict, view: str, source: str) -> tuple[Optional[
             return None, _fail(root, entry, str(fresh.get("refused") or fresh.get("unsupported")))
         return None, _fail(root, entry, f"{START_FAILED}: its files changed since they were checked; "
                                         "the next read checks them again")
+    chain, overlay = c["chain"], ""
+    if c.get("repair") and not c.get("repair_error"):
+        # The overlay is built (or kept: its fingerprint is the one recorded)
+        # before any daemon is touched: qemu-io reads the evidence read-only
+        # beside a daemon that does the same.
+        overlay = overlay_path(root, entry)
+        if not c.get("repair_overlay_fp") or _fp(overlay) != c["repair_overlay_fp"]:
+            err = _repair_overlay(overlay, chain, c["repair"])
+            if err:
+                # The plain view is served, so the other volumes stay
+                # readable; the readers' hint names this. Tried again after
+                # the next plan build (it drops the error), not on every read.
+                c["repair_error"] = err
+                overlay = ""
+            else:
+                c["repair_overlay_fp"] = _fp(overlay)
+            _store_container(root, entry)
+    top = overlay or source
+    if view_state(view) == "live":
+        pid = _serving(view, top)
+        if pid:                     # the daemon up now serves what is wanted (a build that failed leaves the plain one)
+            _record(root, entry, view, source, pid, top)
+            return view, ""
     try:
         _stop([d["pid"] for d in daemons() if d["mountpoint"] == _norm(view)])
         if mounted(view):
@@ -834,19 +949,110 @@ def _ensure_locked(root, entry: dict, view: str, source: str) -> tuple[Optional[
     except OSError as e:
         return None, _fail(root, entry, f"{START_FAILED}: its mountpoint {view} cannot be prepared "
                                         f"({e.strerror or e})")
-    err = _start(c["chain"], view)
-    pid = _serving(view, source) if view_state(view) == "live" else None
+    if overlay:
+        chain = [{"path": overlay, "format": "qcow2", "virtual_size": chain[0]["virtual_size"],
+                  "actual_size": 0}] + chain
+    err = _start(chain, view)
+    pid = _serving(view, top) if view_state(view) == "live" else None
+    if not pid and overlay:
+        # The start over the overlay failed: the plain view is served again
+        # (the other volumes stay readable) and the error is on record, as
+        # for an overlay that could not be built.
+        c["repair_error"] = f"the repaired view did not start ({err or 'qemu-storage-daemon exported nothing'})"
+        _store_container(root, entry)
+        return _ensure_locked(root, entry, view, source, reload=False)
     if not pid:
         return None, _fail(root, entry, f"{START_FAILED}: {err or 'qemu-storage-daemon exported nothing'}")
-    outside = opened_outside(pid, os.path.dirname(source))
+    outside = opened_outside(pid, os.path.dirname(source), allow={overlay} if overlay else frozenset())
     if outside:
         _stop([pid])
         if mounted(view):
             fuse_unmount(view)
         return None, _fail(root, entry, f"its daemon opened {outside}, which lies outside the image's "
                                         "folder")
-    _record(root, entry, view, source, pid)
+    _record(root, entry, view, source, pid, top)
+    if not (c.get("repair_checked") or c.get("repair_error")) and _check_repair(root, entry, view):
+        # The first start of a container's view: its bytes are readable only
+        # now. A stub found restarts the view once with the overlay.
+        return _ensure_locked(root, entry, view, source, reload=False)
     return view, ""
+
+
+def _held(root, view: str) -> bool:
+    """Whether a running background job reads the view (a restart would
+    fail that job)."""
+    want = _norm(view)
+    return any(_norm(p) == want for p in held_by_running_jobs(root))
+
+
+def _store_container(root, entry: dict) -> None:
+    """The entry's container record into the plan, its reason rewritten
+    from it (a repair is model-read there)."""
+    try:
+        from core.mount_plan import update_container
+        update_container(root, str(entry.get("path") or ""), entry.get("container") or {})
+    except Exception:  # noqa: BLE001 - the view stands; the plan catches up on the next build
+        pass
+
+
+def _check_repair(root, entry: dict, view: str) -> bool:
+    """The boot-sector check on a live view, once per probe: records the
+    NTFS boot sectors without their end marker (``repair``, byte offsets)
+    and ``repair_checked``; True when there is something to repair. A view
+    that cannot be read records ``repair_error`` and stays unchecked."""
+    c = entry.setdefault("container", {})
+    try:
+        from core.artifact_kind import unsigned_ntfs_boot_sectors
+        offsets = unsigned_ntfs_boot_sectors(view)
+    except OSError as e:
+        c["repair_error"] = f"the view could not be read for the boot-sector check ({e.strerror or e})"
+        _store_container(root, entry)
+        return False
+    c.pop("repair_error", None)
+    c.update(repair=offsets, repair_checked=True)
+    _store_container(root, entry)
+    return bool(offsets)
+
+
+def _repair_overlay(overlay: str, chain: list[dict], offsets: list[int]) -> str:
+    """Build the copy-on-write overlay that restores the end marker of each
+    NTFS boot sector at ``offsets``: an empty qcow2 of the disk's size, the
+    marker's bytes written through qemu-io on the checked graph with the
+    evidence chain as read-only backing (the block layer copies the cluster
+    from the backing and sets two bytes). "" when built, else why not."""
+    from core.artifact_kind import NTFS_END_MARKER
+    if not shutil.which("qemu-io"):
+        return "qemu-io is not installed"
+    at, marker = NTFS_END_MARKER
+    size = int(chain[0].get("virtual_size") or 0)
+    if size <= 0:
+        return "the disk's size is unknown"
+    try:
+        os.unlink(overlay)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        return f"{os.path.basename(overlay)} cannot be replaced ({e.strerror or e})"
+    graph = {"driver": "qcow2", "file": {"driver": "file", "filename": overlay, "locking": "off"},
+             "backing": node_graph(chain)}
+    writes: list[str] = []
+    for off in offsets:
+        for i, byte in enumerate(marker):
+            writes += ["-c", f"write -P {byte:#x} {int(off) + at + i} 1"]
+    try:
+        for argv in (["qemu-img", "create", "-q", "-f", "qcow2", overlay, str(size)],
+                     ["qemu-io", *writes, "json:" + json.dumps(graph)]):
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=_START_TIMEOUT,
+                               stdin=subprocess.DEVNULL)
+            if p.returncode != 0:
+                raise OSError(_one_line(p.stderr) or f"{argv[0]} exit {p.returncode}")
+    except (OSError, subprocess.SubprocessError) as e:
+        try:
+            os.unlink(overlay)
+        except OSError:
+            pass
+        return f"the repair overlay could not be built ({_one_line(str(e))})"
+    return ""
 
 
 _PROBE_KEYS = ("format", "chain", "parts", "files", "refused", "unsupported")
@@ -856,13 +1062,16 @@ def _same_probe(a: dict, b: dict) -> bool:
     return all(a.get(k) == b.get(k) for k in _PROBE_KEYS)
 
 
-def opened_outside(pid: int, top_dir: str, proc: str = "/proc") -> str:
+def opened_outside(pid: int, top_dir: str, proc: str = "/proc",
+                   allow: frozenset[str] | set[str] = frozenset()) -> str:
     """A regular file or block device the daemon holds open outside the
     image's folder, or any socket it holds (a view daemon holds none: a
     socket is a connection a header made it open), "" when there is none:
     what it opened, read after the start, so no header can add a file or a
-    connection the probe did not see."""
+    connection the probe did not see. ``allow``: the files of ours it may
+    hold (the repair overlay beside the view)."""
     base = os.path.realpath(top_dir).rstrip(os.sep) + os.sep
+    allowed = {os.path.realpath(a) for a in allow}
     fd_dir = f"{proc}/{pid}/fd"
     try:
         fds = os.listdir(fd_dir)
@@ -883,7 +1092,8 @@ def opened_outside(pid: int, top_dir: str, proc: str = "/proc") -> str:
             continue
         if target.startswith("/memfd:"):
             continue
-        if not os.path.realpath(target.removesuffix(" (deleted)")).startswith(base):
+        real = os.path.realpath(target.removesuffix(" (deleted)"))
+        if not real.startswith(base) and real not in allowed:
             return target
     return ""
 
@@ -903,11 +1113,23 @@ def _clear_own_failure(root, entry: dict) -> None:
         pass
 
 
-def _record(root, entry: dict, view: str, source: str, pid: int) -> None:
+def _record(root, entry: dict, view: str, source: str, pid: int, top: str = "") -> None:
+    """The view on the entry: its path, the evidence top it reads
+    (``raw_view_source``), the file its daemon exports (``raw_view_top``:
+    the overlay of a repaired view, else the evidence), the pid. A daemon
+    over the repair overlay also leaves ``repair_served`` on the entry: the
+    boot sectors it restored, kept beside the container record (a later
+    repair error, probe or plan build rewrites that one, never this). The
+    report's integrity line rests on it: a served view, not a built overlay."""
     mr = dict(entry.get("mount_result") or {})
-    mr.update(raw_view=view, raw_view_source=source, raw_view_pid=pid, raw_view_started=_utcnow())
+    mr.update(raw_view=view, raw_view_source=source, raw_view_top=top or source, raw_view_pid=pid,
+              raw_view_started=_utcnow())
     mr.pop("view_error", None)
     entry["mount_result"] = mr
+    served: dict[str, Any] = {}
+    offsets = (entry.get("container") or {}).get("repair")
+    if offsets and top and top != source:
+        entry["repair_served"] = served["repair_served"] = list(offsets)
     clear = entry.get("opened_tool") == "raw_view" and entry.get("status") == "access_failed"
     if clear:
         for key in ("status", "access_error", "opened_tool", "opened_at"):
@@ -915,7 +1137,7 @@ def _record(root, entry: dict, view: str, source: str, pid: int) -> None:
     try:
         from core.mount_plan import update_image
         update_image(root, str(entry.get("path") or ""), mount_result=mr,
-                     drop=("status", "access_error", "opened_tool", "opened_at") if clear else ())
+                     drop=("status", "access_error", "opened_tool", "opened_at") if clear else (), **served)
     except Exception:  # noqa: BLE001 - the view stands; the plan catches up on the next build
         pass
 
@@ -927,10 +1149,154 @@ def _fail(root, entry: dict, reason: str) -> str:
     try:
         from core.mount_plan import mark_image_access_failed, update_image
         update_image(root, str(entry.get("path") or ""), mount_result=mr)
-        mark_image_access_failed(root, str(entry.get("path") or ""), error=reason, tool="raw_view")
+        # Raw bytes are read as they are without their view (it exists for
+        # the repair alone): the image's access did not fail.
+        if (entry.get("container") or {}).get("format") != "raw":
+            mark_image_access_failed(root, str(entry.get("path") or ""), error=reason, tool="raw_view")
     except Exception:  # noqa: BLE001
         pass
     return reason
+
+
+def repair_hint(case_dir: str | os.PathLike | None, image: str, device: str, byte_offset: int) -> str:
+    """What a reader says when the Sleuth Kit finds no filesystem at
+    ``byte_offset`` of ``device`` (the image, or the view it reads): the
+    NTFS boot sector there lacks its end marker, what the readers do with
+    that, and why no repaired view serves it (views off, none on this host,
+    the entry's repair error, or none planned). "" when the sector is not
+    such a stub. States the bytes and the readers' outcome, never a cause;
+    the step it names is the record of the block, or the read again when
+    the entry's repaired view is still to start (repair_pending)."""
+    try:
+        from core.artifact_kind import NTFS_END_MARKER, _sane_ntfs_bpb, _volume_type
+        with open(device, "rb") as f:
+            f.seek(int(byte_offset))
+            boot = f.read(512)
+        at, marker = NTFS_END_MARKER
+        if not (_volume_type(boot) == "ntfs" and _sane_ntfs_bpb(boot) and boot[at:at + 2] != marker):
+            return ""
+        # The observation, then what follows from the readers' check (a
+        # fact about the readers, not a step): every tsk.* tool and plaso
+        # read the same two bytes first, and a copy carries them unchanged.
+        line = (f"The NTFS boot sector at sector {int(byte_offset) // 512} lacks the 0x55AA end marker "
+                f"(bytes 510-511 hold {boot[at:at + 2].hex(' ')}). The Sleuth Kit and plaso refuse this "
+                "volume as it is: every tsk.* tool and plaso check those two bytes first, and a copy of the "
+                "image carries them unchanged.")
+        # What is left once no repaired view serves it: the record of the
+        # block (the readers' own outcome, no step to take elsewhere).
+        end = "so no repaired view serves it: mark the volume blocked with this reason."
+        if not views_on():
+            return f"{line} Raw views are switched off (ATLAS_RAW_VIEWS), {end}"
+        why = host_support()
+        if why:
+            return f"{line} This host serves no raw views ({why}), {end}"
+        entry = None
+        if case_dir:
+            from core.mount_plan import _container_entry
+            entry = _container_entry(case_dir, image)
+        c = (entry or {}).get("container") or {}
+        if c.get("repair_error"):
+            return f"{line} Its repaired view could not be built ({c['repair_error']}), {end}"
+        err = str(((entry or {}).get("mount_result") or {}).get("view_error") or "")
+        if err:
+            return f"{line} Its raw view is not up ({err}), {end}"
+        if int(byte_offset) in (c.get("repair") or []):
+            # This sector's repair is on record and the bytes read were the
+            # plain ones: the view without it was still up (a job read it
+            # when the view was resolved). A state that ends, so no block;
+            # a reader that asks repair_pending first does not get here
+            # while such a job runs. The step first, as in view_changed,
+            # then whose view it is: the bytes alone, beside a view called
+            # repaired, read as a claim to check on the image first.
+            return (f"{_when_served(jobs_reading(case_dir, view_path(case_dir, entry)))} "
+                    f"{_repaired_view_of(byte_offset)}; this read ran on the view without the repair.")
+        return f"{line} No repaired view of it is planned, {end}"
+    except Exception:  # noqa: BLE001 - a hint is never worth a failed read
+        return ""
+
+
+def _when_served(jobs: list[str]) -> str:
+    """The step of a read the repaired view will serve, first in its
+    message (a failure latch keeps a message's first characters): after the
+    named jobs that read the view without the repair, or at once."""
+    if not jobs:
+        return "Run this read again: the repaired view of the image starts with the next read."
+    one = len(jobs) == 1
+    return (f"Run this read again after background job{'' if one else 's'} {', '.join(jobs)} "
+            f"{'has' if one else 'have'} ended: job.job_wait waits for {'it' if one else 'each'}, and other "
+            "evidence can be read first.")
+
+
+def _repaired_view_of(byte_offset: int) -> str:
+    """What the repaired view of a volume is, as a reader's message says
+    it: Atlas's own read path, the reason, and the image left as it is."""
+    return (f"Atlas reads the NTFS volume at sector {int(byte_offset) // 512} through a repaired view of the "
+            "image (its boot sector lacks the 0x55AA end marker every tsk.* tool and plaso check first; the "
+            "view restores it, the image file stays as received)")
+
+
+def pending_refusal(case_dir: str | os.PathLike | None, image: str, byte_offset: int | None = None
+                    ) -> dict[str, Any] | None:
+    """The refusal a reader returns in place of a read at ``byte_offset`` of
+    ``image`` that is not run now, None when the read runs: the plan
+    records the repair of the NTFS boot sector there, and the view without
+    it is still up because running background jobs read it (a restart would
+    fail them). The Sleuth Kit and plaso refuse that volume on this view, so
+    the read would end as a failed read of a volume the repaired view serves
+    once those jobs have ended. No offset is a reader of the whole image
+    (plaso): pending while any recorded repair is, the lowest sector named.
+    A gate's refusal (no word on the image, no failed read), with the jobs
+    under core.call_memo.WAITS_FOR_JOBS: the same call is the right one
+    once they have ended. None too when no job holds the view (the next
+    ensure starts the repaired one)."""
+    try:
+        if not case_dir or not views_on():
+            return None
+        from core.call_memo import WAITS_FOR_JOBS
+        from core.mount_plan import _container_entry
+        entry = _container_entry(case_dir, image) or {}
+        c = entry.get("container") or {}
+        repairs = sorted(int(o) for o in c.get("repair") or [])
+        at = int(byte_offset) if byte_offset is not None else (repairs[0] if repairs else -1)
+        if at not in repairs or c.get("repair_error") or not c.get("chain"):
+            return None
+        view = view_path(case_dir, entry)
+        if not _serving(view, str(c["chain"][0]["path"])):
+            return None                     # the repaired view is up, or no view at all
+        jobs = jobs_reading(case_dir, view)
+        if not jobs:
+            return None
+        why = (f"{_when_served(jobs)} The read was not run. {_repaired_view_of(at)}, and the view "
+               "without the repair stays up while a background job reads it. The repaired view starts with "
+               "the first read after that.")
+        return {"success": False, "gate": "image_format", "error": why, "image": str(image), WAITS_FOR_JOBS: jobs}
+    except Exception:  # noqa: BLE001 - the read then runs and explains itself
+        return None
+
+
+def repair_pending(case_dir: str | os.PathLike | None, image: str, byte_offset: int | None = None) -> str:
+    """The text of pending_refusal (what a listing says of a volume it did
+    not list), "" when nothing is pending there."""
+    return str((pending_refusal(case_dir, image, byte_offset) or {}).get("error") or "")
+
+
+def refusal_stamp(why: str) -> dict[str, str]:
+    """How the trace counts a read refused for ``why``, the keys a reader
+    puts on its refusal. No view on this host, or none now: a gate, no word
+    on the image and no failed read (the refusal names a copy or a retry).
+    A raw CD image whose copy cannot be written was tried and failed, and
+    its refusal asks for the block, which stands on a failed read
+    (core.coverage_ledger._blocked_refusal): the host's fault when the
+    disk-space floor refused the copy (the executor's class for the floor,
+    so no leave calls the image unreadable on it), a plain failure
+    otherwise. A container refused for good failed on the image itself."""
+    if why.startswith((NO_HOST_VIEWS, START_FAILED)):
+        return {"gate": "image_format"}
+    if why.startswith(CD_NO_ROOM):
+        return {"failure_class": "disk_floor"}
+    if why.startswith(CD_COPY_FAILED):
+        return {}
+    return {"failure_class": "unsupported_format"}
 
 
 def read_refusal(image: str, why: str) -> str:
@@ -945,6 +1311,11 @@ def read_refusal(image: str, why: str) -> str:
         return (f"{image} cannot be read now: {why}. Run the read again; if it fails again, "
                 "img.vmdk_export_raw copies the disk to a raw image (it needs the disk's size in "
                 "free space).")
+    if why.startswith(CD_COPY_FAILED):
+        return (f"{image} is a raw CD image (2352-byte sectors), which the Sleuth Kit and 7-Zip read "
+                f"only through a copy of its 2048-byte user data; {why}. Until that copy exists no tool "
+                "reads the image (each read tries the copy again): mark the image blocked with this "
+                "reason.")
     return (f"{image} cannot be read: {why}. No tsk.* tool reads it, and a copy would read it the "
             "same way (img.vmdk_export_raw refuses it too). Next: try plaso on it (plaso reads some "
             "containers itself); if that fails too, mark the image blocked with this reason.")
@@ -965,9 +1336,10 @@ def views_named(case_dir: str | os.PathLike, texts: list[str]) -> dict[str, Any]
     return {"mnt_paths": paths, "raw_views": views}
 
 
-def held_by_running_jobs(case_dir: str | os.PathLike) -> set[str]:
-    """The mnt/ paths running background jobs of the case read."""
-    held: set[str] = set()
+def _running_jobs(case_dir: str | os.PathLike) -> list[tuple[str, list[str]]]:
+    """(job id, the mnt/ paths it reads) of each running background job of
+    the case."""
+    out: list[tuple[str, list[str]]] = []
     for meta_path in Path(case_dir).glob("analysis/jobs/*/meta.json"):
         job_dir = meta_path.parent
         if (job_dir / "exit_code").exists():
@@ -980,8 +1352,19 @@ def held_by_running_jobs(case_dir: str | os.PathLike) -> set[str]:
         except (OSError, ValueError, TypeError):
             continue
         if pid > 1 and _alive(pid) and "tools.jobs_runner" in cmd and str(job_dir) in cmd:
-            held.update(str(p) for p in meta.get("mnt_paths") or [])
-    return held
+            out.append((str(meta.get("job_id") or job_dir.name), [str(p) for p in meta.get("mnt_paths") or []]))
+    return out
+
+
+def held_by_running_jobs(case_dir: str | os.PathLike) -> set[str]:
+    """The mnt/ paths running background jobs of the case read."""
+    return {p for _job, paths in _running_jobs(case_dir) for p in paths}
+
+
+def jobs_reading(case_dir: str | os.PathLike, view: str) -> list[str]:
+    """The ids of the running background jobs that read ``view``."""
+    want = _norm(view)
+    return sorted(job for job, paths in _running_jobs(case_dir) if any(_norm(p) == want for p in paths))
 
 
 def view_lost(meta: dict) -> str:
@@ -994,6 +1377,18 @@ def view_lost(meta: dict) -> str:
             return (f"the raw view {path} this job read stopped while it ran (its daemon {pid} is "
                     "gone), so its output is incomplete")
     return ""
+
+
+def view_changed(paths: list[str]) -> str:
+    """Why a command's output is refused: a raw view it read changed under
+    it (core.evidence_guard saw its daemon stop, restart or come up between
+    its two snapshots). The image itself is untouched; a read through
+    core.mount_plan.raw_device_for (tsk, plaso) starts the view again. The
+    action comes first: a failure latch keeps only a message's first
+    characters (agent.tool_investigate), and the paths' length is open."""
+    return ("Run the read again on the image (a tsk or plaso read starts its raw view again): the raw "
+            f"view {', '.join(paths)} changed under this command (its daemon stopped or restarted), so "
+            "its output is incomplete and the result is refused.")
 
 
 # ── tools run as root ─────────────────────────────────────────────────────

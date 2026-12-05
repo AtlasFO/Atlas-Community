@@ -11,8 +11,11 @@ class the package does not contain.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
+import re
 import threading
 from collections import Counter
 from datetime import datetime, timezone
@@ -20,8 +23,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 # 1.1: a file a disk or memory tool may read lists both in "classes" and
-# the profile names it under "ambiguous"; an older profile is rebuilt.
-SCHEMA_VERSION = "1.2"
+# the profile names it under "ambiguous"; 1.3: a header-less raw file is a
+# file inside a collected OS tree and an image elsewhere, at any depth. An
+# older profile is rebuilt.
+SCHEMA_VERSION = "1.3"
 PROFILE_NAME = "evidence_profile.json"
 
 _LOCK = threading.RLock()
@@ -88,6 +93,9 @@ _EXT_CLASS: dict[str, str] = {
     ".ost": "email",
     ".mbox": "email",
 }
+# Every suffix the profile classes; the one table the Evidence Links parser
+# prefixes a bare file name by.
+EVIDENCE_SUFFIXES = frozenset(_EXT_CLASS)
 
 # Classes we always mention as present/absent so the agent sees gaps clearly.
 _TRACKED_CLASSES = (
@@ -128,16 +136,95 @@ def _looks_delimited(path: Path) -> bool:
     return looks_delimited(path)
 
 
-# Packet-capture magic: pcap in both byte orders, microsecond and nanosecond
-# variants, and the pcapng section header. A capture is recognised by these
-# bytes, never by its name — exporters and sensors write captures as .log,
-# .dump or .dat, and a name-only classifier then reports the pcap class
-# absent from a case that is mostly packet data.
+# Packet-capture magic: the headers libpcap itself opens (public format
+# knowledge) — pcap in both byte orders in its microsecond, nanosecond and
+# modified (Kuznetsov) variants, and the pcapng section header. A capture
+# is recognised by these bytes, never by its name — exporters and sensors
+# write captures as .log, .dump or .dat, and a name-only classifier then
+# reports the pcap class absent from a case that is mostly packet data.
+# The one definition: the profile, the refusal of a non-capture handed to a
+# libpcap reader (core.input_kind.refuse_non_capture) and the staging of a
+# misnamed capture (tools.network) all read this set.
 _PCAP_MAGICS = frozenset({
     b"\xa1\xb2\xc3\xd4", b"\xd4\xc3\xb2\xa1",
     b"\xa1\xb2\x3c\x4d", b"\x4d\x3c\xb2\xa1",
+    b"\xa1\xb2\xcd\x34", b"\x34\xcd\xb2\xa1",
     b"\x0a\x0d\x0d\x0a",
 })
+
+
+# The suffixes whose class is counted by name (a capture, a mail store, an
+# Outlook item) and whose format is binary: plain text under such a name is
+# no member (a program's message catalog named .msg, a text note named .cap).
+# .eml and .mbox are text formats and are never asked. Public format
+# knowledge, not case logic.
+HEAD_CHECKED = frozenset({".pcap", ".pcapng", ".cap", ".pst", ".ost", ".msg"})
+HEAD_BYTES = 64
+# The text charsets libmagic names for a text file; unknown-8bit (and
+# binary) is how it names bytes that are no text, so they never refute.
+_TEXT_CHARSETS = ("us-ascii", "utf-8", "utf-16", "utf-32", "iso-8859-")
+# The first line of a mail held as text, after any blank lines: an RFC 5322
+# header field ("Name:", printable characters but the colon) or an mbox
+# separator ("From "). Matched on the head decoded by libmagic's charset.
+_MAIL_FIRST_LINE = re.compile(r"^(?:[ \t]*\r?\n)*(?:[\x21-\x39\x3b-\x7e]+:|From )")
+_MAGIC_LOCK = threading.Lock()
+_MAGIC: list = []
+
+
+def _libmagic():
+    """One libmagic handle for the mime type with its charset (python-magic,
+    in process, as tools.media_types); None without libmagic."""
+    with _MAGIC_LOCK:
+        if not _MAGIC:
+            try:
+                import magic
+                _MAGIC.append((magic.Magic(mime=True, mime_encoding=True), magic.Magic()))
+            except Exception:  # noqa: BLE001 - no libmagic: nothing is refuted
+                _MAGIC.append(None)
+        return _MAGIC[0]
+
+
+def head_says(suffix: str, head: bytes | None) -> tuple[bool | None, str]:
+    """Whether a file's first bytes (HEAD_BYTES) refute the format its
+    HEAD_CHECKED suffix names, as (verdict, libmagic's short name):
+    False (refuted) only when a read of at least one byte succeeded,
+    libmagic's mime type is text/* with a text charset (_TEXT_CHARSETS),
+    and, for a mail suffix, the first line is no mail header
+    (_MAIL_FIRST_LINE); True for every other head (a member: a capture or a
+    store by its signature, and as well zeros, encrypted or compressed
+    bytes); None when nothing was read or libmagic is missing or fails
+    (undecided: a member by its name). Ceiling: a zip or any other binary
+    under a capture or mail name stays a member; only text is refuted."""
+    if not head:
+        return None, ""
+    magic_pair = _libmagic()
+    if magic_pair is None:
+        return None, ""
+    try:
+        with _MAGIC_LOCK:
+            mime = str(magic_pair[0].from_buffer(head) or "").lower()
+            said = " ".join(str(magic_pair[1].from_buffer(head) or "").split(",")[0].split())[:60]
+    except Exception:  # noqa: BLE001
+        return None, ""
+    kind, _, charset = mime.partition("; charset=")
+    if not (kind.startswith("text/") and charset.startswith(_TEXT_CHARSETS)):
+        return True, said
+    if _EXT_CLASS.get(suffix.lower()) == "email":
+        try:
+            text = head.decode(charset.split(";")[0].strip(), errors="ignore")
+        except LookupError:                  # a charset Python does not know: its bytes as Latin-1
+            text = head.decode("latin-1")
+        if _MAIL_FIRST_LINE.match(text.lstrip("\ufeff")):
+            return True, said
+    return False, said
+
+
+def _head(path: Path) -> bytes | None:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(HEAD_BYTES)
+    except OSError:
+        return None
 
 
 def _is_packet_capture(path: Path) -> bool:
@@ -156,6 +243,49 @@ _RAW_NOISE_PARTS = frozenset({
     "winsxs", "system32", "syswow64",
 })
 _RAW_IMAGE_SUFFIXES = (".bin", ".raw", ".img")
+# Top-level folders of an installed operating system (public layouts: the
+# Windows system root, the Linux FHS, the macOS root). A raw-suffixed file
+# below one of them in a collected tree is program data or a payload, not an
+# image; outside any such tree a header-less .bin/.raw/.img is a capture.
+# These are common words an intake folder may carry too: a name is a guess
+# about the layout and never outranks a disk signature (path_classes).
+_OS_TREE_PARTS = frozenset({
+    # Windows
+    "windows", "winnt", "users", "programdata", "program files", "program files (x86)",
+    "$recycle.bin", "documents and settings", "perflogs", "recovery",
+    "system volume information", "windows.old", "$windows.~bt", "$windows.~ws",
+    "inetpub",
+    # Linux (FHS)
+    "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "media",
+    "mnt", "opt", "proc", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var",
+    # macOS
+    "library", "system", "applications", "private", "volumes", "cores",
+})
+# A collector names a volume by its letter ("C", "C:", "C%3A", "C$"), by the
+# URL-encoded device path of that letter ("%5C%5C.%5CC%3A", the folder a
+# collector's NTFS accessor stores an upload under) or by the marker
+# "[root]": public lexical shapes, not folder names. Only a collector writes
+# the shaped forms, so such a part settles the tree whatever the file's
+# header. A bare letter is also what an intake folder is called after the
+# medium imaged from it (_in_volume).
+_VOLUME_PART_RE = re.compile(r"(?:%5c%5c\.%5c)?[a-z](?::|%3a|\$)?|\[root\]")
+
+
+def _in_volume(folders: list[str]) -> bool:
+    """Whether a case-folded folder name below ``evidence/`` is a
+    collector's volume root. A bare letter that is the one folder between
+    ``evidence/`` and the file is the intake's own, as in _in_os_tree, and
+    is not read as one; a shaped part is a volume root wherever it lies."""
+    return any(_VOLUME_PART_RE.fullmatch(f) and (len(f) > 1 or len(folders) > 1) for f in folders)
+
+
+def _in_os_tree(folders: list[str]) -> bool:
+    """Whether the case-folded folders between ``evidence/`` and a file name
+    a top-level OS folder. The one folder directly below ``evidence/`` that
+    holds the file itself is the intake's own (a host, a kind, a medium) and
+    is not read as one."""
+    return len(folders) > 1 and any(f in _OS_TREE_PARTS for f in folders)
+
 # A Windows crash dump and hibernation file hold memory whatever their
 # suffix says (public Windows file names); their header confirms it.
 _MEMORY_DUMP_NAMES = ("memory.dmp", "hiberfil.sys")
@@ -174,7 +304,7 @@ def declared_kinds(case_dir: str | os.PathLike) -> dict[str, str]:
     declares nothing here: a whole tree is not one kind of evidence."""
     try:
         from core.evidence_links import sync_evidence_links
-        entries = sync_evidence_links(case_dir, persist=False).get("entries") or []
+        entries = sync_evidence_links(case_dir, persist=False, derive=False).get("entries") or []
     except Exception:  # noqa: BLE001 - no brief, nothing declared
         return {}
     root = Path(case_dir).resolve()
@@ -187,16 +317,215 @@ def declared_kinds(case_dir: str | os.PathLike) -> dict[str, str]:
     return out
 
 
+# The kinds tools settled: {case-relative path: {"class", "tool", "at",
+# "size", "mtime_ns"}}. A row is read only while the file's size and mtime
+# are the row's: a file replaced under the same name is judged afresh.
+KINDS_NAME = "evidence_kinds.json"
+
+
+def kinds_path(case_dir: str | os.PathLike) -> Path:
+    return atlas_dir(case_dir) / KINDS_NAME
+
+
+@contextlib.contextmanager
+def _kinds_lock(case_dir: str | os.PathLike):
+    """The kinds file's lock (.atlas/evidence_kinds.lock), held for one
+    load-modify-save: a run and a dashboard chat are separate processes
+    writing the same case, and _LOCK is this process's alone."""
+    path = kinds_path(case_dir).with_name("evidence_kinds.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _load_kinds(case_dir: str | os.PathLike) -> dict[str, dict[str, Any]]:
+    try:
+        data = json.loads(kinds_path(case_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def settled_kinds(case_dir: str | os.PathLike) -> dict[str, str]:
+    """The class a tool's reading settled for an evidence file both tool
+    families could have read, by case-relative path. A row whose file's
+    size or mtime changed since is ignored."""
+    root = Path(case_dir).resolve()
+    out: dict[str, str] = {}
+    for rel, row in _load_kinds(root).items():
+        if not isinstance(row, dict) or not row.get("class"):
+            continue
+        try:
+            st = (root / rel).stat()
+        except OSError:
+            continue
+        if st.st_size == row.get("size") and st.st_mtime_ns == row.get("mtime_ns"):
+            out[rel] = str(row["class"])
+    return out
+
+
+def known_kinds(case_dir: str | os.PathLike) -> dict[str, str]:
+    """Every kind known for a single evidence file: the ones tools settled,
+    overlaid by the analyst's declarations (the analyst's word outranks a
+    tool's). Every reader of a file's kind reads this, never declared_kinds
+    alone."""
+    return {**settled_kinds(case_dir), **declared_kinds(case_dir)}
+
+
+def _kinds_signature(case_dir: str | os.PathLike) -> str:
+    """The kinds file's size and mtime, '' without one: the profile's
+    rebuild signal for a settlement."""
+    try:
+        st = kinds_path(case_dir).stat()
+    except OSError:
+        return ""
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def _first_json(text: str) -> dict[str, Any]:
+    start = (text or "").find("{")
+    if start < 0:
+        return {}
+    try:
+        data = json.loads(text[start:])
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _case_relative(root: Path, p: Path) -> str:
+    """``p``'s path below the case root, through whatever spelling of the
+    root it was written with (a case directory reached through a link), or
+    '' outside the case. Nothing below the root is resolved: an evidence
+    entry may itself be a link out of the case."""
+    try:
+        return p.relative_to(root).as_posix()
+    except ValueError:
+        pass
+    for anc in p.parents:
+        try:
+            if anc.samefile(root):
+                return p.relative_to(anc).as_posix()
+        except OSError:
+            continue
+    return ""
+
+
+def _note_contradiction(root: Path, rel: str, st: os.stat_result, cls: str, tool: str) -> None:
+    """A proof of the other class for a file a tool already settled is kept
+    on the settled row (``contradicted_by``, the first one only): the first
+    proof still stands, and the row says that a reading disagreed with it."""
+    with _kinds_lock(root):
+        rows = _load_kinds(root)
+        row = rows.get(rel)
+        if (not isinstance(row, dict) or row.get("class") in ("", None, cls)
+                or row.get("contradicted_by")
+                or row.get("size") != st.st_size or row.get("mtime_ns") != st.st_mtime_ns):
+            return
+        row["contradicted_by"] = {"class": cls, "tool": str(tool or ""), "at": _utcnow()}
+        from core.store_lock import write_atomic
+        write_atomic(kinds_path(root), json.dumps(rows, indent=2, ensure_ascii=False) + "\n")
+
+
+def settle_kind(case_dir: str | os.PathLike, path: str | os.PathLike, cls: str, *,
+                tool: str = "") -> bool:
+    """Record that a tool's reading proved an ambiguous evidence file (one
+    path_classes lists under more than one class) to be ``cls``: a disk tool
+    opened its filesystem, a memory tool walked its structures. Only a file
+    under ``evidence/``; the first proof wins, and a declared or settled file
+    is left as it is. Judged on the file itself, never on a profile (a
+    caller may hold the plan lock or run inside a listing). A file settled
+    as memory is not disk media: its access-plan entry leaves at once, with
+    the access_failed a disk tool's failed open may have written. Returns
+    whether the file was settled by this call."""
+    root = Path(case_dir).resolve()
+    p = Path(os.path.expanduser(str(path)))
+    if not p.is_absolute():
+        p = root / p
+    rel = _case_relative(root, Path(os.path.abspath(p)))
+    if not rel.startswith("evidence/"):
+        return False
+    p = root / rel
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    if not p.is_file():
+        return False
+    known = known_kinds(root).get(rel, "")
+    if len(path_classes(p, known)) <= 1:
+        if known and known != cls:
+            _note_contradiction(root, rel, st, cls, tool)
+        return False
+    with _kinds_lock(root):
+        rows = _load_kinds(root)
+        prior = rows.get(rel) or {}
+        if prior.get("size") == st.st_size and prior.get("mtime_ns") == st.st_mtime_ns:
+            return False                        # another process's proof came first
+        rows[rel] = {"class": cls, "tool": str(tool or ""), "at": _utcnow(),
+                     "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        from core.store_lock import write_atomic
+        write_atomic(kinds_path(root), json.dumps(rows, indent=2, ensure_ascii=False) + "\n")
+    if cls == "memory":
+        from core.mount_plan import drop_image
+        drop_image(root, p)
+    return True
+
+
+# The head of a Volatility JSON rendering (-r json) that holds a row.
+_VOL_ROW_RE = re.compile(r"\s*\[\s*\{")
+
+
+def settle_kind_from_tool(case_dir: str | os.PathLike, tool_name: str, args_blob: str,
+                          result_text: str) -> bool:
+    """A memory tool's reading settles the image it named as memory (the
+    disk side is settled where the access plan records the open,
+    core.evidence_access.record_open_from_tool). A probe tool of the vol
+    namespace only (vol_symbol_check reads no structure), a result that is a
+    success and not a deferred or still-queued batch answer, the image from
+    the call's own image/memory_image argument. The proof is a row, not the
+    exit code: a plugin with no layer requirement of its own (one that runs
+    other plugins and skips each whose requirements fail) exits 0 with an
+    empty list on any file, while a row is a structure read from a memory
+    layer."""
+    from core.coverage_ledger import is_probe_tool, listed_tool_name
+    name = listed_tool_name(tool_name)
+    if not name.startswith("vol_") or not is_probe_tool(name):
+        return False
+    from core.evidence_access import parse_tool_result_success
+    ok, _err = parse_tool_result_success(result_text)
+    if not ok:
+        return False
+    data = _first_json(result_text)
+    if data.get("deferred") or data.get("still_queued"):
+        return False
+    if not _VOL_ROW_RE.match(str(data.get("stdout") or "")):
+        return False
+    args = _first_json(args_blob)
+    image = args.get("image") or args.get("memory_image")
+    if not isinstance(image, str) or not image.strip():
+        return False
+    return settle_kind(case_dir, image.strip(), "memory", tool=name)
+
+
 def path_classes(path: Path, declared: str = "") -> tuple[str, ...]:
     """The classes a file may belong to, the primary one first.
 
     A kind the analyst declared wins. A raw image or a dump is judged by its
     first sectors (core.artifact_kind.head_signature): a memory format is
-    memory wherever it lies, a user-mode minidump is a file. A shallow raw
-    image the path calls a disk stays one when its bytes say so; with no
-    signature at all it may be either, and counts as both until a tool reads
-    it. A raw file deeper in a collected tree with no signature is a file
-    unless declared: depth or folder names are not guessed from.
+    memory wherever it lies, a user-mode minidump is a file. A raw-suffixed
+    file under ``evidence/`` outside a collected file system is an image at
+    any depth: a disk when its bytes say so, otherwise it may be either and
+    counts as both until a tool reads it. Two things say "collected file
+    system", of unequal weight: a collector's volume part below ``evidence/``
+    (_in_volume) makes the file a file unless declared, whatever its header
+    short of a memory one; a top-level OS folder name (_in_os_tree) does so
+    only for a file with no disk signature, the bytes outrank the name. A
+    raw file with no ``evidence/`` part (a mount path, an export) is a file.
     """
     if declared:
         return (declared,)
@@ -208,10 +537,15 @@ def path_classes(path: Path, declared: str = "") -> tuple[str, ...]:
     if len(lower) > 4 and lower[-4] == "." and lower[-3] == "e" and lower[-2:].isdigit():
         return ("disk",)
     suf = path.suffix.lower()
-    parts = {p.casefold() for p in path.parts}
+    # Folder names are read below evidence/ only, never from the case's own
+    # location (a case under a home, tmp or support folder is not a tree); a
+    # path with no evidence part is read whole.
+    folded = [p.casefold() for p in path.parts]
+    below = folded[folded.index("evidence") + 1:-1] if "evidence" in folded else None
     # A collected tree carries thousands of program .bin files: they are not
     # read, the noise folders settle them.
-    raw_noise = suf in _RAW_IMAGE_SUFFIXES and bool(parts & _RAW_NOISE_PARTS)
+    raw_noise = suf in _RAW_IMAGE_SUFFIXES and not _RAW_NOISE_PARTS.isdisjoint(
+        folded if below is None else below)
     sig = ""
     if not raw_noise and (suf in (*_RAW_IMAGE_SUFFIXES, ".dmp") or lower in _MEMORY_DUMP_NAMES):
         from core.artifact_kind import head_signature
@@ -227,24 +561,25 @@ def path_classes(path: Path, declared: str = "") -> tuple[str, ...]:
             return ("file",)
     except Exception:
         pass
-    # Ambiguous raw/bin extensions are often Windows/Defender noise inside
-    # KAPE extracts — only treat as disk when the path looks like an image
-    # intake (evidence root / images / ewf), not ProgramData/Defender Support.
+    # A raw suffix names an image only by where the file lies: an intake
+    # file under evidence/ is one, a file of a collected tree is program
+    # data. A volume part settles the tree; an OS folder name is weaker than
+    # a disk signature.
     if suf in _RAW_IMAGE_SUFFIXES:
         if raw_noise:
             return ("file",)
-        # Nested under a clearly-named image folder, or top-level under
-        # evidence/ (few path parts) → disk; a deep tree → file.
-        imagey = {"images", "disk", "ewf", "dd", "forensic_images"}
-        shallow = False
-        rel_parts = [p.casefold() for p in path.parts]
-        if "evidence" in rel_parts:
-            shallow = len(rel_parts) - rel_parts.index("evidence") - 1 <= 2
-        if not (parts & imagey or shallow or path.parent.name.lower().endswith(
-                (".e01", ".ex01", ".vmdk", ".dd"))):
+        if below is not None:
+            if _in_volume(below) or (sig != "disk" and _in_os_tree(below)):
+                return ("file",)
+        elif not path.parent.name.lower().endswith((".e01", ".ex01", ".vmdk", ".dd")):
             return ("file",)
         return ("disk",) if sig == "disk" else ("disk", "memory")
     if suf in _EXT_CLASS:
+        # A capture or mail name over text is no member (head_says): a
+        # structured export is tabular as under any sniffed name, other text
+        # a file. A path that is no file here keeps its name's class.
+        if suf in HEAD_CHECKED and path.is_file() and head_says(suf, _head(path))[0] is False:
+            return ("tabular",) if _looks_delimited(path) else ("file",)
         return (_EXT_CLASS[suf],)
     # An ambiguous suffix says nothing about structure: judge the bytes.
     # Packet capture first — a capture is binary, so the delimited check
@@ -322,7 +657,11 @@ def inside_images(case_dir: str | os.PathLike) -> dict[str, dict[str, Any]]:
     try:
         for cls, suffixes in by_class.items():
             like = " OR ".join("lower(name) LIKE ?" for _ in suffixes)
-            where = (f"origin = 'image' AND is_dir = 0 AND deleted = 0 AND version_of IS NULL AND ({like})")
+            # A member by its name whose head did not refute it
+            # (core.evidence_disposition.NOT_REFUTED).
+            from core.evidence_disposition import NOT_REFUTED
+            where = (f"origin = 'image' AND is_dir = 0 AND deleted = 0 AND version_of IS NULL AND ({like}) "
+                     f"AND {NOT_REFUTED}")
             args = [f"%{s}" for s in suffixes]
             row = con.execute(f"SELECT COUNT(*), COUNT(DISTINCT host) FROM entries WHERE {where}", args).fetchone()
             if row and row[0]:
@@ -340,6 +679,44 @@ def inside_images(case_dir: str | os.PathLike) -> dict[str, dict[str, Any]]:
     finally:
         con.close()
     return out
+
+
+def inside_refuted(case_dir: str | os.PathLike) -> dict[str, dict[str, Any]]:
+    """``{class: {"files": n, "said": {libmagic's short name: n}}}`` of the
+    live image entries named as a class (HEAD_CHECKED) whose head is text
+    (core.contents_index format_checks, ok 0): no members, named apart so
+    nothing leaves a class unsaid; {} without an index."""
+    try:
+        from core.contents_index import _connect, index_on
+        con = _connect(case_dir) if index_on() else None
+    except Exception:  # noqa: BLE001
+        return {}
+    if con is None:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        for name, said in con.execute(
+                "SELECT e.name, f.said FROM format_checks f JOIN entries e ON e.id = f.entry_id WHERE f.ok = 0 "
+                "AND e.origin = 'image' AND e.is_dir = 0 AND e.deleted = 0 AND e.version_of IS NULL"):
+            cls = _EXT_CLASS.get(os.path.splitext(str(name or ""))[1].lower())
+            if not cls:
+                continue
+            acc = out.setdefault(cls, {"files": 0, "said": {}})
+            acc["files"] += 1
+            key = str(said or "text")
+            acc["said"][key] = acc["said"].get(key, 0) + 1
+    except Exception:  # noqa: BLE001 - an index built before the table
+        return {}
+    finally:
+        con.close()
+    return out
+
+
+def refuted_text(cls: str, n: dict[str, Any]) -> str:
+    """One class's line of files named as it whose head is text."""
+    said = ", ".join(f"{k}: {v:,}" for k, v in sorted((n.get("said") or {}).items(), key=lambda kv: -kv[1])[:3])
+    return (f"{n.get('files', 0):,} files inside the images are named as {cls} but hold text ({said}): not "
+            f"counted as {cls}; tsk.index_find(host, pattern) lists them")
 
 
 def inside_text(n: dict[str, Any]) -> str:
@@ -425,7 +802,7 @@ def build_evidence_profile(case_dir: str | os.PathLike) -> dict[str, Any]:
     counts: Counter[str] = Counter()
     samples: dict[str, list[str]] = {}
     files: list[dict[str, Any]] = []
-    declared = declared_kinds(case)
+    declared = known_kinds(case)
     ambiguous: list[str] = []
     maybe: set[str] = set()
 
@@ -478,6 +855,7 @@ def build_evidence_profile(case_dir: str | os.PathLike) -> dict[str, Any]:
     inside = inside_images(case) if inside_images_on() else {}
     if inside:
         present = sorted(set(present) | set(inside))
+    refuted = inside_refuted(case) if inside_images_on() else {}
     absent = [c for c in _TRACKED_CLASSES if c not in present]
     return {
         "schema_version": SCHEMA_VERSION,
@@ -495,8 +873,10 @@ def build_evidence_profile(case_dir: str | os.PathLike) -> dict[str, Any]:
         "derived_samples": derived_samples,
         "derived_file_count": int(sum(derived_counts.values())),
         "inside_images": inside,
+        "named_as_text": refuted,
         "listing_generation": _listing_generation(case),
         "derived_signature": _derived_signature(case),
+        "kinds_signature": _kinds_signature(case),
         "notes": [
             "Profile is factual inventory only — not an investigation plan.",
             "Choose tools whose required evidence classes intersect present_classes.",
@@ -539,6 +919,8 @@ def ensure_evidence_profile(
     When ``refresh`` is False, still rebuild if the evidence catalog (or the
     evidence tree) is newer than the cached profile — closes the
     stale-profile class without requiring callers to remember refresh=True.
+    The dict returned is the memoised one, shared by every caller of the
+    process: read it, never write to it or to its ``files`` rows.
     """
     root = str(Path(case_dir).resolve())
     with _LOCK:
@@ -578,8 +960,8 @@ _PROFILE_MEMO: dict[str, tuple[tuple, dict[str, Any]]] = {}
 
 def _profile_key(root: str) -> tuple:
     """The signals _profile_is_stale reads, as one tuple: the profile file,
-    the brief, the catalog, the evidence tree, the listing generation and
-    the derived files' signature."""
+    the brief, the kinds tools settled, the catalog, the evidence tree, the
+    listing generation and the derived files' signature."""
     r = Path(root)
 
     def stat(p: Path) -> tuple:
@@ -588,7 +970,7 @@ def _profile_key(root: str) -> tuple:
             return (st.st_mtime_ns, st.st_size)
         except OSError:
             return ()
-    return (stat(profile_path(r)), stat(r / "CASE.md"), stat(r / "CLAUDE.md"),
+    return (stat(profile_path(r)), stat(r / "CASE.md"), stat(r / "CLAUDE.md"), stat(kinds_path(r)),
             stat(r / ".atlas" / "evidence_catalog.json"), stat(r / "evidence"),
             _listing_generation(r) if inside_images_on() else -1, _derived_signature(r))
 
@@ -615,6 +997,11 @@ def _profile_is_stale(
                 return True
         except OSError:
             pass
+    # So do the kinds a tool's reading settled (settle_kind): compared by
+    # the file's own stat, not by its age against the profile, since a
+    # settlement may follow a rebuild within the clock's resolution.
+    if str(profile.get("kinds_signature") or "") != _kinds_signature(root):
+        return True
 
     # The contents index lists what the images hold (inside_images): a new
     # listing, not a write of the index database (reads write to it).
@@ -688,6 +1075,8 @@ def format_profile_for_prompt(profile: dict[str, Any]) -> str:
     ]
     for cls, n in sorted((profile.get("inside_images") or {}).items()):
         lines.append(f"- {cls}: {inside_text(n)}")
+    for cls, n in sorted((profile.get("named_as_text") or {}).items()):
+        lines.append(f"- {cls}: {refuted_text(cls, n)}")
     lines += [
         "",
         "Counts:",

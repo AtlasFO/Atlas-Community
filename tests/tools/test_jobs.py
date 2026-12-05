@@ -218,6 +218,24 @@ class TestStatusCollect:
         with patch("tools.jobs._pid_alive", return_value=False):
             assert job_status("j4")["state"] == "aborted"
 
+    def test_a_supervisor_pid_another_process_holds_is_an_aborted_job(self, case_log, tmp_path):
+        """The job names its supervisor by pid and start time: a pid the
+        kernel gave to another process since is no running job (the real
+        liveness test, nothing patched)."""
+        from core.run_state import proc_state
+        job_dir = _make_job_dir(tmp_path / "analysis" / "jobs", "j5")
+        meta = json.loads((job_dir / "meta.json").read_text())
+        other = subprocess.Popen(["sleep", "60"])
+        try:
+            start = proc_state(other.pid)[0]
+            for recorded, state in ((str(int(start) + 1), "aborted"), (start, "running")):
+                (job_dir / "meta.json").write_text(json.dumps(
+                    dict(meta, supervisor_pid=other.pid, supervisor_start=recorded)))
+                assert job_status("j5")["state"] == state
+        finally:
+            other.kill()
+            other.wait()
+
     def test_status_unknown_job(self, case_log):
         r = job_status("nope")
         assert r["success"] is False

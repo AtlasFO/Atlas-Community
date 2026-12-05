@@ -24,10 +24,30 @@ class _Filter(DefaultFilter):
     """The default ignores (VCS dirs, swap files, ...) plus the temp files
     Atlas writes before an atomic rename, the cross-process lock files and
     the orchestrator's dirty marker — bookkeeping no page renders; the
-    rename or the data file next to them is the change worth announcing."""
+    rename or the data file next to them is the change worth announcing.
+
+    SQLite's own sidecars (its naming convention, not case knowledge): a
+    connection to a WAL database creates and removes ``-wal`` and ``-shm``
+    even when it only reads, so a page that opens a case's store would
+    announce its own read and refetch without end. ``-shm`` and
+    ``-journal`` are never announced; ``-wal`` only when modified, which a
+    commit is and a read is not. Limit: a commit in the watcher batch that
+    created the ``-wal`` shows as "-wal added" only and is announced at the
+    next commit or at the last connection's checkpoint (the database file
+    modified), so at most one connection's lifetime late. A file of these
+    names extracted from evidence (a browser store's sidecar, which the
+    evidence pages list) is not announced by itself: the extraction writes
+    its store beside it, and that change announces the batch. Limit: a
+    sidecar written outside its store's watcher batch shows at the next
+    announced change of the case."""
 
     ignore_entity_patterns = tuple(DefaultFilter.ignore_entity_patterns) + (
-        r"\.tmp$", r"\.lock$", r"orchestrator\.dirty$")
+        r"\.tmp$", r"\.lock$", r"orchestrator\.dirty$", r"-shm$", r"-journal$")
+
+    def __call__(self, change: Change, path: str) -> bool:
+        if path.endswith("-wal") and change != Change.modified:
+            return False
+        return super().__call__(change, path)
 
 
 class ChangeFeed:

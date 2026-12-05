@@ -63,7 +63,8 @@ def status() -> dict:
     for f in FIELDS:
         entry = {"id": f["id"], "label": f["label"],
                  "description": f.get("description", ""),
-                 "key_set": bool(os.environ.get(f["key_var"]))}
+                 # blank counts as unset, as the look-ups read it
+                 "key_set": bool((os.environ.get(f["key_var"]) or "").strip())}
         if "url_var" in f:
             entry["url"] = os.environ.get(f["url_var"], "")
         fields.append(entry)
@@ -74,25 +75,44 @@ def save_config(data: dict[str, Any]) -> dict:
     """data: {<field id>: {api_key: "" (""=unchanged), url: "" (misp only),
     store_key_in: "keyring"|"env"}, ...}. Only fields present are touched;
     an empty api_key leaves the stored key unchanged (matches config_llm.py's
-    provider-key convention)."""
+    provider-key convention). A value the env file cannot hold raises
+    ConfigError before the first write, so a refused save changes nothing."""
     env_path = _env_path()
+    fields = [(field_id, _BY_ID[field_id], payload) for field_id, payload in data.items()
+              if field_id in _BY_ID and isinstance(payload, dict)]
+    # Every value this save would write, each as it would be written: the
+    # URL as given, the key without a paste's edge whitespace (what
+    # save_secret_value stores).
+    for _, f, payload in fields:
+        values = [("API key", str(payload.get("api_key") or "").strip())]
+        if "url_var" in f and "url" in payload:
+            values.append(("URL", str(payload.get("url") or "")))
+        for what, value in values:
+            why = envfile.unsafe_value(value)
+            if why:
+                raise ConfigError(f"The {f['label']} {what} cannot be saved: {why}. Nothing was written.")
     results: dict[str, dict] = {}
     with envfile.lock():
-        for field_id, payload in data.items():
-            f = _BY_ID.get(field_id)
-            if f is None or not isinstance(payload, dict):
-                continue
-            if "url_var" in f and "url" in payload:
-                url = str(payload.get("url") or "")
-                envfile.set_values(env_path, {f["url_var"]: url})
-                os.environ[f["url_var"]] = url
-            api_key = str(payload.get("api_key") or "")
-            if not api_key:
-                results[field_id] = {"stored": "skip"}
-                continue
-            results[field_id] = envfile.save_secret_value(
-                _REPO_ROOT, env_path, f["key_var"], api_key,
-                str(payload.get("store_key_in") or "env"))
+        try:
+            for field_id, f, payload in fields:
+                if "url_var" in f and "url" in payload:
+                    url = str(payload.get("url") or "")
+                    envfile.set_values(env_path, {f["url_var"]: url})
+                    os.environ[f["url_var"]] = url
+                api_key = str(payload.get("api_key") or "")
+                if not api_key:
+                    results[field_id] = {"stored": "skip"}
+                    continue
+                results[field_id] = envfile.save_secret_value(
+                    _REPO_ROOT, env_path, f["key_var"], api_key,
+                    str(payload.get("store_key_in") or "env"))
+        except ValueError as exc:
+            # A refusal of the writer that the check above does not know:
+            # shown by the page like its own, not an unexplained failure.
+            # The writer's "nothing was written" speaks of its one call; a
+            # field earlier in this save is stored by then.
+            raise ConfigError(str(exc).replace("; nothing was written", "")
+                              + ". Any field before it in this save was written.") from None
     # "saved" (per-field write outcome: stored where, keyring_failed?) is
     # deliberately a different key than status()'s "fields" (field
     # display list) — merging them under one key would let one silently

@@ -14,14 +14,14 @@ import re
 import zlib
 from typing import Optional
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from tools import media_types as MT
 from core import DEFAULT_TIMEOUT, output_safe
 from core.paths import assert_output_safe
 from core.timeout import with_tool_timeout
 
-mcp = FastMCP("deob")
+mcp = ToolServer("deob")
 
 # Cap on returned text so a decode of a large blob can never blow the context.
 _PREVIEW_CAP = 8000

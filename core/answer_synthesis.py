@@ -29,6 +29,8 @@ import re
 import threading
 from typing import Any, Iterable
 
+from core.tier_words import BELIEF_ID_RE
+
 # Claim polarity. A belief either asserts something happened, asserts it did
 # not, or reports that the evidence which would settle it was never read.
 AFFIRMATIVE = "affirmative"
@@ -143,6 +145,9 @@ _HEADLINE_TRIM = re.compile(
 MAX_HEADLINE = 96
 
 
+_ASIDE_RE = re.compile(r"\s*\([^()]*\)")
+
+
 def classify_statement(statement: str) -> str:
     """Whether a belief asserts a fact, asserts an absence, or reports a gap."""
     text = str(statement or "")
@@ -160,7 +165,12 @@ def classify_statement(statement: str) -> str:
     if _GAP_RE.search(lead) or (_GAP_RE.search(first) and (_EXAMINED_LEAD_RE.search(lead)
                                                            or _ABSENCE_RE.search(lead))):
         return GAP
-    if _ABSENCE_RE.search(first):
+    # An aside between the negator and its verb ("No connection by X (path,
+    # started ...) exists") outruns the absence pattern's word window: the
+    # sentence is read once more without its bracketed asides. Added to the
+    # plain read, never in its place: an absence stated inside an aside
+    # stays an absence.
+    if _ABSENCE_RE.search(first) or ("(" in first and _ABSENCE_RE.search(_ASIDE_RE.sub("", first))):
         return ABSENCE
     return AFFIRMATIVE
 
@@ -252,6 +262,21 @@ def _plain_headline(statement: str, *, limit: int = 120) -> str:
     return h + "…" if cut and h else h
 
 
+def _is_phrase(label: str) -> bool:
+    """Whether a "label:" lead reads as a phrase of its own: three or more
+    plain words (letters only, lower case after the first letter, in any
+    script). A lexical shape, no vocabulary: a file name, a host, a date
+    or a value is no plain word, so a label made of those ("capture2.log
+    (2031-03-04)") is a citation and yields to the facts.
+    A count of words cannot tell a topic ("Initial access by
+    mail") from a source named in words ("Security log of the server");
+    both are kept as the name. Telling them apart needs the statement's
+    meaning, which is the report role's title, not this fallback's."""
+    # w[1:] == w[1:].lower(), not .islower(): a one-letter word and a word
+    # of a script with no case have no cased letter after the first.
+    return sum(1 for w in (x.strip(",;") for x in label.split()) if w.isalpha() and w[1:] == w[1:].lower()) >= 3
+
+
 def headline(statement: str, *, limit: int = MAX_HEADLINE, label_only: bool = True) -> str:
     """A short name for a finding — not its full text.
 
@@ -284,12 +309,26 @@ def headline(statement: str, *, limit: int = MAX_HEADLINE, label_only: bool = Tr
             tail_only = discriminative(extract(tail)) - discriminative(extract(head))
         except Exception:  # noqa: BLE001 - the label rule stands without the extractor
             tail_only = set()
+        well = (20 <= len(head) <= limit and not _DANGLING_TAIL_RE.search(head)
+                and _unclosed_quote_start(head) < 0)
         if tail_only and tail:
-            first = tail[:1].upper() + tail[1:]
+            # A name keeps the facts side as written: its first token can
+            # be an account, a command or a file, whose case is part of the
+            # value. Text that stands for a sentence opens with a capital
+            # only when that token is a plain lower-case word.
+            # A one-word account or command (no dot, digit or
+            # underscore) is a plain word to this test and is capitalised
+            # in an answer point; telling them apart needs the case's
+            # entities, not the token's shape.
+            token = tail.split(" ", 1)[0].rstrip(",;:")
+            first = tail[:1].upper() + tail[1:] if not label_only and token.isalpha() and token.islower() else tail
             if len(first) <= limit:
                 return first.rstrip(".")
-        elif (label_only and 20 <= len(head) <= limit and not _DANGLING_TAIL_RE.search(head)
-                and _unclosed_quote_start(head) < 0):
+            # The facts do not fit and would be cut mid-way: a label that
+            # is itself a phrase names the finding better than their cut.
+            if label_only and well and _is_phrase(head):
+                return head
+        elif label_only and well:
             return head
     if len(first) <= limit:
         return first.rstrip(".")
@@ -323,22 +362,95 @@ def _hosts_in(nodes: Iterable[dict]) -> list[str]:
     return out
 
 
-def _timespan(nodes: Iterable[dict]) -> str:
-    """Earliest → latest timestamp mentioned across the supporting beliefs."""
+# The time a sentence states, for the span an overview and the executive
+# summary open with. Prose writes a time in three forms: a day and a clock
+# side by side (the record shape normalize_timestamp reads), a clock the
+# sentence joins to a day, or a day alone. The joining words are the grammar
+# of the two report languages, a lexical shape and no knowledge of evidence:
+# "<clock> [Uhr] [UTC] on|am <day>" and "<day> at|um <clock> [Uhr] [UTC]".
+# A day counts only standing alone: inside a longer token (a file name, a
+# path, a version) it is part of a name. So does a clock: after a letter, a
+# digit, a colon or a dot it is the tail of another token (the port after a
+# host name or an address).
+_DAY = r"(?<![\w./\\-])(?P<day>\d{4}-\d{2}-\d{2})(?![\w/\\-]|\.\w)"
+_CLOCK = r"(?<![\w:.])(?P<clock>\d{1,2}:\d{2}(?::\d{2})?)(?![\d:])"
+_ZONE = r"(?P<zone>\s*\(?(?:utc|gmt)\b\)?|z\b)?"
+_CLOCK_ON_DAY_RE = re.compile(
+    r"(?i)" + _CLOCK + r"(?:\s*uhr\b)?" + _ZONE + r"\s*,?\s+(?:on|am)\s+" + _DAY)
+_DAY_AT_CLOCK_RE = re.compile(
+    r"(?i)" + _DAY + r"\s*,?\s+(?:at|um)\s+" + _CLOCK + r"(?!\s?[ap]\.?m\b)(?:\s*uhr\b)?" + _ZONE)
+_DAY_RE = re.compile(_DAY)
+_CLOCK_RE = re.compile(_CLOCK)
+# Directly before a clock: the sign of a zone offset ("UTC+02:00") or the
+# dash of a range (plus, hyphen, minus sign, en dash, em dash).
+_SIGNS = frozenset("+-\u2212\u2013\u2014")
+
+
+def _real(parse, value: str) -> bool:
+    try:
+        parse(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _stated_time(value: Any) -> str:
+    """The time a text states, in the most precise form it states one: a
+    full timestamp (normalize_timestamp, unchanged), else a clock joined to
+    a day, else a day standing alone; the first by position within a form.
+
+    The first join decides its form, and its clock is the time only as
+    the first clock the text states: after another clock it ends a range,
+    continues a list or is a second event, and which of them no shape
+    tells. A clock a sign or dash stands on (a zone offset) and one no day
+    has bind nothing either; the join then gives its day only. A day is a
+    calendar date, a clock 00:00:00 to 23:59:59. ``""`` without one.
+    """
+    from datetime import date, time
+
     from core.forensic_citation import normalize_timestamp
+    text = str(value or "")[:4000]
+    ts = normalize_timestamp(text)
+    if ts:
+        return ts
+    joins = [m for rx in (_CLOCK_ON_DAY_RE, _DAY_AT_CLOCK_RE) for m in rx.finditer(text)
+             if _real(date.fromisoformat, m["day"])]
+    if joins:
+        m = min(joins, key=lambda j: j.start())
+        hour, _, rest = m["clock"].partition(":")
+        clock = f"{int(hour):02d}:{rest}"
+        at = m.start("clock")
+        first = not _CLOCK_RE.search(text[:at]) and text[at - 1:at] not in _SIGNS
+        if first and _real(time.fromisoformat, clock):
+            # One writer of the canonical form.
+            return normalize_timestamp(f"{m['day']} {clock}" + (" UTC" if m["zone"] else ""))
+        return m["day"]
+    return next((m["day"] for m in _DAY_RE.finditer(text) if _real(date.fromisoformat, m["day"])), "")
+
+
+def _timespan(nodes: Iterable[dict]) -> str:
+    """Earliest → latest time stated across the supporting beliefs.
+
+    One time per belief statement and per evidence timestamp field: the
+    most precise form it states, the first by position within a form
+    (_stated_time). Each end prints at its own precision; a bare day opens
+    before and closes after the clocks on it, so a day and a clock on it
+    give the day.
+    """
     stamps: list[str] = []
     for n in nodes:
         for ev in (n.get("evidence") or []):
             if isinstance(ev, dict):
-                ts = normalize_timestamp(ev.get("timestamp"))
+                ts = _stated_time(ev.get("timestamp"))
                 if ts:
                     stamps.append(ts)
-        ts = normalize_timestamp(n.get("statement"))
+        ts = _stated_time(n.get("statement"))
         if ts:
             stamps.append(ts)
     if not stamps:
         return ""
-    lo, hi = min(stamps), max(stamps)
+    lo = min(stamps)
+    hi = max(stamps, key=lambda s: (s[:10], len(s) == 10, s))
     return lo if lo == hi else f"{lo} → {hi}"
 
 
@@ -350,6 +462,20 @@ _YES_NO_RES = {
     "de": re.compile(r"(?i)^(?:wurde|wurden|ist|sind|war|waren|gab|gibt|hat|haben|hatte|kann|konnte|können)\b"),
 }
 _YES_NO_WORDS = {"en": ("Yes", "No"), "de": ("Ja", "Nein")}
+# A lead sentence that opens with a verdict ("Yes -", "No,", "Nein:") states
+# its own verdict; "No anti-virus software ..." opens with a determiner. The
+# words are the renderer's own, in either report language: group 1 the
+# affirming ones, group 2 the denying ones.
+_VERDICT_OPEN_RE = re.compile(
+    r"(?i)^\W*(?:(%s)|(%s))\s*(?:[\u2014\u2013:;,.!]|-\s)" % tuple(
+        "|".join(re.escape(pair[side]) for pair in _YES_NO_WORDS.values()) for side in (0, 1)))
+
+
+def own_verdict(lead: str) -> str:
+    """The verdict ``lead`` opens with: "yes", "no", or "" when it opens
+    with none (either report language)."""
+    m = _VERDICT_OPEN_RE.match(lead or "")
+    return "" if not m else "yes" if m.group(1) else "no"
 
 
 def _is_yes_no(question: str, language: str = "en") -> bool:
@@ -530,15 +656,17 @@ def speaks_to(question: str, statement: str, host: str = "", *,
 
 
 def _relevance(question: str, statement: str,
-               weights: dict[str, float] | None = None) -> float:
+               weights: dict[str, float] | None = None,
+               skip: frozenset[str] = frozenset()) -> float:
     """How much a belief is about the question, by shared content words —
     so "was an account created?" is answered by the account claim before
     the Amcache inventory it happens to share a host with. With ``weights``
     (belief_weights) each shared word counts by how rare it is among the
-    case's beliefs; without, each counts one."""
+    case's beliefs; without, each counts one. A token in ``skip`` never
+    counts as shared."""
     try:
         from core.investigation_tasks import link_tokens
-        shared = link_tokens(question) & link_tokens(statement)
+        shared = (link_tokens(question) & link_tokens(statement)) - skip
     except Exception:  # noqa: BLE001
         return 0
     if weights is None:
@@ -614,6 +742,11 @@ def _speaks_telling(question: str, statement: str, host: str,
 # The act a question asks about and the words a finding uses for the same
 # act, across the report languages. A finding that names the act answers
 # the question directly; one that only shares its subject is an indication.
+# The names among the act words, by group (log tampering, lateral movement):
+# public protocol and tool names and the public event id of a cleared audit
+# log, the same in every case. They stand apart because a name can also
+# describe a thing ("the SMB beacon"), which _DESCRIBED_RE reads from here.
+_ACT_NAMES = ("wevtutil|1102", "rdp|smb|psexec|winrm")
 _ACT_GROUPS = tuple(re.compile(rx, re.I) for rx in (
     r"\b(?:creat|angelegt|erstell|added|hinzugef|eingerichtet)",
     r"\b(?:delet|gelöscht|removed|entfernt|wiped)",
@@ -623,8 +756,8 @@ _ACT_GROUPS = tuple(re.compile(rx, re.I) for rx in (
     r"\b(?:execut|ausgeführt|\bran\b|launch|gestartet)",
     r"\b(?:download|heruntergeladen|staged|abgelegt|dropped)",
     r"\b(?:install|installiert|persist|scheduled task|dienst|service)",
-    r"\b(?:clear(?:ed)?|gelöscht|wevtutil|1102|tamper|manipul)",
-    r"\b(?:lateral|seitwärts|moved|pivot|rdp|smb|psexec|winrm)",
+    rf"\b(?:clear(?:ed)?|gelöscht|{_ACT_NAMES[0]}|tamper|manipul)",
+    rf"\b(?:lateral|seitwärts|moved|pivot|{_ACT_NAMES[1]})",
     r"\b(?:compromis|kompromitt|breach|intrusion|einbruch|attack(?!er)|angriff)",
 ))
 
@@ -649,6 +782,118 @@ def lead_sentence(text: str) -> str:
 
 def _shares_act(question: str, statement: str) -> bool:
     return any(rx.search(question or "") and rx.search(statement or "") for rx in _ACT_GROUPS)
+
+
+# A definite noun phrase that an act word describes ("the deleted file",
+# "the SMB beacon", "der kompromittierte Dienst") presupposes its act: what
+# the question asks is the rest of the sentence. The shapes are grammar, not
+# case knowledge: an article (German contractions included), the describing
+# words (participles: English -ed and "stolen", the one irregular participle
+# among the act words; German lower-case inflected forms; then names) and
+# the word after them, read as the head noun. A German head is capitalised.
+# An English head is no -ed word and no function word; after names alone it
+# is no -ly word and none of the listed irregular participles either. After
+# such a word the phrase is not read as a description ("was the wevtutil
+# executed", "was the RDP to CORP-DC01 successful", "was the 1102 seen",
+# "the created and deleted accounts", "wurde das RDP aktiviert" stay whole).
+# Any other word counts as the head, a verb or an adjective included. After
+# a participle an -ly word or an irregular participle is a word of the
+# phrase ("the compromised supply chain", "the deleted sent items").
+# English function words (prepositions, conjunctions, auxiliaries, pronouns
+# and determiners, the short adverbs) and the common irregular participles:
+# closed classes of the language, the same in every case. The German lists
+# hold the same classes (third-person and plural forms, as a question about
+# evidence uses them). They serve the token reads of what a question asks
+# (_function_tokens), not the head guard: a German head is told by its
+# capital.
+# The frame words stand apart (auxiliaries and modals, pronouns,
+# determiners, the negation): a question that keeps only those beside its
+# described thing asks nothing else ("Is this ...?", "Ist das ...?").
+_FRAME_WORDS = (
+    "is|was|were|are|be|been|being|has|have|had|do|does|did|can|could|will|would|shall|should|may|"
+    "might|must|it|its|this|that|these|those|they|them|their|he|she|his|her|we|our|you|your|which|"
+    "what|who|whom|whose|there|a|an|the|all|any|both|each|no|some|not")
+_FUNCTION_WORDS = _FRAME_WORDS + (
+    "|to|of|in|on|at|by|for|from|with|into|onto|over|under|via|per|through|across|within|without|"
+    "between|during|before|after|against|about|above|below|behind|beyond|around|among|along|near|"
+    "inside|outside|upon|toward|towards|until|since|and|or|but|nor|if|so|than|as|whether|while|"
+    "because|here|also|still|again|already|ever|never|just|now|then|yet|even|once|too|up|out|off|"
+    "down|back|away")
+_FRAME_WORDS_DE = (
+    "ist|sind|war|waren|gewesen|sei|wäre|wären|wird|werden|wurde|wurden|worden|geworden|würde|"
+    "würden|hat|habe|haben|hatte|hatten|hätte|hätten|gibt|gab|kann|können|konnte|konnten|"
+    "könnte|könnten|soll|sollen|sollte|sollten|muss|müssen|musste|mussten|darf|dürfen|durfte|"
+    "durften|will|wollen|wollte|wollten|er|sie|es|wir|man|ihn|ihm|ihnen|uns|sich|sein|seine|seinen|"
+    "seinem|seiner|seines|ihr|ihre|ihren|ihrem|ihrer|ihres|unser|unsere|wer|wen|wem|wessen|was|"
+    "welche|welcher|welches|welchen|welchem|dies|diese|dieser|dieses|diesen|diesem|jene|jener|"
+    "jenes|jenen|jenem|der|die|das|den|dem|des|ein|eine|einen|einem|einer|eines|kein|keine|keinen|"
+    "keinem|keiner|keines|alle|allen|aller|alles|jede|jeder|jedes|jeden|jedem|beide|beiden|einige|"
+    "einigen|nicht")
+_FUNCTION_WORDS_DE = _FRAME_WORDS_DE + (
+    "|ab|an|auf|aus|bei|bis|durch|für|gegen|hinter|in|mit|nach|neben|ohne|seit|über|um|unter|von|"
+    "vor|während|wegen|zu|zwischen|am|ans|aufs|beim|im|ins|vom|zum|zur|per|und|oder|aber|denn|"
+    "sondern|doch|weil|dass|ob|wenn|als|wie|sowie|bevor|nachdem|obwohl|damit|auch|noch|schon|"
+    "bereits|wieder|nur|sogar|erst|jetzt|nun|dann|jemals|je|nie|niemals|immer|einmal|mehr|da|dort|"
+    "hier|so|zurück")
+_IRREGULAR_PARTICIPLES = (
+    "run|seen|done|sent|found|shown|set|put|left|kept|made|built|taken|given|known|held|begun|got|"
+    "gotten|hidden|written|spent|lost|read|cut|shut|hit|brought|caught|chosen|gone|broken|bound|"
+    "reset|overwritten")
+_NAME_WORDS = rf"(?:(?i:{'|'.join(_ACT_NAMES)})[\s-]+)"
+_DESCRIBED_RE = re.compile(
+    rf"\b(?:(?i:the)\s+(?P<en>(?:(?i:\w+ed|stolen)[\s-]+)+{_NAME_WORDS}*(?!(?i:\w+ed|{_FUNCTION_WORDS})\b)"
+    rf"|{_NAME_WORDS}+(?!(?i:\w+ed|\w+ly|{_FUNCTION_WORDS}|{_IRREGULAR_PARTICIPLES})\b))"
+    rf"|(?i:de[rnms]|die|das|vom|zum|zur|im|am|beim|ins)\s+"
+    rf"(?P<de>(?:[a-zäöüß]\w*(?:t|en)e[nrsm]?[\s-]+)+{_NAME_WORDS}*|{_NAME_WORDS}+)(?=[A-ZÄÖÜ]))\w+")
+
+
+def _function_tokens(frame_only: bool = False) -> frozenset[str]:
+    """The function words of both report languages, or the frame words
+    alone, as link_tokens splits them (it cuts a word at an umlaut, so the
+    list entry and the word in a text fall into the same pieces)."""
+    # One set for both languages, because a question is not always
+    # in the report language. An English noun that is a German function word
+    # ("hat", "war") is then no telling word of what is asked; a set per
+    # detected language when a case shows it matters.
+    from core.investigation_tasks import link_tokens
+    words = (_FRAME_WORDS, _FRAME_WORDS_DE) if frame_only else (_FUNCTION_WORDS, _FUNCTION_WORDS_DE)
+    return frozenset(link_tokens(" ".join(words).replace("|", " ")))
+
+
+def _asked(question: str) -> tuple[str, frozenset[str]]:
+    """What the question asks once the things it only describes are taken
+    out, and the act words its describing participles matched. A definite
+    phrase goes whole (article, describing words, head noun) when one of its
+    describing words is an act word. A question with no such phrase comes
+    back unchanged, and so does one that keeps beside them only the frame of
+    a question (_FRAME_WORDS, either language) and no act: there the phrase
+    is what is asked. Any other word left is something asked, an adverb or a
+    preposition included ("still there", "noch da")."""
+    from core.investigation_tasks import link_tokens
+    described: set[str] = set()
+
+    def drop(m: re.Match) -> str:
+        words = m.group("en") or m.group("de")
+        if not any(rx.search(words) for rx in _ACT_GROUPS):
+            return m.group(0)
+        participles = re.sub(rf"\b{_NAME_WORDS}", " ", words)
+        described.update(x.group(0).lower() for rx in _ACT_GROUPS for x in rx.finditer(participles))
+        return " "
+    rest = _DESCRIBED_RE.sub(drop, question or "")
+    if not (link_tokens(rest) - _function_tokens(frame_only=True)
+            or any(rx.search(rest) for rx in _ACT_GROUPS)):
+        return question or "", frozenset()
+    return rest, frozenset(described)
+
+
+def _shares_asked_act(asked: str, statement: str, described: frozenset[str]) -> bool:
+    """_shares_act for what a question asks (_asked): a word of the statement
+    that the question's describing participles matched too repeats the
+    description and does not count. A describing name counts: a name is the
+    asked act's own word ("... clear the log with the wevtutil utility?")."""
+    return any(rx.search(asked or "")
+               and any(m.group(0).lower() not in described for m in rx.finditer(statement or ""))
+               for rx in _ACT_GROUPS)
 
 
 # A request that asks for a relation ("prove the connection between X and
@@ -825,6 +1070,7 @@ def synthesize_answer(
 
     hosts = _hosts_in(positive or negative)
     span = _timespan(positive or negative)
+    lang = (language or "en")[:2].lower()
 
     if positive:
         verdict = ("Indicators found"
@@ -833,7 +1079,8 @@ def synthesize_answer(
     elif negative:
         verdict = "No supporting evidence found"
     elif gaps:
-        verdict = "Not established — required evidence was never examined"
+        verdict = ("Nicht geklärt — die erforderlichen Beweismittel wurden nie untersucht" if lang == "de"
+                   else "Not established — required evidence was never examined")
     else:
         verdict = "Not answered"
 
@@ -843,7 +1090,6 @@ def synthesize_answer(
     # what was not read. Full statements, event ids and record numbers stay
     # in the findings the answer cites.
     sentences: list[str] = []
-    lang = (language or "en")[:2].lower()
     yes, no = _YES_NO_WORDS.get(lang, _YES_NO_WORDS["en"])
 
     def _addresses(n: dict) -> bool:
@@ -859,13 +1105,18 @@ def synthesize_answer(
         return first_sentence(text)
 
     question_has_act = any(rx.search(question or "") for rx in _ACT_GROUPS)
+    # What is asked beside the things the question only describes, read by
+    # the Yes of a yes/no answer (_states).
+    predicate, described = _asked(question)
+    predicate_has_act = any(rx.search(predicate) for rx in _ACT_GROUPS)
+    function_tokens = _function_tokens() if predicate != (question or "") else frozenset()
     subject = question_subject(question)
     subject_re = _INTENTS[subject][1] if subject is not None else None
     type_question = bool(re.search(r"(?i)\bwhat (?:type|kind)|welche art|art (?:des|von)", question or ""))
     kind = question_kind(question, language)
     relation_sides = _relation_sides(question)
 
-    def _direct(n: dict) -> bool:
+    def _direct(n: dict, asked: bool = False) -> bool:
         # The finding's lead sentence names the act the question asks about
         # (in either language), or it is the analyst's own conclusion about
         # this question and not another of the case's (answers_this_question).
@@ -873,15 +1124,30 @@ def synthesize_answer(
         # exfiltration analysis") is not an answer. For questions that name
         # no act, sharing the question's own telling words is enough. A
         # request for a relation is answered only by a stated relation,
-        # conclusions included.
+        # conclusions included. The act test and the no-act rule read the
+        # question, or with ``asked`` what it asks without its described
+        # things: there a lead does not share an act by a described act
+        # word, and no function word of either language is a telling word
+        # (an auxiliary both sentences use tells nothing). The conclusion
+        # rule reads the whole question.
+        q, has_act = (predicate, predicate_has_act) if asked else (question, question_has_act)
         lead_s = _lead_sentence(n.get("statement"))
         if relation_sides is not None:
             return _relates(lead_s, relation_sides)
-        if _shares_act(question, lead_s):
+        if _shares_asked_act(q, lead_s, described) if asked and described else _shares_act(q, lead_s):
             return True
         if n.get("kind") == "conclusion":
             return answers_this_question(question, str(n.get("statement") or ""), rivals, weights)
-        return not question_has_act and _relevance(question, lead_s, weights) > 0
+        return not has_act and _relevance(
+            q, lead_s, weights, function_tokens if asked else frozenset()) > 0
+
+    def _states(n: dict) -> bool:
+        # The Yes of a yes/no answer needs more than the order does. A lead
+        # that shares only an act the question describes a thing by ("the
+        # deleted file", "the SMB beacon") mentions that act; it does not
+        # state what was asked. The finding must be direct for the question
+        # as written and for what it asks without those phrases.
+        return _direct(n) and (predicate == (question or "") or _direct(n, asked=True))
 
     def _order(n: dict) -> tuple:
         # Best answer first. For "what type of attack": the kind of incident
@@ -920,6 +1186,8 @@ def synthesize_answer(
     on = _ON_HOST.get(lang, "on")
     heads = _tell_hosts_apart(heads, kept, on)
     points = list(heads)
+    # The findings whose headlines the lead prints (lead_tier).
+    lead_nodes = kept[:1]
 
     not_established = ("Nicht geklärt — keine Feststellung beantwortet die Frage direkt" if lang == "de"
                        else "Not established — no finding addresses this question directly")
@@ -930,33 +1198,44 @@ def synthesize_answer(
         # "On CORP-WS01: " without a span.
         place = " ".join(p for p in (span, f"{on} {', '.join(hosts[:3])}" if hosts else "") if p)
         lead = (f"{place[:1].upper()}{place[1:]}: " if place else "") + "; ".join(heads[:4])
+        # Several findings' headlines, each at its own tier: a word in one is
+        # not above another's, so the lead stays held to the pill.
+        lead_nodes = []
         heads = []
     elif kind == "yes_no" and (positive or negative):
-        if rel_pos and any(_direct(n) for n in rel_pos):
+        if rel_pos and any(_states(n) for n in rel_pos):
             dkept: list[dict] = []
             for n in rel_pos:
-                if (_direct(n) and _plain_headline(n.get("statement") or "")
+                if (_states(n) and _plain_headline(n.get("statement") or "")
                         and not _restates_kept(n, dkept)):
                     dkept.append(n)
             dheads = _tell_hosts_apart(
                 [h[:1].upper() + h[1:] for h in
                  (_plain_headline(n.get("statement") or "") for n in dkept)], dkept, on)
-            lead = f"{yes} — {dheads[0]}" if dheads else f"{yes} — {heads[0]}"
+            # A headline that opens with the same verdict is the lead as
+            # written; the opposite word stays beside the renderer's.
+            head = dheads[0] if dheads else heads[0]
+            lead = head if head[:1].isalpha() and own_verdict(head) == "yes" else f"{yes} — {head}"
+            lead_nodes = dkept[:1] or kept[:1]
             heads = dheads[1:3]           # support only from findings that address it directly
             points = dheads or points
         elif rel_pos:
-            # The finding shares the question's subject but not its words, or
-            # is weakly supported: an indication, never a Yes.
+            # The finding shares the question's subject but not its words,
+            # shares only an act the question describes a thing by, or is
+            # weakly supported: an indication, never a Yes.
             verdict = "Possible indicators, weakly supported"
             lead = ("Nur Hinweise — " if lang == "de" else "Indications only — ") + (heads[0] if heads else "")
             heads = heads[1:2]
         elif rel_neg:
-            lead = (f"{no} — " + ("keine Belege gefunden" if lang == "de" else "no supporting evidence was found")
-                    + (f"; {heads[0]}" if heads else ""))
+            if heads and heads[0][:1].isalpha() and own_verdict(heads[0]) == "no":
+                lead = heads[0]
+            else:
+                lead = (f"{no} — " + ("keine Belege gefunden" if lang == "de" else "no supporting evidence was found")
+                        + (f"; {heads[0]}" if heads else ""))
             heads = heads[1:]
         else:
             verdict = not_established
-            lead = verdict
+            lead, lead_nodes = verdict, []
             heads = heads[:2]
             if heads:
                 heads = [("Verwandt: " if lang == "de" else "Related: ") + heads[0]] + heads[1:]
@@ -977,7 +1256,7 @@ def synthesize_answer(
             lead = heads[0]; heads = heads[1:]
         else:
             verdict = not_established
-            lead = verdict
+            lead, lead_nodes = verdict, []
             heads = heads[:2]
             if heads:
                 heads = [("Verwandt: " if lang == "de" else "Related: ") + heads[0]] + heads[1:]
@@ -993,15 +1272,24 @@ def synthesize_answer(
     gap_points = [headline(n.get("statement") or "", limit=140, label_only=False) for n in gaps]
     if gap_points:
         sentences.append(
-            f"This answer is limited: {len(gap_points)} area(s) of evidence "
-            "were not examined (listed below) and could change it.")
+            (f"Diese Antwort ist eingeschränkt: {len(gap_points)} Bereich(e) der Beweismittel "
+             "wurden nicht untersucht (unten aufgeführt) und könnten die Antwort ändern.") if lang == "de" else
+            (f"This answer is limited: {len(gap_points)} area(s) of evidence "
+             "were not examined (listed below) and could change it."))
 
     lead_node = pool[0] if pool else None
+    # The lowest tier among the findings the lead prints, and that finding:
+    # the tier the lead's words are held to. It differs from the pill
+    # (``confidence``, the strongest finding's) and from ``lead_confidence``
+    # (the first by the order, which a yes/no lead can pass over).
+    held = min(lead_nodes, key=_rank, default=None)
     return {
         "verdict": verdict,
         "lead": _terminate(lead),
         "text": " ".join(sentences).strip(),
         "lead_confidence": (str(lead_node.get("confidence") or "").upper() or None) if lead_node else None,
+        "lead_tier": (str(held.get("confidence") or "").upper() or None) if held else None,
+        "lead_by": str(held.get("id") or "") if held else "",
         "points": points,
         "gaps": gap_points,
         "confidence": confidence,
@@ -1218,6 +1506,24 @@ def answer_for_task(task: dict, graph: dict,
     if confidence is None and primary:
         best = max(_rank(n) for n in primary)
         confidence = next((k for k, v in _CONFIDENCE_RANK.items() if v == best), None)
+    confidence_by = ""
+    if conclusion_lead:
+        # The pill beside a text a conclusion leads is the tier of what is
+        # printed: the lower of the conclusions shown (a conclusion at the
+        # lower of its own tier and its bases'), with the belief that sets
+        # it. It comes before the lead finding's and the strongest
+        # finding's tier, which describe a text the conclusions replaced.
+        low, by = min((_cited_rank(str(n.get("id") or ""), nodes) for n in leading[:2]), key=lambda x: x[0])
+        confidence = next((k for k, v in _CONFIDENCE_RANK.items() if v == low), confidence)
+        confidence_by = _bound_end(by, nodes)
+    # The tier the scaffold's words are held to (report_assemble): the pill,
+    # or for a lead a finding writes the lower of the pill and that
+    # finding's tier, with the finding (a closed question's pill is its
+    # strongest finding's tier, its lead the finding that addresses it best).
+    hold_tier, hold_by = confidence, ""
+    if not conclusion_lead and synth.get("lead_tier") and \
+            _CONFIDENCE_RANK.get(synth["lead_tier"], 0) < _CONFIDENCE_RANK.get(str(confidence or "").upper(), 0):
+        hold_tier, hold_by = synth["lead_tier"], str(synth.get("lead_by") or "")
     supporting = sorted(active, key=lambda n: (n.get("kind") != "conclusion",
                                                -_rank(n)))
     shape_gap = ""
@@ -1245,6 +1551,13 @@ def answer_for_task(task: dict, graph: dict,
         "lead": lead if text else "",
         "conclusion_lead": conclusion_lead,
         "confidence": confidence,
+        # The belief the pill's tier comes from, and the conclusions whose
+        # words lead the text (the report names the first beside the pill
+        # when it is none of the second).
+        "confidence_by": confidence_by,
+        "lead_ids": [str(n.get("id") or "") for n in leading[:2]] if conclusion_lead else [],
+        "hold_tier": hold_tier,
+        "hold_by": hold_by,
         "supporting": supporting,
         "gaps": synth.get("gaps") or [],
         # The scaffold the written-prose pass rewrites: without these the
@@ -1560,8 +1873,11 @@ COMPOSE_LINKED_CAP = 12       # linked beliefs shown, bound parts first
 COMPOSE_OVERVIEW_CAP = 12     # beliefs shown for a question about the case as a whole
 COMPOSE_STATEMENT_CHARS = 900
 COMPOSE_EVIDENCE_CHARS = 240
-COMPOSE_PROMPT_VERSION = "c2-4"
-COMPOSE_CHECK_VERSION = "v2"
+COMPOSE_PROMPT_VERSION = "c2-7"
+# Also the version of what is done to a passing answer before it is cached
+# (quote_evidence_runs): the cache keeps the rewritten text only, so a change
+# there repairs a cached answer only by composing it once more.
+COMPOSE_CHECK_VERSION = "v4"
 COMPOSE_ROLE = "report_answer"
 COMPOSE_CLIENT_TIMEOUT = 300
 COMPOSE_WORKERS = 4
@@ -1570,6 +1886,10 @@ COMPOSE_TEMPERATURE = 0.2
 # failing sentence's reasons and its first characters, for so many
 # sentences, beside the count of all that failed.
 COMPOSE_FAILURE_CHARS = 160
+# A reason is kept longer than the sentence: a names reason gives every
+# shown source that states a name a clause of its own (about 150 characters
+# and its names), and four such clauses fit.
+COMPOSE_REASON_CHARS = 800
 COMPOSE_FAILURES_SHOWN = 6
 _CLOSED_STATUSES = ("answered", "partial", "blocked_missing_evidence")
 _BELIEF_KINDS = ("claim", "observation", "conclusion")
@@ -1604,7 +1924,9 @@ COMPOSE_SYSTEM_PROMPT = (
     "6. If no belief answers the question, write one sentence saying so, ending with [none].\n"
     "7. When the beliefs you cite are SUSPECTED or UNCONFIRMED, say the point is suspected or unconfirmed. When\n"
     "   beliefs contradict each other, say so and cite both. Call a point confirmed only when every belief you\n"
-    "   cite for it is CONFIRMED, and do not turn a belief's \"candidate\", \"may\" or \"suspected\" into a plain fact.\n"
+    "   cite for it is CONFIRMED, and likely only when every one is LIKELY or CONFIRMED: grade by each belief's\n"
+    "   tier, never by a tier word in its statement. Do not turn a belief's \"candidate\", \"may\" or\n"
+    "   \"suspected\" into a plain fact.\n"
     "8. A belief marked linked was attached to this question by the analyst; one marked related was not. Lead with\n"
     "   the belief that states the answer, whichever it is; never use a belief that is about something else.\n"
     "9. Text taken from the evidence (a message, a command line, a note in a file) goes inside quotation marks and\n"
@@ -1635,7 +1957,9 @@ COMPOSE_PARTLESS_PROMPT = (
     "   names no host, account, file, address, time or number beyond those in the question.\n"
     "6. When the beliefs you cite are SUSPECTED or UNCONFIRMED, say the point is suspected or unconfirmed. When\n"
     "   beliefs contradict each other, say so and cite both. Call a point confirmed only when every belief you\n"
-    "   cite for it is CONFIRMED, and do not turn a belief's \"candidate\", \"may\" or \"suspected\" into a plain fact.\n"
+    "   cite for it is CONFIRMED, and likely only when every one is LIKELY or CONFIRMED: grade by each belief's\n"
+    "   tier, never by a tier word in its statement. Do not turn a belief's \"candidate\", \"may\" or\n"
+    "   \"suspected\" into a plain fact.\n"
     "7. A belief marked linked was attached to this question by the analyst; one marked related was not. Lead with\n"
     "   the belief that states the answer, whichever it is; never use a belief that is about something else.\n"
     "8. Text taken from the evidence (a message, a command line, a note in a file) goes inside quotation marks and\n"
@@ -1643,12 +1967,58 @@ COMPOSE_PARTLESS_PROMPT = (
 )
 COMPOSE_PARTLESS_RULES = 8
 
-_COMPOSE_GROUP_RE = re.compile(
-    r"[\[(]\s*((?:[CNO]\d{4}|p\d+|w\d+|v\d+|t\d+|r\d{1,3}|none)"
-    r"(?:\s*[,;/]\s*(?:[CNO]\d{4}|p\d+|w\d+|v\d+|t\d+|r\d{1,3}|none))*)\s*[\])]",
-    re.I)
+# The ids a sheet line carries beside a belief id, by their letter: what
+# the line is, and the digits its minting site writes. The one table the
+# citation grammar, its case rule, the part-less test, the report's and the
+# dashboard's sorters are built from: a line kind added to a sheet is added
+# here, or its ids never parse (the round-trip test reads the built sheet).
+# s, t and r count from 1 with no leading zero and stay under four digits,
+# so a four-digit technique or software id in prose ("(T1059)", "(S0002)")
+# is never a citation; p (request_parts._part), w (a call id) and v are
+# minted as plain numbers.
+SHEET_ID_FORMS: dict[str, tuple[str, str]] = {
+    "p": ("part", r"\d+"), "s": ("part", r"[1-9]\d{0,2}"), "w": ("read", r"\d+"),
+    "v": ("value", r"\d+"), "t": ("window", r"[1-9]\d{0,2}"), "r": ("view", r"[1-9]\d{0,2}"),
+}
+_SHEET_ID = "(?:" + "|".join(letter + digits for letter, (_kind, digits) in SHEET_ID_FORMS.items()) + ")"
+_SHEET_ID_RE = re.compile(_SHEET_ID, re.I)
+_GROUP_ID = rf"(?:[CNO]\d{{4}}|{_SHEET_ID}|none)"
+_GROUP_ID_RE = re.compile(_GROUP_ID, re.I)
+# Between the ids of a group: a comma, or what a model writes for one
+# ("[s1: C0001]"). Every token of a group is an id, so "(10:30)" and
+# "[Note: C0001]" stay prose.
+_GROUP_SEP = r"[,;/:]"
+_COMPOSE_GROUP_RE = re.compile(rf"[\[(]\s*({_GROUP_ID}(?:\s*{_GROUP_SEP}\s*{_GROUP_ID})*)\s*[\])]", re.I)
+_SQUARE_RE = re.compile(r"\[([^\[\]\n]{1,200})\]")
+
+
+def sheet_id_kind(token: str) -> str:
+    """What a cited id is on a sheet (SHEET_ID_FORMS): "part", "read",
+    "value", "window" or "view"; "" for a belief id and anything else."""
+    token = str(token or "")
+    return SHEET_ID_FORMS[token[0].lower()][0] if _SHEET_ID_RE.fullmatch(token) else ""
+
+
+def _unread_groups(text: str) -> list[str]:
+    """One reason per square bracket of a sentence that holds an id and is
+    no group the grammar reads ("[C0001 and C0002]", "[s1 C0001]"): the
+    bracket quoted, its tokens that are no id named, and the group its ids
+    make. A bracket with no id in it is prose ("[System Process]")."""
+    out: list[str] = []
+    for m in _SQUARE_RE.finditer(text):
+        toks = re.findall(r"[^\s,;/:]+", m.group(1))
+        ids = [t for t in toks if _GROUP_ID_RE.fullmatch(t) and t.lower() != "none"]
+        if not ids:
+            continue
+        other = list(dict.fromkeys(f'"{t}"' for t in toks if not _GROUP_ID_RE.fullmatch(t)))
+        out.append(f'"{m.group(0)}" is no citation the rules read'
+                   + (f" ({_listed(other)} {'is' if len(other) == 1 else 'are'} no id)" if other else "")
+                   + f": write the ids alone, comma separated, like [{', '.join(ids)}]")
+    return out
+
+
 _COMPOSE_LIST_MARK_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
-_COMPOSE_BELIEF_ID_RE = re.compile(r"\b[CNO]\d{4}\b")
+_COMPOSE_BELIEF_ID_RE = BELIEF_ID_RE       # one pattern for a belief id (core.tier_words)
 
 
 def compose_on() -> bool:
@@ -1706,6 +2076,78 @@ def _evidence_line(n: dict) -> str:
     return line[:COMPOSE_EVIDENCE_CHARS] + ("…" if len(line) > COMPOSE_EVIDENCE_CHARS else "")
 
 
+def _belief_shown(n: dict) -> tuple[str, str, str]:
+    """What the sheet shows of a belief: its statement to the cut, its host,
+    its evidence line. The one definition of "shown": render_sheet prints
+    these pieces and the check's source hint (_stated_by) reads them."""
+    return (" ".join(str(n.get("statement") or "").split())[:COMPOSE_STATEMENT_CHARS],
+            str(n.get("host") or "").strip(), _evidence_line(n))
+
+
+def _listed(values: list[str]) -> str:
+    return ", ".join(values[:6]) + (f" and {len(values) - 6} more" if len(values) > 6 else "")
+
+
+def _stated_by(missing: list[str], pool_texts: list[str], body: str,
+               beliefs: list[tuple[str, str, str]], lines: list[tuple[str, str, str]]) -> str:
+    """The tail of a names refusal for a sentence that cites a shown belief:
+    which uncited shown source (id, text shown, text checked) states each
+    name the cited beliefs do not.
+
+    A source states a name when the sentence's pool with that source added
+    covers it (NamePool.covers), on the text the sheet shows of the source
+    (the model cannot have read more) and on the text the check reads of it
+    (so citing it passes: the hint and the check are one reader). Uncited
+    shown beliefs are asked first, the one stating most names first, sheet
+    order on a tie, with up to two more that state the same names; a READS,
+    VALUES, WINDOW or VIEW line is a source only for a name no such belief
+    states. A name made of digits only never picks a source: a count, a port
+    or an id identifies nothing by itself, and the lines carry counters of
+    their own (a lexical shape, not case knowledge). It is listed with a
+    belief picked for another name of the sentence when that belief states
+    it too, else in a clause that holds whether or not some shown text
+    carries the digits.
+
+    Each source gets a whole clause of its own (its condition, both repairs,
+    the way out), so a sentence that reports the facts of several sources is
+    told to cite each of them; "one of them" is said only of the alternates
+    of one source."""
+    from core.entities import NamePool, name_text
+    names: dict[str, list[str]] = {}      # a value as the sentence spells it -> its names in the pool's keys
+    for m in missing:
+        names.setdefault(name_text(m, body), []).append(m)
+    numbers = [v for v in names if v.isdigit()]
+    left = [v for v in names if not v.isdigit()]
+    out: list[str] = []
+    for sources, is_belief in ((beliefs, True), (lines, False)):
+        stated: dict[str, set[str]] = {}
+        for sid, *both in sources if left else ():
+            pools = [NamePool.from_texts(pool_texts + [t]) for t in dict.fromkeys(both)]
+            stated[sid] = {v for v, keys in names.items() if all(p.covers(k) for p in pools for k in keys)}
+        while left and stated:
+            sid = max(stated, key=lambda k: sum(v in stated[k] for v in left))
+            got = [v for v in left if v in stated[sid]]
+            if not got:
+                break
+            got += [v for v in numbers if is_belief and v in stated[sid]]
+            del stated[sid]
+            also = [k for k, vs in stated.items() if vs.issuperset(got)][:2]
+            left = [v for v in left if v not in got]
+            numbers = [v for v in numbers if v not in got]
+            who = "that one" if also else sid
+            out.append(" or ".join([sid] + also) + " states " + _listed(got) + ": if the sentence reports what "
+                       + ("one of them" if also else sid) + f" states, cite {who} too or give that fact its own "
+                       f"sentence citing {who}; if not, leave " + ("the name" if len(got) == 1 else "these names")
+                       + " out")
+    if left:
+        out.append("Nothing given states " + _listed(left)
+                   + ": write it only as a cited belief writes it, or leave it out")
+    if numbers:
+        out.append((_listed(numbers) + ": write" if out else "Write")
+                   + " a number only as a cited belief states it, or leave it out")
+    return ". " + ". ".join(out)
+
+
 def _basis_note(n: dict, nodes: dict) -> str:
     """A conclusion's basis: its stored basis_ids, else the claim it was
     promoted from."""
@@ -1724,7 +2166,19 @@ def _part_answered_by_analyst(part: dict) -> bool:
 
 
 COMPOSE_READS_RULE = ("10. READS lines are the work order's reads for this question. To say what was read, failed\n"
-                      "   or was never read, cite the line like a part, like [w812], and name only what it states.\n")
+                      "   or was never read, or that a column holds no value, cite the line like a part, like [w812],\n"
+                      "   and name only what it states.\n")
+# The tail of the READS rule (both variants) on a sheet whose header marks a
+# shown belief as citing such a read (_void_flags). The rules lead with a
+# verdict from the linked belief (2, 7/8); over a read of an empty column that
+# verdict is an absence the read cannot show, so the tail names the lead that
+# replaces it: a lead that cites the line alone, which composed_verdict
+# prints as "Not established".
+COMPOSE_VOID_TAIL = (
+    "   A belief marked \"cites a read of a column with no value\" rests on a read that cannot show what that\n"
+    "   column held: do not state or repeat from it that a value was or was not there. When no other belief\n"
+    "   answers the question, the first sentence says, in place of Yes or No, that the reads cannot show the\n"
+    "   answer and why, and cites the line alone, like [w812].\n")
 COMPOSE_VALUES_RULE = ("11. When a VALUES line says a value has no sighting in any tool output or is a shared edge or a\n"
                        "   vendor service, say so when you name the value, and cite the line, like [C0012, v2].\n")
 
@@ -1753,11 +2207,22 @@ COMPOSE_VIEW_RULE = (
 # compose_prompt): the same, without part mechanics.
 COMPOSE_PARTLESS_READS_RULE = (
     "10. READS lines are the work order's reads for this question. To say what was read, failed\n"
-    "   or was never read, cite the line, like [w812], and name only what it states.\n")
+    "   or was never read, or that a column holds no value, cite the line, like [w812], and name only\n"
+    "   what it states.\n")
 COMPOSE_PARTLESS_VIEW_RULE = (
     "14. VIEW lines are rows the question ranges over, filled from the beliefs; an open row never changes the\n"
     "   answer. Name each row with a cell marked open or proposed as not established and cite it alone, like\n"
     "   [r2]. A filled row may be cited beside the beliefs it names, like [C0012, r1].\n")
+# The rule for a sheet with an ANSWER TIER line (_verdict_line: only where a
+# shown belief ranks above the verdict), both variants: the rules grade a
+# sentence by the beliefs it cites (7, 6) and let the lead cite whichever
+# belief states the answer (8, 7), so without it a lead citing one strong
+# basis out-grades the conclusion that answers the question. lead_limit holds
+# the pill to that tier whatever the reply says.
+COMPOSE_VERDICT_RULE = (
+    "15. The ANSWER TIER line is the tier of the investigation's own conclusion on this question. Grade the first\n"
+    "   sentence no higher than that tier, whichever beliefs it cites: at SUSPECTED or UNCONFIRMED the answer is\n"
+    "   suspected or unconfirmed, never likely; at LIKELY it is never confirmed.\n")
 
 
 def compose_prompt(sheet: dict[str, Any]) -> str:
@@ -1766,13 +2231,17 @@ def compose_prompt(sheet: dict[str, Any]) -> str:
     answering a part under the structural part gate; outside the incident
     frame the reader is the examiner. A sheet that lists no part gets the
     part-less rules (COMPOSE_PARTLESS_PROMPT) and its extra rules numbered
-    on; a sheet that lists parts the full rules."""
+    on; a sheet that lists parts the full rules. The READS rule ends with
+    COMPOSE_VOID_TAIL when a shown belief carries a void flag; a sheet with
+    an ANSWER TIER line gets COMPOSE_VERDICT_RULE last."""
+    tail = COMPOSE_VOID_TAIL if sheet.get("void_flags") else ""
     if not sheet.get("shown_parts"):
         # A sheet that lists no part: the part-less rules, the extra rules
         # numbered on after them.
         text = COMPOSE_PARTLESS_PROMPT
-        extra = [rule for key, rule in (("reads", COMPOSE_PARTLESS_READS_RULE), ("values", COMPOSE_VALUES_RULE),
-                                        ("window", COMPOSE_WINDOW_RULE), ("views", COMPOSE_PARTLESS_VIEW_RULE))
+        extra = [rule for key, rule in (("reads", COMPOSE_PARTLESS_READS_RULE + tail), ("values", COMPOSE_VALUES_RULE),
+                                        ("window", COMPOSE_WINDOW_RULE), ("views", COMPOSE_PARTLESS_VIEW_RULE),
+                                        ("verdict_line", COMPOSE_VERDICT_RULE))
                  if sheet.get(key)]
         text += "".join(re.sub(r"^\d+\.", f"{n}.", rule, count=1)
                         for n, rule in enumerate(extra, COMPOSE_PARTLESS_RULES + 1))
@@ -1783,7 +2252,7 @@ def compose_prompt(sheet: dict[str, Any]) -> str:
     if sheet.get("frame", "incident") != "incident":
         text = text.replace(_INCIDENT_READER, _EXAMINER_READER)
     if sheet.get("reads"):
-        text += COMPOSE_READS_RULE
+        text += COMPOSE_READS_RULE + tail
     if sheet.get("values"):
         text += COMPOSE_VALUES_RULE
     if sheet.get("answering") and _structural_parts():
@@ -1792,6 +2261,15 @@ def compose_prompt(sheet: dict[str, Any]) -> str:
         text += COMPOSE_WINDOW_RULE
     if sheet.get("views"):
         text += COMPOSE_VIEW_RULE
+    if sheet.get("verdict_line"):
+        text += COMPOSE_VERDICT_RULE
+    # The rules' part examples in the ids this sheet shows: a model copies
+    # an example id into a citation, and one the sheet does not list is
+    # refused (a sheet of standard parts shows s1..., no p2). A sheet that
+    # shows p1 and p2 keeps the text byte for byte.
+    ids = [i for i in (str(p.get("id") or "") for p in sheet["shown_parts"]) if sheet_id_kind(i) == "part"]
+    if ids:
+        text = text.replace("[p1, C0014]", f"[{ids[0]}, C0014]").replace("[p2]", f"[{ids[min(1, len(ids) - 1)]}]")
     return text
 
 
@@ -1811,17 +2289,45 @@ def reads_values_on() -> bool:
     return env_flag("ATLAS_ANSWER_READS_VALUES", True)
 
 
-_WORK_ITEMS_CACHE: dict[str, tuple[tuple, list[dict]]] = {}
+_WORK_ITEMS_CACHE: dict[str, tuple[tuple, list[dict], dict[int, dict]]] = {}
 
 
-def _work_items(case_dir) -> list[dict]:
-    """The work items of the case's trace. A trace read from disk is parsed
-    once per version of its file, so a page that builds every question's
-    sheet reads it once; the live log is read as it stands."""
+def _recount(log, root: str, items: list[dict], entries: list[dict] | None = None) -> dict[int, dict] | None:
+    """work_order.reads_of; None when it cannot be read: the stored words
+    stand for this pass and nothing is kept, so the next pass reads again
+    (an index busy under a running case is not that trace version's
+    answer)."""
+    try:
+        from core.work_order import reads_of
+        return reads_of(log, root, items, entries)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _work_items(case_dir, task_id: str) -> tuple[list[dict], dict[int, dict]]:
+    """The question's work items from the case's trace, and of them the
+    ones a call read whatever their stored word says (work_order.reads_of,
+    the recount the finish's due list and the report's Evidence Gaps lines
+    read): an item that failed or stayed due and was read since is a read
+    on the sheet too. A trace read from disk is parsed and recounted once
+    per version of its file (the items that serve a question, each against
+    every call of the trace), so a page that builds every question's sheet
+    reads it once; the live log is read as it stands, the question's items
+    alone."""
     from core.execution_log import _case_dir_for_trace, case_trace_document, log, trace_entries
     root = os.path.realpath(str(case_dir))
     live = log.trace_path()
-    doc = None if live and os.path.realpath(_case_dir_for_trace(live)) == root else case_trace_document(root)
+
+    def of_task(items) -> list[dict]:
+        return [e for e in items if task_id in (e.get("task_ids") or [])]
+    if live and os.path.realpath(_case_dir_for_trace(live)) == root:
+        mine = of_task(e for e in trace_entries(case_dir) or [] if e.get("type") == "work_item")
+        return mine, _recount(log, str(log.case_dir() or root), mine) or {}
+    # The case directory as a run's log spells it (absolute, links not
+    # resolved: _case_dir_for_trace), so the recount from disk maps a
+    # call's paths under the root the run's own recount used.
+    where = os.path.abspath(str(case_dir))
+    doc = case_trace_document(root)
     sig = ()
     if doc:
         try:
@@ -1829,57 +2335,117 @@ def _work_items(case_dir) -> list[dict]:
             sig = (str(doc), st.st_mtime_ns, st.st_size)
         except OSError:
             sig = ()
-        hit = _WORK_ITEMS_CACHE.get(root)
+        hit = _WORK_ITEMS_CACHE.get(where)
         if sig and hit and hit[0] == sig:
-            return hit[1]
-    items = [e for e in trace_entries(case_dir) or [] if e.get("type") == "work_item"]
-    if sig:
-        _WORK_ITEMS_CACHE[root] = (sig, items)
-    return items
+            return of_task(hit[1]), hit[2]
+    entries = trace_entries(case_dir) or []
+    items = [e for e in entries if e.get("type") == "work_item"]
+    read = _recount(None, where, [e for e in items if e.get("task_ids")], entries)
+    if sig and read is not None:
+        _WORK_ITEMS_CACHE[where] = (sig, items, read)
+    return of_task(items), read or {}
 
 
 # Unfinished reads first: what an answer must say was not done.
 _READ_RANK = {"failed": 0, "due": 1, "proposed": 2}
+# A read of a table whose filtered or grouped column no row holds a value
+# in: after the failed reads, before the rest.
+_READ_RANK_VOID = 0.5
 
 
-def _reads_block(task: dict, case_dir) -> list[dict[str, str]]:
+def _reads_block(task: dict, case_dir, cited: Iterable[int] = ()) -> list[dict[str, str]]:
     """The work order's items for this question, from the case's trace:
     what was read, what failed, what stayed due or was never adopted.
     Failed and due items come first; a bound on the lines ends with how
     many were left out. A director's keep note is not shown: it is a
-    model's text, not a reading, and a READS citation must not carry it."""
+    model's text, not a reading, and a READS citation must not carry it.
+    An item a call read is that read, whatever word it was stored under
+    (_work_items): the line names the call, and neither the stale word nor
+    the outcome of the attempt it replaced.
+
+    A table call that filtered or grouped on a column no row holds a value
+    in (core.evidence_items.void_reads) is said on two channels. The line
+    of an item whose target is or holds the table ends with the fact. And
+    for a call the shown beliefs cite (``cited``) whose table no such line
+    carries, a line of its own under the call's id: a question whose work
+    items name no target (or has none) still gets the fact on its sheet,
+    whether or not the work order is on."""
+    return _reads_lines(task, case_dir, cited)[0]
+
+
+def _reads_lines(task: dict, case_dir, cited: Iterable[int] = ()) -> tuple[list[dict[str, str]], dict[int, list[str]]]:
+    """_reads_block's lines, and for each cited call that filtered or
+    grouped on a column no row holds a value in, the shown lines that say
+    so of its table (the item line that carries the table, else the call's
+    own line)."""
     if not case_dir:
-        return []
+        return [], {}
+    try:
+        from core.evidence_items import void_phrase, void_reads, void_under
+        void = void_reads(case_dir)[0]
+    except Exception:  # noqa: BLE001
+        void = {}
     try:
         from core.deferred_intents import work_order_on
-        if not work_order_on():
-            return []
-        entries = _work_items(case_dir)
+        from core.work_order import read_verb
+        mine, read = _work_items(case_dir, str(task.get("id") or "")) if work_order_on() else ([], {})
     except Exception:  # noqa: BLE001
-        return []
-    tid = str(task.get("id") or "")
-    mine = [e for e in entries if tid in (e.get("task_ids") or [])]
-    mine.sort(key=lambda e: _READ_RANK.get(str(e.get("status") or ""), 3))
+        mine, read = [], {}
+
+    def stored(e: dict) -> str:
+        return "" if e.get("call_id") in read else str(e.get("status") or "")
+    held = {id(e): void_under(void, str((e.get("target") or {}).get("path") or ""), case_dir) if void else [] for e in mine}
+    mine.sort(key=lambda e: min(_READ_RANK.get(stored(e), 3), _READ_RANK_VOID if held[id(e)] else 3))
+    carried = {rel for rels in held.values() for rel in rels[:3]}
+    wanted = {int(c) for c in cited or [] if isinstance(c, int) or str(c).isdigit()}
+    own: dict[int, list[str]] = {}
+    for rel, cols in void.items():
+        if rel not in carried:
+            for cid in sorted({c for ids in cols.values() for c in ids if isinstance(c, int)} & wanted)[:1]:
+                own.setdefault(cid, []).append(rel)
+    calls = [{"id": f"w{cid}", "text": "; ".join(void_phrase(rel, void[rel]) for rel in rels[:3])
+              + (f"; {len(rels) - 3} more table(s) of this call with such a column" if len(rels) > 3 else "")}
+             for cid, rels in sorted(own.items())]
     out = []
     for e in mine:
         t = e.get("target") or {}
         where = " ".join(str(x) for x in (t.get("host"), t.get("path"), t.get("inner_path"), t.get("source_hint"))
                          if x)
-        state = str(e.get("status") or "")
-        detail = str(e.get("outcome") or "").strip()
-        basis = e.get("basis_call_id")
+        hit = read.get(e.get("call_id"))
+        state = read_verb(hit) if hit else str(e.get("status") or "")
+        detail = "" if hit else str(e.get("outcome") or "").strip()
+        basis = hit["call"] if hit else e.get("basis_call_id")
         # An item with no tool or target (a blocker, a hint) reads by its
         # origin and its why.
         what = e.get("tool") or str(e.get("origin") or "read")
         where = where or " ".join(str(e.get("why") or "").split())[:100]
         line = (f"{what} {where}: {state}" + (f" by call {basis}" if basis else "")
-                + (f" ({' '.join(detail.split())[:100]})" if detail else ""))
+                + (f" ({' '.join(detail.split())[:100]})" if detail else "")
+                + "".join("; " + void_phrase(rel, void[rel]) for rel in held[id(e)][:3]))
         out.append({"id": f"w{e.get('call_id')}", "text": line})
-    return _bounded(out, _READS_SHOWN, "item(s)")
+    # The calls' own lines stand where the void items do: after the failed reads.
+    failed = sum(1 for e in mine if stored(e) == "failed")
+    lines = _bounded(out[:failed] + calls + out[failed:], _READS_SHOWN, "item(s)")
+    shown = {r["id"] for r in lines if r["id"]}
+    says: dict[str, list[str]] = {}
+    for e in mine:
+        for rel in held[id(e)][:3]:
+            says.setdefault(rel, []).append(f"w{e.get('call_id')}")
+    for cid, rels in own.items():
+        for rel in rels[:3]:
+            says.setdefault(rel, []).append(f"w{cid}")
+    of_call: dict[int, list[str]] = {}
+    for rel, cols in void.items():
+        for c in sorted({c for ids in cols.values() for c in ids if isinstance(c, int)} & wanted):
+            for i in says.get(rel, []):
+                if i in shown and i not in of_call.setdefault(c, []):
+                    of_call[c].append(i)
+    return lines, {c: ids for c, ids in of_call.items() if ids}
 
 
 _READS_SHOWN = 12
 _VALUES_SHOWN = 20
+_VIEWS_SHOWN = 999
 
 
 def _bounded(lines: list[dict[str, str]], n: int, unit: str) -> list[dict[str, str]]:
@@ -2020,6 +2586,12 @@ def answer_sheet(task: dict, graph: dict, questions: Iterable[str] | None = None
                       key=lambda n: (not _shares_act(question, first_sentence(n.get("statement"))),
                                      -_relevance(question, first_sentence(n.get("statement")), weights), -_rank(n)))
         chosen += [(n["id"], "related") for n in (first + rest)[:COMPOSE_RELATED_K]]
+        from core.same_object import same_object_on, sheet_siblings
+        if same_object_on():
+            # Beliefs naming a pick's object that say something else about
+            # it, on top of the picks (core.same_object.BESIDE_SHOWN): a
+            # stale guess is never shown without the record beside it.
+            chosen += [(c, "related") for c in sheet_siblings(nodes, [c for c, _h in chosen])]
     parts = [p for p in task.get("parts") or [] if isinstance(p, dict)]
     # The parts the sheet lists (two or more, or one the analyst limited) and,
     # for each, the beliefs the sheet names as answering it: a part the
@@ -2027,16 +2599,51 @@ def answer_sheet(task: dict, graph: dict, questions: Iterable[str] | None = None
     shown_parts = [p for p in parts if str(p.get("id") or "") in _shown_part_ids(task)]
     answering = {str(p.get("id") or "").lower(): [str(c) for c in p.get("claim_ids") or []]
                  for p in shown_parts if _part_answered_by_analyst(p)}
+    # The question's verdict: the conclusions the scaffold leads with
+    # (answer_for_task: linked or admitted, and about this question by its
+    # ownership test) that the sheet shows, and no other: one selection for
+    # both answer paths. lead_limit holds the composed lead to their tier
+    # whichever beliefs it cites, so the composed answer and the scaffold
+    # carry one pill. Limits, the scaffold's own: a conclusion the question
+    # was closed with that the ownership test (word overlap) does not accept
+    # holds nothing, here as there; and a lead about a narrower fact under a
+    # broader conclusion that is accepted is graded at that conclusion's tier.
+    have = {c for c, _how in chosen}
+    verdict = [c for c in answer_for_task(task, graph, language=language, questions=rivals).get("lead_ids") or []
+               if c in have]
+    reads, void_lines = _reads_lines(task, case_dir, [e.get("call_id") for c, _how in chosen
+                                                      for e in (nodes.get(c) or {}).get("evidence") or []
+                                                      if isinstance(e, dict)]) if reads_values_on() else ([], {})
     sheet = {"task_id": str(task.get("id") or ""), "question": question, "overview": overview, "closed": closed,
              "status": status, "beliefs": chosen, "parts": parts, "shown_parts": shown_parts,
-             "answering": answering, "linked_dropped": linked_dropped, "language": language,
-             "reads": _reads_block(task, case_dir) if reads_values_on() else [],
+             "answering": answering, "verdict": verdict, "linked_dropped": linked_dropped, "language": language,
+             "reads": reads, "void_flags": _void_flags(chosen, nodes, void_lines),
              "values": _values_block(chosen, nodes, case_dir) if reads_values_on() else []}
+    sheet["verdict_line"] = _verdict_line(sheet, nodes)
     sheet["frame"] = _frame(case_dir)
     sheet["window"], sheet["window_flags"] = _window_block(chosen, graph, case_dir, sheet["frame"])
     sheet["views"] = _view_block(task, case_dir, _shown_part_ids(task))
     sheet["text"] = render_sheet(sheet, graph)
     return sheet
+
+
+def _void_flags(chosen: list[tuple[str, str]], nodes: dict, void_lines: dict[int, list[str]]) -> dict[str, str]:
+    """Per shown belief that cites a call which filtered or grouped on a
+    column no row holds a value in, the header flag naming the READS lines
+    that say so (COMPOSE_VOID_TAIL reads it). By the calls cited, not by the
+    statement: a belief citing such a call beside others is flagged too, and
+    the tail speaks of that read only."""
+    flags: dict[str, str] = {}
+    for cid, _how in chosen:
+        ids: list[str] = []
+        for e in (nodes.get(cid) or {}).get("evidence") or []:
+            c = e.get("call_id") if isinstance(e, dict) else None
+            for i in void_lines.get(int(c), []) if isinstance(c, int) or str(c or "").isdigit() else []:
+                if i not in ids:
+                    ids.append(i)
+        if ids:
+            flags[cid] = f"cites a read of a column with no value [{', '.join(ids[:3])}]"
+    return flags
 
 
 def _shown_part_ids(task: dict) -> set[str]:
@@ -2078,7 +2685,8 @@ def _view_block(task: dict, case_dir=None, shown: set[str] | frozenset[str] = fr
                             "text": (f"part {v['part_id']}, " if str(v["part_id"]) in shown else "")
                                     + f"rows over {spec['over']}{' where ' + where if where else ''}: "
                                     f"{r['row_key']}: {cells}" + (" (open)" if r["status"] == "open" else "")})
-        return out
+        # As many rows as the r form has ids for (SHEET_ID_FORMS).
+        return _bounded(out, _VIEWS_SHOWN, "row(s)")
     except Exception:  # noqa: BLE001 - the sheet stands without its views
         return []
 
@@ -2102,7 +2710,8 @@ def _window_block(chosen: list[tuple[str, str]], graph: dict, case_dir=None,
     if not window_notes_on():
         return [], {}
     window = window_in_frame(incident_window(graph, case_dir=case_dir), frame)
-    lines = window_lines(window)
+    # As many lines as the t form has ids for (SHEET_ID_FORMS).
+    rows = _bounded([{"id": i, "text": text} for i, text in window_lines(window)], _VIEWS_SHOWN, "line(s)")
     nodes = graph.get("nodes") or {}
     flags: dict[str, str] = {}
     for cid, _how in chosen:
@@ -2111,10 +2720,27 @@ def _window_block(chosen: list[tuple[str, str]], graph: dict, case_dir=None,
         if not hit:
             continue
         key = f"on {hit['host']}:" if hit["host_start"] else "in the estate:"
-        ref = next((i for i, text in lines if key in text), "")
+        ref = next((r["id"] for r in rows if r["id"] and key in r["text"]), "")
         where = hit["host"] if hit["host_start"] else "the estate"
         flags[cid] = f"leads with a time before {where}'s first attacker activity" + (f" [{ref}]" if ref else "")
-    return [{"id": i, "text": text} for i, text in lines], flags
+    return rows, flags
+
+
+def _verdict_line(sheet: dict[str, Any], nodes: dict) -> str:
+    """The sheet's ANSWER TIER line: the lowest tier among the question's
+    verdict conclusions (each at the lower of its own tier and its bases',
+    as the pill counts it) and their ids. "" for a sheet with none, and for
+    one that shows no belief ranked above that tier: a lead cites shown
+    beliefs, so there its citations already keep it at or below the verdict
+    (lead_limit) and the line and its rule would be text that holds
+    nothing. answer_sheet stores it as ``verdict_line``; the sheet text, the
+    rule (compose_prompt) and the fingerprint read that one value."""
+    ids = [c for c in sheet.get("verdict") or [] if c in nodes]
+    low = min((_cited_rank(c, nodes)[0] for c in ids), default=0)
+    if not any(_cited_rank(c, nodes)[0] > low for c, _how in sheet.get("beliefs") or [] if c in nodes):
+        return ""
+    tier = next((k for k, v in _CONFIDENCE_RANK.items() if v == low), "")
+    return f"ANSWER TIER: {tier} ({', '.join(ids)}, the investigation's conclusion on this question)" if tier else ""
 
 
 def render_sheet(sheet: dict[str, Any], graph: dict) -> str:
@@ -2123,6 +2749,8 @@ def render_sheet(sheet: dict[str, Any], graph: dict) -> str:
     nodes = graph.get("nodes") or {}
     lines = [f"LANGUAGE: {COMPOSE_LANGUAGE_NAMES.get(str(sheet.get('language') or 'en'), 'English')}",
              f"QUESTION: {sheet['question']}"]
+    if sheet.get("verdict_line"):
+        lines.append(sheet["verdict_line"])
     parts = sheet["shown_parts"]
     if parts:
         lines.append("PARTS:")
@@ -2145,23 +2773,24 @@ def render_sheet(sheet: dict[str, Any], graph: dict) -> str:
         lines += [f"- {v['id']} {v['text']}" if v["id"] else f"- {v['text']}" for v in sheet["values"]]
     if sheet.get("window"):
         lines.append("WINDOW (when the attacker first acted, as the beliefs state it):")
-        lines += [f"- {w['id']} {w['text']}" for w in sheet["window"]]
+        lines += [f"- {w['id']} {w['text']}" if w["id"] else f"- {w['text']}" for w in sheet["window"]]
     if sheet.get("views"):
         lines.append("VIEW (the rows the parts range over, filled from the beliefs; open and proposed cells are not "
                      "established):")
-        lines += [f"- {r['id']} {r['text']}" for r in sheet["views"]]
+        lines += [f"- {r['id']} {r['text']}" if r["id"] else f"- {r['text']}" for r in sheet["views"]]
     flags = sheet.get("window_flags") or {}
+    void = sheet.get("void_flags") or {}
     lines.append("BELIEFS:")
     if not sheet["beliefs"]:
         lines.append("(none)")
     for cid, how in sheet["beliefs"]:
         n = nodes[cid]
-        stmt = " ".join(str(n.get("statement") or "").split())[:COMPOSE_STATEMENT_CHARS]
-        host = str(n.get("host") or "").strip() or "-"
+        stmt, host, ev = _belief_shown(n)
+        host = host or "-"
         lines.append(f"[{cid}] {n.get('kind')}, {str(n.get('confidence') or '?').upper()}, host {host}, "
-                     f"{how}{_basis_note(n, nodes)}" + (f"; {flags[cid]}" if cid in flags else ""))
+                     f"{how}{_basis_note(n, nodes)}" + (f"; {flags[cid]}" if cid in flags else "")
+                     + (f"; {void[cid]}" if cid in void else ""))
         lines.append(f"  Statement: {stmt}")
-        ev = _evidence_line(n)
         if ev:
             lines.append(f"  Evidence: {ev}")
     return "\n".join(lines) + "\n"
@@ -2185,7 +2814,10 @@ def sheet_fingerprint(sheet: dict[str, Any], graph: dict) -> str:
     parts += [f"{v['id']}|{v['text']}" for v in sheet.get("values") or []]
     parts += [f"{w['id']}|{w['text']}" for w in sheet.get("window") or []]
     parts += [f"{c}|{f}" for c, f in sorted((sheet.get("window_flags") or {}).items())]
+    parts += [f"{c}|{f}" for c, f in sorted((sheet.get("void_flags") or {}).items())]
     parts += [f"{r['id']}|{r['text']}" for r in sheet.get("views") or []]
+    # The ANSWER TIER line moves with a basis the sheet may not show.
+    parts += [line for line in [str(sheet.get("verdict_line") or "")] if line]
     for cid, how in sheet["beliefs"]:
         n = nodes.get(cid) or {}
         body = hashlib.sha256((str(n.get("statement") or "") + "\n" + _evidence_line(n)).encode("utf-8")).hexdigest()[:16]
@@ -2215,12 +2847,11 @@ def parse_composed(text: str) -> list[dict[str, Any]]:
             body = line[pos:m.start()].strip().lstrip(".;:, ").strip()
             ids: list[str] = []
             none = False
-            for tok in re.split(r"\s*[,;/]\s*", m.group(1)):
+            for tok in re.split(rf"\s*{_GROUP_SEP}\s*", m.group(1)):
                 if tok.lower() == "none":
                     none = True
                 else:
-                    tok = (tok.lower() if tok.lower().startswith(("p", "w", "v", "t"))
-                           or re.fullmatch(r"[rR]\d{1,3}", tok) else tok.upper())
+                    tok = tok.lower() if sheet_id_kind(tok) else tok.upper()
                     if tok not in ids:
                         ids.append(tok)
             pos = m.end()
@@ -2240,7 +2871,7 @@ def parse_composed(text: str) -> list[dict[str, Any]]:
 
 def check_composed(sentences: list[dict[str, Any]], sheet: dict[str, Any], graph: dict,
                    lexicon: frozenset[str] | set[str]) -> tuple[list[dict[str, Any]], list[str]]:
-    """Check v2 per sentence and the part coverage.
+    """Check v3 per sentence and the part coverage.
 
     Per sentence: it cites a belief or a part, or is a none sentence; every
     cited id is a belief or a part the sheet shows (never an id merely in
@@ -2249,16 +2880,28 @@ def check_composed(sentences: list[dict[str, Any]], sheet: dict[str, Any], graph
     host, evidence), the cited parts' text and limitation reason, or the
     question and its parts; a none sentence may use only the question's
     names, a part-only sentence those and its part's. Belief ids written
-    inside a sentence are ids, not names, and are not held to the pool.
+    inside a sentence are ids, not names, and are not held to the pool. The
+    refusal for a name lists it as the sentence spells it and, when the
+    sentence cites a belief, says which uncited shown belief or line states
+    it (_stated_by); the verdict never depends on that.
 
     Coverage: every shown part is addressed by a sentence that cites its id
     or one of the beliefs the sheet lists as answering it.
+
+    Wording (``soft``, never part of ``ok``): a sentence that asserts a
+    scale word above the beliefs it cites, or for the lead above the
+    question's verdict conclusions (composed_tier_words), gets a reason
+    naming the word, the belief and its tier. It drives the repair
+    round and is never a fallback: the scaffold that replaces a failed
+    answer prints the statement's own words.
 
     Returns the per-sentence results (``spans`` marks a passing sentence
     citing two or more beliefs whose names no single cited belief carries
     alone: a reported measure, never a refusal) and the ids of the shown
     parts no sentence addresses."""
-    from core.entities import NamePool, names_in, unstated
+    # Its own name: the name reason below binds ``said`` to its values.
+    from core.tier_words import said as said_words
+    from core.entities import NamePool, name_text, names_in, unstated
     nodes = graph.get("nodes") or {}
     parts = {str(p.get("id") or "").lower(): p for p in sheet.get("shown_parts") or [] if p.get("id")}
     answering = sheet.get("answering") or {}
@@ -2271,16 +2914,22 @@ def check_composed(sentences: list[dict[str, Any]], sheet: dict[str, Any], graph
                if sheet_ids else None)
     lex = {str(x).lower() for x in lexicon}
     qtext = sheet["question"] + " " + " ".join(str(p.get("text") or "") for p in parts.values())
+    tiered = {d["n"]: d for d in composed_tier_words(sentences, graph, sheet.get("verdict") or ())}
     out: list[dict[str, Any]] = []
     addressed: set[str] = set()
     for i, s in enumerate(sentences, 1):
-        reasons: list[str] = []
-        if not s["ids"] and not s["none"]:
+        # A square bracket that holds an id and is no group the grammar
+        # reads says how to write it, also beside a group that parsed (it
+        # would print raw); only a sentence with no such bracket and no
+        # group "cites no belief".
+        unread = _unread_groups(s["text"])
+        reasons: list[str] = list(unread)
+        if not unread and not s["ids"] and not s["none"]:
             reasons.append("cites no belief")
         bad = [c for c in s["ids"] if c not in shown]
         # A part id on a sheet that lists no part: the model split the
         # question itself; the repair says what to do instead.
-        unlisted = [c for c in bad if not parts and re.fullmatch(r"p\d+", c)]
+        unlisted = [c for c in bad if not parts and sheet_id_kind(c) == "part"]
         if unlisted:
             reasons.append("cites " + ", ".join(unlisted) + ", but this question lists no parts: cite beliefs only")
         bad = [c for c in bad if c not in unlisted]
@@ -2325,25 +2974,41 @@ def check_composed(sentences: list[dict[str, Any]], sheet: dict[str, Any], graph
             # not names, like belief ids ("row r1 is open [r1]").
             body = own_ids.sub(" ", body)
         missing = unstated(body, NamePool.from_texts(texts + cited_texts), lex)
+        if unread and not s["ids"]:
+            # Its citation could not be read, so its names cannot be held
+            # to the beliefs it meant: the one reason is how to cite.
+            missing = []
         if missing:
-            reasons.append("names " + ", ".join(m.split("=")[-1] for m in missing[:6])
-                           + (" that its cited beliefs do not state" if cited_texts
-                              else " that the question does not state"))
+            # Each value once, as the sentence spells it; for a sentence
+            # that cites a belief, the uncited shown source that states it.
+            said = list(dict.fromkeys(name_text(m, body) for m in missing))
+            reasons.append("names " + _listed(said) + (
+                " that its cited beliefs do not state" + _stated_by(
+                    missing, texts + cited_texts, body,
+                    [(c, "\n".join(_belief_shown(nodes[c])), _belief_text(nodes[c]))
+                     for c, _how in sheet["beliefs"] if c in nodes and c not in s["ids"]],
+                    [(c, t, t) for c, t in lines.items() if c and c not in s["ids"]])
+                if cited_texts else " that the question does not state"))
         spans = False
         if not reasons and len(cited_texts) > 1:
             question_pool = NamePool.from_texts(texts)
             own = [n for n in names_in(body, lex) if not question_pool.covers(n)]
             spans = bool(own) and not any(
                 all(NamePool.from_texts(texts + [t]).covers(n) for n in own) for t in cited_texts)
+        # The belief named is one the sentence cites, or for the lead the
+        # question's verdict conclusion it did not cite (the ANSWER TIER line).
+        soft = [f"says {said_words(d['words'])}, above {d['id']} ({d['tier']})"
+                + (" that it cites" if d["id"] in s["ids"] else ", the conclusion on this question (ANSWER TIER)")
+                + f": say the point is {d['tier'].lower()}, or drop the word" for d in [tiered.get(i)] if d]
         out.append({"n": i, "ok": not reasons, "reasons": reasons, "spans": spans,
-                    "not_answering": not_answering})
+                    "not_answering": not_answering, "soft": soft})
     unaddressed = [pid for pid in parts if pid not in addressed]
     return out, unaddressed
 
 
 def _repair_message(sentences: list[dict[str, Any]], results: list[dict[str, Any]],
                     sheet: dict[str, Any], unaddressed: list[str]) -> str:
-    lines = ["Some sentences break the rules:"]
+    lines = []
     for s, r in zip(sentences, results):
         if not r["ok"]:
             lines.append(f"- Line {r['n']} (\"{s['text'][:80]}\"): " + "; ".join(r["reasons"]) + ".")
@@ -2355,8 +3020,25 @@ def _repair_message(sentences: list[dict[str, Any]], results: list[dict[str, Any
                else f"citing [{pid}, C....]")
         lines.append(f"- Part {pid} (\"{str(p.get('text') or '')[:80]}\") is not addressed: add a sentence that "
                      f"answers it {how}, or one saying it is not established citing [{pid}].")
-    lines.append("Write the whole answer again under the same rules. Correct or drop these sentences; "
-                 "keep every sentence that was right.")
+    hard = bool(lines)
+    if hard:
+        lines.insert(0, "Some sentences break the rules:")
+    # Wording reasons come last under their own lead-in, so a reason about
+    # what a sentence states is fixed first.
+    soft = [f"- Line {r['n']} (\"{s['text'][:80]}\"): " + "; ".join(r["soft"]) + "."
+            for s, r in zip(sentences, results) if r.get("soft")]
+    if soft:
+        lines += ["Wording: a tier word above the beliefs a sentence cites:"] + soft
+    # "Drop" covers only the sentences that break the rules: a sentence is
+    # never dropped for its wording (the lead the wording is about is the
+    # answer).
+    lines.append("Write the whole answer again under the same rules. Correct or drop the sentences that break "
+                 "the rules; reword the sentences under Wording, never drop one for its wording; keep every "
+                 "sentence that was right." if hard and soft else
+                 "Write the whole answer again under the same rules. Correct or drop these sentences; "
+                 "keep every sentence that was right." if hard else
+                 "Write the whole answer again under the same rules. Reword these sentences; "
+                 "keep every other sentence as it is.")
     return "\n".join(lines)
 
 
@@ -2378,30 +3060,101 @@ def composed_text(sentences: list[dict[str, Any]]) -> str:
     return " ".join(out)
 
 
-def lead_tier(sentences: list[dict[str, Any]], graph: dict) -> str | None:
+def lead_tier(sentences: list[dict[str, Any]], graph: dict, verdict: Iterable[str] = ()) -> str | None:
     """The pill: the lowest tier among the beliefs the first sentence cites
-    (part ids filtered first; a conclusion counts at the lower of its own
-    tier and its basis claim's until the bound is stored); None for a none
-    or part-only lead."""
-    nodes = graph.get("nodes") or {}
-    if not sentences or sentences[0]["none"]:
-        return None
-    ids = [c for c in sentences[0]["ids"] if _COMPOSE_BELIEF_ID_RE.fullmatch(c)]
-    if not ids:
-        return None
-    ranks = []
-    for c in ids:
-        n = nodes.get(c) or {}
-        r = _rank(n)
+    and the question's verdict conclusions (the sheet's ``verdict``; part
+    ids filtered first; a conclusion counts at the lower of its own tier
+    and its basis claim's until the bound is stored); None for a none or
+    part-only lead."""
+    return lead_limit(sentences, graph, verdict)[0]
+
+
+def _cited_rank(cid: str, nodes: dict) -> tuple[int, str]:
+    """(rank, the id that sets it) for a cited belief: its stored tier, and
+    for a conclusion the lower of that and each basis claim's own stored
+    tier (a basis is read as it stands, whatever its status); the basis
+    that lowers it sets it."""
+    n = nodes.get(cid) or {}
+    r, by = _rank(n), cid
+    if n.get("kind") == "conclusion":
         basis = [str(b) for b in (n.get("basis_ids") or [])] or (
             [str(n["promoted_from_claim_id"])] if n.get("promoted_from_claim_id") else [])
-        if n.get("kind") == "conclusion":
-            for b in basis:
-                if b in nodes:
-                    r = min(r, _rank(nodes[b]))
-        ranks.append(r)
-    low = min(ranks) if ranks else 0
-    return next((k for k, v in _CONFIDENCE_RANK.items() if v == low), None)
+        for b in basis:
+            if b in nodes and _rank(nodes[b]) < r:
+                r, by = _rank(nodes[b]), b
+    return r, by
+
+
+def _bound_end(nid: str, nodes: dict) -> str:
+    """The belief a tier comes from, along the stored bounds (tier_bound.by,
+    cycle-safe); "" where a review cap ends the chain: no belief to name."""
+    seen: set[str] = set()
+    while nid not in seen:
+        seen.add(nid)
+        nxt = str(((nodes.get(nid) or {}).get("tier_bound") or {}).get("by") or "")
+        if nxt == "review":
+            return ""
+        if not nxt or nxt not in nodes:
+            break
+        nid = nxt
+    return nid
+
+
+def lead_limit(sentences: list[dict[str, Any]], graph: dict,
+               verdict: Iterable[str] = ()) -> tuple[str | None, str]:
+    """The pill and the belief its tier comes from: lead_tier's tier, and
+    the belief that sets it (for a conclusion lowered by a basis, that
+    basis), followed along the stored bounds to its end. The lead answers
+    the question, so it is held to the question's verdict conclusions
+    (``verdict``, answer_sheet) beside the beliefs it cites: a lead citing
+    one strong basis never out-grades the conclusion that answers the
+    question. (None, "") for a none or part-only lead."""
+    nodes = graph.get("nodes") or {}
+    if not sentences or sentences[0]["none"]:
+        return None, ""
+    ids = [c for c in sentences[0]["ids"] if _COMPOSE_BELIEF_ID_RE.fullmatch(c)]
+    if not ids:
+        return None, ""
+    ids += [c for c in verdict if c in nodes and c not in ids]
+    low, by = min((_cited_rank(c, nodes) for c in ids), key=lambda x: x[0])
+    return next((k for k, v in _CONFIDENCE_RANK.items() if v == low), None), _bound_end(by, nodes)
+
+
+def composed_tier_words(sentences: list[dict[str, Any]], graph: dict,
+                        verdict: Iterable[str] = ()) -> list[dict[str, Any]]:
+    """``{"n", "words", "tier", "id"}`` for each sentence that cites a
+    belief and asserts a scale word above its beliefs
+    (core.tier_words.above). The lead is held to the lowest tier among the
+    beliefs it cites and the question's verdict conclusions (it sets the
+    pill, lead_limit; ``id`` is then a belief it may not cite), any other
+    sentence to the highest it cites (no cited belief carries the word), so
+    a sentence that grades a confirmed and a suspected point is not held to
+    the weaker one. Read from the graph each time, never cached: a basis
+    tier moves after an answer is composed."""
+    from core.tier_words import above
+    nodes = graph.get("nodes") or {}
+    out: list[dict[str, Any]] = []
+    for i, s in enumerate(sentences, 1):
+        ids = [] if s["none"] else [c for c in s["ids"] if _COMPOSE_BELIEF_ID_RE.fullmatch(c) and c in nodes]
+        if not ids:
+            continue
+        if i == 1:
+            ids += [c for c in verdict if c in nodes and c not in ids]
+        rank, cid = (min if i == 1 else max)(((_cited_rank(c, nodes)[0], c) for c in ids), key=lambda x: x[0])
+        tier = next((k for k, v in _CONFIDENCE_RANK.items() if v == rank), "")
+        words = above(s["text"], tier)
+        if words:
+            out.append({"n": i, "words": words, "tier": tier, "id": cid})
+    return out
+
+
+def _no_loss(first: tuple, sentences: list[dict[str, Any]], unaddressed: list[str]) -> bool:
+    """A reply written for wording reasons alone replaces the first only
+    when it loses nothing the first had: no part the first addressed is
+    left unaddressed, and a lead that cited a belief still cites one."""
+    def cites(ss: list[dict[str, Any]]) -> bool:
+        return bool(ss) and not ss[0]["none"] and any(_COMPOSE_BELIEF_ID_RE.fullmatch(c) for c in ss[0]["ids"])
+    return set(unaddressed) <= set(first[2]) and (cites(sentences) or not cites(first[0]))
 
 
 def composed_verdict(sentences: list[dict[str, Any]], sheet: dict[str, Any]) -> str:
@@ -2526,8 +3279,14 @@ def compose_answer(case_dir, task: dict, graph: dict, questions: Iterable[str] |
                    lexicon: frozenset[str] | None = None) -> dict[str, Any]:
     """The composed answer to one question: ``{"outcome": "composed" |
     "cached" | "fallback" | "none", "reason", "text", "sentences", "sheet",
-    "fingerprint", "lead_tier", "parts_unaddressed", "spans", "rounds",
-    "linked_dropped"}``. A sheet with no belief is "none" (not answered, as
+    "fingerprint", "lead_tier", "lead_by", "tier_words", "parts_unaddressed",
+    "spans", "rounds", "linked_dropped"}``, a fallback with ``uncomposed``
+    (fail: the provider's side ended it). ``lead_by`` is the belief the
+    pill's tier comes from (lead_limit), ``tier_words`` the sentences worded
+    above their beliefs as the graph stands now (composed_tier_words). A
+    wording reason asks for the repair round and never costs the answer: a
+    reply written for wording alone replaces the first only when it loses
+    nothing (_no_loss). A sheet with no belief is "none" (not answered, as
     today). The cache is read first; with ``allow_calls`` False a miss is a
     fallback with no call. One call, parse, check; one repair round; whole
     answer or fallback. An omission (a shown part no sentence addresses) is
@@ -2538,7 +3297,8 @@ def compose_answer(case_dir, task: dict, graph: dict, questions: Iterable[str] |
     sheet = answer_sheet(task, graph, questions, language=language, case_dir=case_dir)
     task_id = sheet["task_id"]
     out: dict[str, Any] = {"outcome": "none", "reason": "", "text": "", "sentences": [], "sheet": sheet,
-                           "fingerprint": "", "lead_tier": None, "parts_unaddressed": [], "spans": [],
+                           "fingerprint": "", "lead_tier": None, "lead_by": "", "tier_words": [],
+                           "parts_unaddressed": [], "spans": [],
                            "rounds": 0, "linked_dropped": sheet["linked_dropped"]}
     if not sheet["beliefs"]:
         return out
@@ -2547,16 +3307,18 @@ def compose_answer(case_dir, task: dict, graph: dict, questions: Iterable[str] |
     cached = cached_composed(case_dir, task_id, fingerprint) if case_dir else None
     if cached:
         sentences = cached["sentences"]
-        out.update(outcome="cached", text=cached["text"], sentences=sentences,
-                   lead_tier=lead_tier(sentences, graph), parts_unaddressed=list(cached.get("parts_unaddressed") or []),
+        tier, by = lead_limit(sentences, graph, sheet["verdict"])
+        out.update(outcome="cached", text=cached["text"], sentences=sentences, lead_tier=tier, lead_by=by,
+                   tier_words=composed_tier_words(sentences, graph, sheet["verdict"]),
+                   parts_unaddressed=list(cached.get("parts_unaddressed") or []),
                    spans=list(cached.get("spans") or []),
                    linked_not_answering=dict(cached.get("linked_not_answering") or {}))
         return out
     if not allow_calls:
-        out.update(outcome="fallback", reason="no_call_allowed")
+        out.update(outcome="fallback", reason="no_call_allowed", uncomposed=True)
         return out
     if breaker is not None and breaker.tripped():
-        out.update(outcome="fallback", reason=f"breaker: {breaker.reason}")
+        out.update(outcome="fallback", reason=f"breaker: {breaker.reason}", uncomposed=True)
         return out
     try:
         client = _compose_client()
@@ -2564,7 +3326,7 @@ def compose_answer(case_dir, task: dict, graph: dict, questions: Iterable[str] |
         client = None
         out["reason"] = f"provider: {type(exc).__name__}"
     if client is None:
-        out.update(outcome="fallback", reason=out["reason"] or "no_provider")
+        out.update(outcome="fallback", reason=out["reason"] or "no_provider", uncomposed=True)
         return out
     lex = lexicon if lexicon is not None else case_name_lexicon(graph)
     messages = [{"role": "system", "content": compose_prompt(sheet)},
@@ -2584,17 +3346,24 @@ def compose_answer(case_dir, task: dict, graph: dict, questions: Iterable[str] |
     rounds = 0
     cut_retried = False
     kept: tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]] | None = None
+    wording_only = False      # the repair round was asked for wording reasons alone
 
-    def fail(reason: str, *, dead: bool = False, count: bool = True, **extra) -> dict[str, Any]:
+    def fail(reason: str, *, dead: bool = False, count: bool = True, uncomposed: bool | None = None,
+             **extra) -> dict[str, Any]:
+        # ``uncomposed``: the provider's side ended it (no call, an error, an
+        # empty or cut reply: what counts toward the breaker), not a reply
+        # the parser or the check refused. The one definition the run's
+        # label reads (core.investigation_exit.fallback_answers).
         if breaker is not None and count:
             breaker.failed(reason, dead=dead)
-        out.update(outcome="fallback", reason=reason, rounds=rounds, **usage, **extra)
+        out.update(outcome="fallback", reason=reason, rounds=rounds,
+                   uncomposed=count if uncomposed is None else uncomposed, **usage, **extra)
         return out
 
     while rounds < 2:
         if breaker is not None and breaker.tripped():
             if kept is None:
-                return fail(f"breaker: {breaker.reason}", count=False)
+                return fail(f"breaker: {breaker.reason}", count=False, uncomposed=True)
             break
         try:
             resp = _ask(messages)
@@ -2641,13 +3410,24 @@ def compose_answer(case_dir, task: dict, graph: dict, questions: Iterable[str] |
         bad = [r for r in results if not r["ok"]]
         if bad:
             failures.append({"round": rounds, "failing": len(bad), "sentences": [
-                {"n": r["n"], "reasons": [str(x)[:200] for x in r["reasons"][:3]],
+                {"n": r["n"], "reasons": [str(x)[:COMPOSE_REASON_CHARS] for x in r["reasons"][:3]],
                  "text": str(sentences[r["n"] - 1]["text"])[:COMPOSE_FAILURE_CHARS]}
                 for r in bad[:COMPOSE_FAILURES_SHOWN]]})
+        soft = [r for r in results if r.get("soft")]
+        if soft:
+            # A wording reason: recorded and repaired once, never a fallback
+            # and never counted by the breaker.
+            failures.append({"round": rounds, "soft": True, "failing": len(soft), "sentences": [
+                {"n": r["n"], "reasons": [str(x)[:COMPOSE_REASON_CHARS] for x in r["soft"][:3]],
+                 "text": str(sentences[r["n"] - 1]["text"])[:COMPOSE_FAILURE_CHARS]}
+                for r in soft[:COMPOSE_FAILURES_SHOWN]]})
         passing = all(r["ok"] for r in results)
         if passing:
-            kept = (sentences, results, unaddressed)
-            if not unaddressed:
+            if kept is None or not wording_only or _no_loss(kept, sentences, unaddressed):
+                kept = (sentences, results, unaddressed)
+            if rounds == 1:
+                wording_only = bool(soft) and not unaddressed
+            if not unaddressed and not soft:
                 break
         if rounds >= 2:
             if kept is not None:
@@ -2664,8 +3444,10 @@ def compose_answer(case_dir, task: dict, graph: dict, questions: Iterable[str] |
     if kept is None:
         return fail("failed_after_repair", count=False, failures=failures)
     # The reply printed is the last one whose sentences all pass: the repair
-    # reply when it passes, else the first reply, whose only shortfall was a
-    # part it did not address (printed with that part's line).
+    # reply when it passes (and, asked for wording alone, loses nothing),
+    # else the first reply, whose only shortfall was a part it did not
+    # address (printed with that part's line) or its wording (printed with
+    # the wording line while the graph still holds the lower tier).
     sentences, results, unaddressed = kept
     spans = [r["n"] for r in results if r.get("spans")]
     not_answering: dict[str, list[str]] = {}
@@ -2682,21 +3464,147 @@ def compose_answer(case_dir, task: dict, graph: dict, questions: Iterable[str] |
             cache = _load_cache(case_dir)
             cache[compose_cache_key(task_id)] = entry
             _save_cache(case_dir, cache)
-    out.update(outcome="composed", text=text, sentences=sentences, lead_tier=lead_tier(sentences, graph),
+    tier, by = lead_limit(sentences, graph, sheet["verdict"])
+    out.update(outcome="composed", text=text, sentences=sentences, lead_tier=tier, lead_by=by,
+               tier_words=composed_tier_words(sentences, graph, sheet["verdict"]),
                parts_unaddressed=unaddressed, spans=spans, quoted_runs=quoted, rounds=rounds,
-               linked_not_answering=not_answering, **usage)
+               linked_not_answering=not_answering, failures=[f for f in failures if f.get("soft")], **usage)
     return out
 
 
 # A run this long copied word for word from a cited belief's evidence text
 # is the evidence's own words: printed inside quotation marks.
 QUOTE_RUN_WORDS = 8
-_QUOTE_CHARS = "\"'“”‘’«»„`"
+_QUOTE_CHARS = "\"'“”‘’«»„‚‹›`"
+_WORD_EDGE = _QUOTE_CHARS + ".,;:!?()[]"
 _WORD_RE = re.compile(r"\S+")
+# The quotation marks of a sentence, opener -> its closers (lexical shapes;
+# guillemets open either way round). A mark opens only after a non-word
+# character and closes only before one, so an apostrophe or an inch mark
+# inside a word is neither.
+_QUOTE_PAIRS = {'"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019",
+                "\u00ab": "\u00bb", "\u00bb": "\u00ab", "\u2039": "\u203a", "\u203a": "\u2039",
+                "\u201e": "\u201c\u201d", "\u201a": "\u2018\u2019"}
+# Single marks, whose closer an apostrophe shares: an elision opens one
+# ('90s) and a plural possessive closes one (admins'). Such a mark never
+# quotes to the end, and a pair of them counts only when one of its marks
+# stands within the run: a pair around the run from outside on both sides
+# may be an elision and a possessive.
+_SINGLE_MARKS = "'\u2018\u201a"
+# What a run is wrapped in: the first pair the run itself does not hold,
+# the first pair when it holds them all.
+_WRAP_PAIRS = (('"', '"'), ("\u201c", "\u201d"), ("\u00ab", "\u00bb"))
+_BRACKETS = {"(": ")", "[": "]", "{": "}"}
 
 
 def _norm_word(w: str) -> str:
-    return w.strip(_QUOTE_CHARS + ".,;:!?()[]").casefold()
+    return w.strip(_WORD_EDGE).casefold()
+
+
+def _quote_spans(text: str, before: int, within: tuple[int, int],
+                 known: dict[int, int]) -> list[tuple[int, int]]:
+    """The quotations of a sentence as (opening mark, closing mark) offsets,
+    the outermost of nested ones. ``known`` (opening -> closing offset) are
+    the marks the pass added itself: quotations as they stand, never read
+    again from the text (the outer mark of a nested wrap reads as quoting
+    to the end). An opener nothing closes is a quotation running to the
+    end when it stands before ``before`` (the first word of the run asked
+    about), is no single mark and touches the next character (a mark
+    between spaces is a separator, as in a menu path); else the mark is
+    text, as is one whose next same mark opens again: evidence's own stray
+    mark (a cut command line), never a quotation the model made. A pair of
+    single marks counts only when a mark of it stands within ``within``
+    (the run's offsets)."""
+    spans: list[tuple[int, int]] = []
+    lo, hi = within
+    i, n = 0, len(text)
+    while i < n:
+        if i in known:
+            spans.append((i, known[i]))
+            i = known[i] + 1
+            continue
+        closers = _QUOTE_PAIRS.get(text[i])
+        if not closers or (i and text[i - 1].isalnum()):
+            i += 1
+            continue
+        close = None
+        for j in range(i + 1, n):
+            if text[j] not in closers:
+                continue
+            if not (j + 1 < n and text[j + 1].isalnum()):
+                close = j
+                break
+            if text[j] == text[i] and not text[j - 1].isalnum():
+                break
+        single = text[i] in _SINGLE_MARKS
+        if close is not None and (not single or i >= lo or close < hi):
+            spans.append((i, close))
+            i = close + 1
+        elif close is None and i < before and not single and not text[i + 1:i + 2].isspace():
+            spans.append((i, n))
+            break
+        else:
+            i += 1
+    return spans
+
+
+def _lone_brackets(run: str) -> set[int]:
+    """Offsets of the brackets of ``run`` whose partner is not in it."""
+    stack: list[int] = []
+    lone: set[int] = set()
+    for i, ch in enumerate(run):
+        if ch in _BRACKETS:
+            stack.append(i)
+        elif ch in _BRACKETS.values():
+            if stack and _BRACKETS[run[stack[-1]]] == ch:
+                stack.pop()
+            else:
+                lone.add(i)
+    return lone | set(stack)
+
+
+def _wrap_run(text: str, run: list[tuple[int, int]], wraps: list[tuple[int, int]]) -> str:
+    """``text`` with a run copied from evidence (the offsets of its words)
+    inside quotation marks; ``wraps`` holds the (opening, closing) offsets
+    of the marks the pass added to the sentence so far, quotations as they
+    stand, moved for and joined by the pair added here. Unchanged when the
+    sentence quotes the run already: fewer than QUOTE_RUN_WORDS of its
+    words stand outside every quotation, a word counted by its letters,
+    not by the marks and brackets around it
+    (a word before a quotation, a bracketed quotation). The wrap takes in
+    whole every quotation the run touches, leaves outside the edge
+    punctuation and an edge bracket whose partner is outside, and uses the
+    first pair of marks the run does not hold, so no mark is parted from
+    its partner; a run that holds every pair is wrapped in the first one,
+    nested."""
+    cores = []
+    for s, e in run:
+        while s < e and text[s] in _WORD_EDGE:
+            s += 1
+        while e > s and text[e - 1] in _WORD_EDGE:
+            e -= 1
+        cores.append((s, e))
+    spans = _quote_spans(text, cores[0][0], (run[0][0], run[-1][1]), dict(wraps))
+    if sum(not any(o < s and e <= c for o, c in spans) for s, e in cores) < QUOTE_RUN_WORDS:
+        return text
+    start, end = run[0][0], run[-1][1]
+    for o, c in spans:
+        if o < end and c >= start:
+            start, end = min(start, o), max(end, c + 1)
+    lone = {start + i for i in _lone_brackets(text[start:end])}
+    while start < end and (text[start] in ".,;:" or start in lone):
+        start += 1
+    while end > start and (text[end - 1] in ".,;:" or end - 1 in lone):
+        end -= 1
+    body = text[start:end]
+    # A fresh call of the pass on its own output reads its marks
+    # from the text, where a body holding every pair whose first straight
+    # mark closes (5" disk) nests once more (marks stay in pairs). No caller
+    # does that: the pass runs once per compose and the cache keeps its text.
+    a, b = next((p for p in _WRAP_PAIRS if p[0] not in body and p[1] not in body), _WRAP_PAIRS[0])
+    wraps[:] = [(o + (o >= start) + (o >= end), c + (c >= start) + (c >= end)) for o, c in wraps]
+    wraps.append((start, end + 1))
+    return text[:start] + a + body + b + text[end:]
 
 
 # A span inside quotation marks (straight, typographic or guillemets).
@@ -2716,6 +3624,7 @@ def quote_evidence_runs(sentences: list[dict[str, Any]], graph: dict) -> list[di
     for n_s, sent in enumerate(sentences, 1):
         if sent.get("none"):
             continue
+        wraps: list[tuple[int, int]] = []   # the marks added, across the cited beliefs
         for cid in sent.get("ids") or []:
             node = nodes.get(cid)
             if not isinstance(node, dict):
@@ -2743,25 +3652,17 @@ def quote_evidence_runs(sentences: list[dict[str, Any]], graph: dict) -> list[di
                         k += 1
                     best = max(best, k)
                 if best >= QUOTE_RUN_WORDS:
-                    start, end = words[i][0], words[i + best - 1][1]
-                    run = text[start:end].strip(_QUOTE_CHARS + ".,;:")
-                    if not _quoted_at(text, start, end):
-                        head = text[:start] + text[start:end].replace(run, f'"{run}"', 1) + text[end:]
-                        sent["text"] = head
+                    head = _wrap_run(text, [w[:2] for w in words[i:i + best]], wraps)
+                    if head != text:
+                        # The marks join words that stand, so the word count
+                        # holds; the offsets and the quotations are read anew.
+                        sent["text"] = text = head
                         flagged.append({"sentence": n_s, "belief": cid, "words": best})
-                        text = head
                         words = [(m.start(), m.end(), _norm_word(m.group(0))) for m in _WORD_RE.finditer(text)]
                     i += best
                 else:
                     i += 1
     return flagged
-
-
-def _quoted_at(text: str, start: int, end: int) -> bool:
-    """Whether text[start:end] already stands inside quotation marks."""
-    before = text[:start]
-    opens = sum(before.count(q) for q in ('"', "“", "«", "„")) - sum(before.count(q) for q in ("”", "»"))
-    return opens % 2 == 1 or (start < len(text) and text[start] in _QUOTE_CHARS)
 
 
 def trace_composed(result: dict[str, Any], seconds: float = 0.0) -> None:

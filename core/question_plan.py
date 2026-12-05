@@ -160,7 +160,7 @@ def question_anchors(case_dir: str, task: dict) -> str:
 def reading_tools() -> list[tuple[str, str]]:
     """The manifest's tools that read content or search, with their
     capability's purpose as the one line."""
-    from core.work_order import is_reading_tool
+    from core.work_order import is_reading_tool, listed, takes_target
     try:
         from tools.tool_capabilities import tool_capability_manifest
         caps = tool_capability_manifest().get("capabilities") or []
@@ -175,7 +175,6 @@ def reading_tools() -> list[tuple[str, str]]:
     # capability lists (the registry is the source; the manifest only adds
     # a purpose line).
     try:
-        from core.work_order import listed
         from tools.tool_capabilities import readers_by_format, registered_tool_schemas
         have = {listed(t) for t, _p in out}
         for label, readers in readers_by_format(registered_tool_schemas()).items():
@@ -185,7 +184,70 @@ def reading_tools() -> list[tuple[str, str]]:
                     have.add(listed(r))
     except Exception:  # noqa: BLE001
         pass
-    return list(dict.fromkeys(out))
+    out = list(dict.fromkeys(out))
+    # A tool this host cannot run (a missing program or module, a withheld
+    # reader, a reader whose own call said so:
+    # tools.tool_capabilities.is_installed) is no reading tool of the run,
+    # so the planner's list and the plan check agree with the availability
+    # marks; _check_one tells a plan that names one why.
+    try:
+        from tools.tool_capabilities import _not_installed, is_installed
+        gone = _not_installed()
+        out = [(t, p) for t, p in out if is_installed(t, gone)]
+    except Exception:  # noqa: BLE001
+        pass
+    # A tool with no input a target can reach (core.work_order.takes_target)
+    # can never close an item, so it is no reading tool of the run either;
+    # _not_a_reading_tool tells a plan that names one why.
+    try:
+        from tools.tool_capabilities import registered_tool_schemas
+        schemas = {listed(e[0]): e[1] for e in registered_tool_schemas()}
+        out = [(t, p) for t, p in out if takes_target(schemas.get(listed(t)))]
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+_NO_INPUT = "{} takes no input that can name a file, so a read by it never closes"
+
+
+def _not_a_reading_tool(tool: str, read: dict | None = None) -> str:
+    """The refusal of a tool outside the run's reading tools. A tool this
+    host cannot run is told why, in the availability mark's own words, so
+    a plan does not name it again under another spelling. A tool with no
+    input a target can reach is told so; a look-up of a value is told the
+    call that runs it."""
+    from core.work_order import is_value_lookup, takes_target
+    why = ""
+    try:
+        from core.work_order import listed
+        from tools.tool_capabilities import is_installed, unavailable_tools
+        why = next((w for t, w in unavailable_tools().items() if listed(t) == listed(tool)), "")
+        if not why and tool and not is_installed(tool):
+            why = "its program or module is not installed on this host"
+    except Exception:  # noqa: BLE001
+        why = ""
+    if why:
+        return f"{tool} is unavailable in this run ({why}); name another reader of the input"
+    if tool and not takes_target(_input_schema(tool)):
+        return _NO_INPUT.format(tool)
+    if is_value_lookup(tool):
+        return _lookup_refusal(tool, read or {})
+    return f"{tool or 'no tool'} is not a reading tool of this run"
+
+
+def _lookup_refusal(tool: str, read: dict) -> str:
+    """Why a look-up of a value is no read, and the call that runs it: the
+    value the read named, given to the tool's first string argument (its
+    registered schema). The way out names the director's channel for a
+    tool the analyst is to call, directives.priority_tools."""
+    value = " ".join(str(read.get("source") or read.get("pattern") or "").split())[:120]
+    props = (_input_schema(tool) or {}).get("properties") or {}
+    param = next((k for k, v in props.items() if isinstance(v, dict) and v.get("type") == "string"), "")
+    call = f"{tool}({param}={json.dumps(value)})" if param and value else f"{tool} on the value"
+    return (f"{tool} looks up a value at an enrichment service or among the run's own outputs and reads no file "
+            f"of the case, so a work item by it would never close; the analyst runs it as {call}: name {tool} in "
+            "directives.priority_tools")
 
 
 def host_files(case_dir: str) -> dict[str, list[str]]:
@@ -403,8 +465,12 @@ def parse_locate(case_dir: str, text: str) -> tuple[list[dict], list[str]]:
         elif host.casefold() in hosts:
             host = hosts[host.casefold()]
         else:
-            dropped.append(f"{host}: not a host of this case")
-            continue
+            from core.evidence_links import case_host_for
+            label = case_host_for(case_dir, host)
+            if label.casefold() not in hosts:
+                dropped.append(f"{host}: not a host of this case")
+                continue
+            host = hosts[label.casefold()]
         places.append({"host": host, "glob": glob, "why": str(p.get("why") or "")[:120]})
     return places, dropped
 
@@ -501,12 +567,14 @@ def check_read(case_dir: str, read: dict, tools: set[str]) -> tuple[dict | None,
 
 def check_reads(case_dir: str, read: dict, tools: set[str]) -> tuple[list[dict], str]:
     """The reads a planned read stands for, and why there are none. A
-    source that is no case file and no image handle is an inner path of the
-    host's image: it stands when the host's listing holds it, or when no
-    listing is indexed to check against. Else, when it names one of the
-    host's content classes (the triage's labels), it stands for that
-    class's top files, each read saying which of how many it is; else it is
-    refused, naming the host's classes."""
+    source that is no case file, no case folder and no image handle is an
+    inner path of the host's image: it stands when the host's listing holds
+    it, or when no listing is indexed to check against. Else, when it names
+    one of the host's content classes (the triage's labels), it stands for
+    that class's top files, each read saying which of how many it is; else
+    it is refused, naming the host's classes. A read that stands is judged
+    as a pair (pair_refusal, the gate's verdict); a one-file tool on a
+    folder stands for the folder's files it reads, as a class does."""
     unit = _unit_class(case_dir, str(read.get("source") or ""))
     if unit is not None:
         # A ledger unit id (as the map's pending-evidence lines print a
@@ -529,17 +597,34 @@ def check_reads(case_dir: str, read: dict, tools: set[str]) -> tuple[list[dict],
         missing = handle_missing(case_dir, source)
     else:
         missing = bool(t.get("inner_path")) and holds_path(case_dir, host, t["inner_path"], image=image) is False
+        if not missing and t.get("inner_path"):
+            # A tail of one listed path is that path; of several, refused
+            # naming them (no read reaches a tail: core.work_order._complete_inner).
+            from core.work_order import _complete_inner
+            done, why, _held = _complete_inner(case_dir, host, image, str(t["inner_path"]))
+            if why:
+                return [], why
+            if done != t["inner_path"]:
+                t = {**t, "inner_path": done}
+                v = {**v, "target": t}
     if not missing:
-        wrong = _kind_refusal(case_dir, v)
-        if wrong:
-            return [], wrong
         if not t.get("inner_path") and t.get("path"):
+            # A whole image (or a case folder the index lists as one) for a
+            # reader of one declared file in it: that file, judged below.
             inner, absent = image_input(case_dir, v["tool"], str(t["path"]))
             if absent:
                 return [], absent
             if inner:
-                return [{**v, "target": {**t, "inner_path": inner}}], ""
-        return [v], ""
+                t = {**t, "inner_path": inner}
+                v = {**v, "target": t}
+        wrong, files = pair_refusal(case_dir, v)
+        if not wrong:
+            return [v], ""
+        # A one-file tool on a folder: the folder stands for the files of it
+        # the tool reads. plan_question asks once, so a refused folder would
+        # be a read lost.
+        out = folder_reads(case_dir, v, files)
+        return (out, "") if out else ([], wrong)
     handles, total = class_handles(case_dir, host, source, image=image)
     out = []
     for k, h in enumerate(handles, 1):
@@ -584,29 +669,78 @@ def _item_kind(case_dir: str, path: str) -> str:
     return ""
 
 
+def folder_reads(case_dir: str, v: dict, files: list[str]) -> list[dict]:
+    """The reads a one-file tool's read of a folder stands for, as a class
+    stands for its files (check_reads): one per file of it the tool reads
+    (pair_refusal's ``files``: the listing's order, else path order), at
+    most four, each past the pair (the gate's verdict, its format route
+    included), saying which of how many it is. The plan door, the
+    director's entry door and the stored items' backstop split a folder so.
+    Limit: in a folder above the shape refusal's judged bound, "of N"
+    counts the files among the first judged."""
+    t = v["target"]
+    folder = str(t.get("inner_path") or t.get("path") or "")
+    out: list[dict] = []
+    for f in files:
+        t2 = {**t, "inner_path": f} if t.get("inner_path") else {**t, "path": f}
+        if t.get("handle"):
+            t2["handle"] = f"{str(t['handle']).split('::', 1)[0]}::{f}"
+        v2 = {**v, "target": t2,
+              "why": f"{v.get('why') or ''} (folder {folder!r}: file {len(out) + 1} of {len(files)})".strip()[:240]}
+        if not pair_refusal(case_dir, v2)[0]:
+            out.append(v2)
+        if len(out) == 4:
+            break
+    return out
+
+
 def _kind_refusal(case_dir: str, v: dict) -> str:
-    """Why a read pairs a tool with an input it cannot read
-    (core.input_kind.reads_kind), naming that input's readers; "" when the
-    pair holds or the kind is not known."""
+    """pair_refusal's reason alone."""
+    return pair_refusal(case_dir, v)[0]
+
+
+def pair_refusal(case_dir: str, v: dict) -> tuple[str, list[str]]:
+    """Why a read pairs a tool with an input it cannot read, by the verdict
+    the gate gives the same pair (core.input_kind.target_verdict): a case
+    path by its content, an inner path by the image's listing (a folder and
+    its top-level entries, contents_index.listed_entry); ("", []) when the
+    pair holds or is not known. A one-file tool on a folder is told so in
+    the gate's own words, with the folder's files it reads (as the path is
+    shown: case paths, or listed paths in the image), for a door that reads
+    them instead; any other refusal names the input's readers."""
     import os
-    from core.input_kind import _HIVE_TOOL_RE, reads_kind
+    from core.input_kind import target_verdict
     t, tool = v["target"], str(v.get("tool") or "")
     inner, path = str(t.get("inner_path") or ""), str(t.get("path") or "")
-    if inner and _HIVE_TOOL_RE.search(tool):
-        return ""                                  # a hive inside an image is read from its copy
+    pattern = str(t.get("pattern") or "")
     kind = "" if inner else _item_kind(case_dir, path)
-    probe = inner or os.path.join(str(case_dir), path)
-    if reads_kind(tool, probe, kind) is not False:
-        return ""
+    if inner:
+        host = str(t.get("host") or "")
+        try:
+            from core.contents_index import listed_entry
+            entry = listed_entry(case_dir, host, inner, image="" if host else path)
+        except Exception:  # noqa: BLE001 - no listing to judge by: by the name alone
+            entry = None
+        verdict, detail = target_verdict(tool, inner, is_dir=entry[0] if entry else None,
+                                         members=entry[1] if entry and entry[0] else None, kind=kind,
+                                         on_disk=False, pattern=pattern)
+        probe = inner
+    else:
+        probe = os.path.join(str(case_dir), path)
+        verdict, detail = target_verdict(tool, probe, kind=kind, shown=path, pattern=pattern)
+    if verdict is not False:
+        return "", []
+    if detail and detail.get("shape"):
+        return str(detail["error"]), list(detail.get("files") or [])
     try:
         from core.evidence_leave import readers_for
-        from tools.tool_capabilities import readers_for_input
-        readers = readers_for(kind) if kind else readers_for_input(probe)[1]
+        from tools.tool_capabilities import readers_for_input, runnable
+        readers = runnable(readers_for(kind)) if kind else readers_for_input(probe)[1]
     except Exception:  # noqa: BLE001
         readers = []
     what = f"a {kind} item" if kind else (inner or path).rsplit("/", 1)[-1]
     return (f"{tool} cannot read {inner or path} ({what})"
-            + (f"; its readers: {', '.join(readers[:6])}" if readers else ""))
+            + (f"; its readers: {', '.join(readers[:6])}" if readers else "")), []
 
 
 def _class_labels(case_dir: str, host: str, image: str = "") -> list[str]:
@@ -636,11 +770,15 @@ def _check_one(case_dir: str, read: dict, tools: set[str]) -> tuple[dict | None,
     tool = str(read.get("tool") or "").strip()
     dotted = {t: t for t in tools} | {listed(t): t for t in tools}
     if listed(tool) not in {listed(t) for t in tools}:
-        return None, f"{tool or 'no tool'} is not a reading tool of this run"
+        return None, _open_first(case_dir, tool, read) or _not_a_reading_tool(tool, read)
     from core.work_order import takes_target
     if not takes_target(_input_schema(tool)):
-        return None, f"{tool} takes no input that can name a file, so a read by it never closes"
-    if tool_kind(tool) == "search" and not str(read.get("pattern") or "").strip():
+        return None, _NO_INPUT.format(tool)
+    window, why = _read_window(tool, read)
+    if why:
+        return None, why
+    # A period selects the rows of a search as a pattern does.
+    if tool_kind(tool) == "search" and not str(read.get("pattern") or "").strip() and not isinstance(window, dict):
         return None, "a search needs a pattern"
     try:
         from tools.tool_capabilities import generic_text_refusal
@@ -663,17 +801,34 @@ def _check_one(case_dir: str, read: dict, tools: set[str]) -> tuple[dict | None,
         except Exception:  # noqa: BLE001
             host = ""
     if hosts:
-        match = next((h for h in hosts if h.casefold() == host.casefold()), None)
-        if match is None:
-            return None, f"host {host or '(none)'} is not a host of this case"
-        host = match
+        if not host:
+            from core.work_order import _only_host
+            host = _only_host(case_dir)                   # a case with one host: that host
+        # A label, or a host named by an image's file name, a mount folder
+        # or a computer name; else the refusal names the case's hosts.
+        from core.evidence_links import host_argument
+        host, why = host_argument(case_dir, host, hosts)
+        if why:
+            return None, why
     else:
         host = ""
     source = str(read.get("source") or "").strip()
     if not source:
         return None, "no source named"
+    # A source that carries a case image beside a path in it, in any form
+    # (the planner may write "<path> (<image>@<offset>)" for the handle it
+    # was shown): that image, its volume and the rest as the inner path.
+    embedded = _embedded_image(case_dir, source)
+    if embedded:
+        image, offset, inner = embedded
+        target = {"host": host or _image_host(case_dir, image), "pattern": str(read.get("pattern") or ""),
+                  "window": window, "path": image, "inner_path": inner}
+        if offset is not None:
+            target["handle"] = f"{image}@{offset}::{inner}"
+        return {"tool": dotted.get(tool, dotted.get(listed(tool), tool)), "target": target,
+                "why": str(read.get("why") or "")[:200]}, ""
     target: dict[str, Any] = {"host": host, "pattern": str(read.get("pattern") or ""),
-                              "window": str(read.get("window") or "") or None}
+                              "window": window}
     # An image handle (<image>::<path>, as the host view offers them) names
     # the image and the path inside it: split, never kept whole as a path.
     try:
@@ -692,8 +847,15 @@ def _check_one(case_dir: str, read: dict, tools: set[str]) -> tuple[dict | None,
                     "why": str(read.get("why") or "")[:200]}, ""
     except Exception:  # noqa: BLE001 - not a handle the index knows: read as written
         pass
+    from core.work_order import _case_path, _in_listing
+    folder = "" if _is_case_file(case_dir, source) else _case_path(case_dir, source)
     if _is_case_file(case_dir, source):
         target["path"] = source
+    elif folder and _in_listing(case_dir, host, _host_image(case_dir, host) if host else _single_image(case_dir),
+                                source) is not True:
+        # A folder of the case is that folder, judged as one (pair_refusal),
+        # unless the image's listing holds the path (the promote door's rule).
+        target["path"] = folder
     else:
         norm = _norm_rel(source.replace("\\", "/").lstrip("/")).casefold()
         case_match = next((p for p in _case_files(case_dir)
@@ -716,6 +878,111 @@ def _check_one(case_dir: str, read: dict, tools: set[str]) -> tuple[dict | None,
             "why": str(read.get("why") or "")[:200]}, ""
 
 
+def _open_first(case_dir: str, tool: str, read: dict) -> str:
+    """The refusal of a Sleuth Kit call (a listing, a stat, a partition
+    table) on a medium no call opened yet: the call that records its open
+    (core.evidence_access.open_first), "" for any other tool or a read of
+    an opened medium, so the plain "not a reading tool" stands for those.
+    The read's medium is found as a read's target is: a handle's image, an
+    image written beside an inner path, a case file, the host's image
+    through the Evidence Links (work_order._host_image); a medium's label
+    in the read's text is the fallback."""
+    from core.coverage_ledger import listed_tool_name
+    if not listed_tool_name(tool).startswith("tsk_"):
+        return ""
+    try:
+        from tools.tool_capabilities import is_installed
+        installed = is_installed(tool)
+    except Exception:  # noqa: BLE001 - no availability marks: the tool is taken as installed
+        installed = True
+    if not installed:
+        return ""      # a call this host cannot run is never named: the availability refusal stands
+    from core.evidence_access import open_first
+    from core.work_order import _host_image, _is_case_file
+    host = str(read.get("host") or "").strip()
+    source = str(read.get("source") or "").strip()
+    image = ""
+    try:
+        from pathlib import Path as _P
+
+        from core import contents_index as _ci
+        m = _ci.HANDLE_RE.match(source) if "::" in source and _ci.looks_like_handle(source) else None
+        if m:
+            image = str((_ci._match_image(_P(case_dir), m.group("image"))[0] or {}).get("rel") or "")
+        if not image:
+            embedded = _embedded_image(case_dir, source)
+            image = embedded[0] if embedded else ""
+        if not image and source and _is_case_file(case_dir, source):
+            image = source
+        if not image:
+            from core.evidence_links import case_host_for
+            label = (case_host_for(case_dir, host) or host) if host else ""
+            image = _host_image(case_dir, label) if label else _single_image(case_dir)
+    except Exception:  # noqa: BLE001 - the label match below still finds the medium
+        image = ""
+    return open_first(case_dir, image, f"{host} {source}")
+
+
+def _image_host(case_dir: str, image: str) -> str:
+    try:
+        from core.evidence_links import host_for_image
+        return host_for_image(image, case_dir) or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _embedded_image(case_dir: str, source: str) -> tuple[str, int | None, str] | None:
+    """(image, volume offset or None, inner path) for a source that is no
+    handle and holds a case image's path, optionally followed by
+    "@<offset>" (the handle's volume form), beside a path inside it, in any
+    order or bracketing; None otherwise. The image is matched by its case
+    path, the longest first; what remains, stripped of the brackets and
+    separators around the image's place, is the inner path."""
+    if not source or "::" in source:
+        return None
+    try:
+        from core.work_order import _disk_images_of
+        images = sorted(set(_disk_images_of(case_dir)), key=len, reverse=True)
+    except Exception:  # noqa: BLE001
+        return None
+    for image in images:
+        m = re.search(re.escape(image) + r"(?:@(\d+))?", source, re.IGNORECASE)
+        if not m:
+            continue
+        rest = (source[:m.start()] + " " + source[m.end():])
+        rest = re.sub(r"[()\[\]{}]", " ", rest)
+        inner = " ".join(rest.split()).strip(" :,;").replace("\\", "/").strip("/")
+        if inner:
+            return image, (int(m.group(1)) if m.group(1) else None), inner
+    return None
+
+
+def _read_window(tool: str, read: dict) -> tuple[dict | str | None, str]:
+    """(the read's window, why it is refused): time_start/time_end as the
+    item's target window {"from", "to"} (as the call takes them; a reader
+    compares them through tools.tabular._window), for a tool whose declared
+    arguments take both (an unknown schema is no refusal); a pattern that
+    states a period (core.incident_window.stated_periods) with no time
+    fields is refused, as the period would be read as text. Without time
+    fields a plan's free-text "window" is kept as it was, and every reader
+    takes a window that is no {"from", "to"} as none."""
+    ts, te = (str(read.get(k) or "").strip() for k in ("time_start", "time_end"))
+    if not ts and not te:
+        from core.incident_window import stated_periods
+        if stated_periods(str(read.get("pattern") or "")):
+            return None, "a period goes in time_start/time_end, never in pattern"
+        return str(read.get("window") or "") or None, ""
+    schema = _input_schema(tool)
+    if schema is not None and not {"time_start", "time_end"} <= set(schema.get("properties") or {}):
+        return None, (f"{tool} takes no time_start/time_end: leave them empty, or read the period with a tool "
+                      "that takes one")
+    from core.table_rows import row_time
+    bad = [v for v in (ts, te) if v and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v) and not row_time([v], [0])]
+    if bad:
+        return None, f"{bad[0]!r} is not a date or a date and time"
+    return {"from": ts, "to": te}, ""
+
+
 def _input_schema(tool: str) -> dict | None:
     """The registered input schema of ``tool`` (any spelling), None when the
     registry is not readable or does not know the tool."""
@@ -723,7 +990,7 @@ def _input_schema(tool: str) -> dict | None:
         from core.work_order import listed
         from tools.tool_capabilities import registered_tool_schemas
         want = listed(tool)
-        return next((params for name, params, _d in registered_tool_schemas() if listed(name) == want), None)
+        return next((e[1] for e in registered_tool_schemas() if listed(e[0]) == want), None)
     except Exception:  # noqa: BLE001
         return None
 
@@ -732,7 +999,11 @@ def _input_names(tool: str) -> tuple[str, ...]:
     """The names the input file of ``tool`` (any spelling) has in a
     filesystem listing, as its registration declares them (meta
     "input_names": the tool's own input format, never a case's); () when it
-    declares none or the registry is not readable."""
+    declares none or the registry is not readable. () too for a reader that
+    declares media types beside the names (meta "reads"): its input is any
+    file of a type, the names only say where such files lie, so a whole
+    image names no one file for it and the absence of those names in an
+    image says nothing about what it can read."""
     try:
         from core.work_order import listed
         from tools.tool_capabilities import registered_tool_schemas
@@ -740,6 +1011,8 @@ def _input_names(tool: str) -> tuple[str, ...]:
         for entry in registered_tool_schemas():
             if listed(entry[0]) == want:
                 meta = entry[3] if len(entry) > 3 and isinstance(entry[3], dict) else {}
+                if meta.get("reads"):
+                    return ()
                 return tuple(str(n) for n in meta.get("input_names") or ())
     except Exception:  # noqa: BLE001
         pass
@@ -806,8 +1079,8 @@ def image_input(case_dir: str, tool: str, image: str) -> tuple[str, str]:
 
 
 def _single_image(case_dir: str) -> str:
-    from core.work_order import _MEMORY_EXT_RE, _is_container
-    disks = [p for p in _case_files(case_dir) if _is_container(p) and not _MEMORY_EXT_RE.search(p)]
+    from core.work_order import _disk_images_of
+    disks = _disk_images_of(case_dir)
     return disks[0] if len(disks) == 1 else ""
 
 
@@ -864,39 +1137,91 @@ def plan_question(log, case_dir: str, task: dict, tools: list[tuple[str, str]] |
             "locate": {k: located.get(k) for k in ("places", "dropped", "empty", "error") if k in located}}
 
 
-def declare_plan_views(case_dir: str, task: dict, reply: str) -> dict:
+def _reply_views(reply: str, keep: frozenset = frozenset()) -> list[dict]:
+    """The views a plan reply declares, those on a ``keep`` part left out."""
+    return [v for v in parse_json_key(reply, "views") or []
+            if isinstance(v, dict) and v.get("over") and str(v.get("part") or "") not in keep]
+
+
+def declare_plan_views(case_dir: str, task: dict, reply: str, keep: frozenset = frozenset()) -> dict:
     """The plan reply's views, declared on the incident map for the parts of
-    this question (ATLAS_MAP_VIEWS); {"declared", "notes"}."""
+    this question (ATLAS_MAP_VIEWS); {"declared", "refused", "notes"}: a
+    view not declared (views off, a part the question does not hold, a spec
+    the map refuses) is counted and named in the notes. A view on a part in
+    ``keep`` is left out, neither declared nor counted."""
     from core import incident_map
-    out: dict = {"declared": 0, "notes": []}
-    if not incident_map.views_on():
-        return out
-    parts = {str(p.get("id")) for p in task.get("parts") or [] if isinstance(p, dict) and p.get("id")}
-    views = [v for v in parse_json_key(reply, "views") or [] if isinstance(v, dict) and v.get("over")]
+    out: dict = {"declared": 0, "refused": 0, "notes": []}
+    views = _reply_views(reply, keep)
     if not views:
         return out
-    m = incident_map.open(case_dir)
+    m = incident_map.open(case_dir) if incident_map.views_on() else None
     if m is None:
+        out["refused"] = len(views)
+        out["notes"].append("views are off (ATLAS_INCIDENT_MAP, ATLAS_MAP_VIEWS): none declared")
         return out
+    parts = {str(p.get("id")) for p in task.get("parts") or [] if isinstance(p, dict) and p.get("id")}
     for v in views:
         part = str(v.get("part") or "")
         if part not in parts:
+            out["refused"] += 1
             out["notes"].append(f"view for unknown part {part!r}")
             continue
         r = m.declare_view(str(task.get("id")), part, v, _by="plan")
-        out["declared"] += int(r["ok"])
+        out["declared" if r["ok"] else "refused"] += 1
         out["notes"] += r["notes"]
+    return out
+
+
+def plan_replies(entries) -> list[tuple[str, str]]:
+    """(task id, reply) of every plan call among trace ``entries``, in call
+    order: the one reader of the plan call's QUESTION line."""
+    out: list[tuple[str, str]] = []
+    for e in entries or []:
+        if isinstance(e, dict) and e.get("type") == "reason_call" and e.get("tool") == "reason_plan_question":
+            m = re.match(r"QUESTION (task-\d+)", str((e.get("inputs") or {}).get("user_message") or ""))
+            if m:
+                out.append((m.group(1), str(e.get("conclusion") or "")))
     return out
 
 
 def planned_task_ids(log) -> set[str]:
     """The questions a plan call already ran for in this trace."""
-    out: set[str] = set()
-    for e in log._entries:
-        if e.get("type") == "reason_call" and e.get("tool") == "reason_plan_question":
-            m = re.match(r"QUESTION (task-\d+)", str((e.get("inputs") or {}).get("user_message") or ""))
-            if m:
-                out.add(m.group(1))
+    return {tid for tid, _reply in plan_replies(log._entries)}
+
+
+def replay_plan_views(case_dir: str, entries, tasks: list[dict], *, keep_declared: bool = False) -> dict:
+    """The views the trace's plan replies declared, declared again in call
+    order (declare_plan_views), so each part's newest plan view is current
+    as it was in the run. Declared views live only in the incident map: a
+    map deleted or rebuilt holds default views alone, and a resume plans no
+    question its trace planned. ``keep_declared``: a part that holds a
+    declared current view when the replay starts (a view that survived, a
+    frontier item's declared first) is left as it is; the question's other
+    parts replay. A map that kept its views replays nothing.
+    {"replayed", "refused", "notes"}."""
+    out: dict = {"replayed": 0, "refused": 0, "notes": []}
+    replies = plan_replies(entries)
+    if not replies:
+        return out
+    by_id = {str(t.get("id")): t for t in tasks or [] if isinstance(t, dict) and t.get("id")}
+    keep: set[tuple[str, str]] = set()
+    if keep_declared:
+        from core import incident_map
+        m = incident_map.open(case_dir)
+        keep = {(v["task_id"], v["part_id"]) for v in m.declared_views()} if m is not None else set()
+    for tid, reply in replies:
+        kept = frozenset(p for t, p in keep if t == tid)
+        task = by_id.get(tid)
+        if task is None:
+            n = len(_reply_views(reply, kept))
+            if n:
+                out["refused"] += n
+                out["notes"].append(f"{tid}: the store holds no such question")
+            continue
+        r = declare_plan_views(case_dir, task, reply, kept)
+        out["replayed"] += r["declared"]
+        out["refused"] += r["refused"]
+        out["notes"] += [f"{tid}: {n}" for n in r["notes"]]
     return out
 
 
@@ -1146,41 +1471,66 @@ def _tasks_of_claim(case_dir: str, claim_id) -> list[str]:
         return []
 
 
+def _proposal_target(u: dict) -> dict:
+    """An unread artefact as a work item's target: its host, its case path
+    or (an index row) its path inside the image as a hint, and its handle."""
+    target = {"host": str(u.get("host") or "")}
+    if u.get("path"):
+        target["path"] = str(u["path"])
+    else:
+        target["source_hint"] = str(u.get("lpath") or u.get("name") or "")
+    if u.get("handle"):
+        target["handle"] = str(u["handle"])
+    return target
+
+
 def proposal_items(log, case_dir: str) -> list[dict]:
     """Proposals for the director: unread high-value artefacts of the case
-    index (origin index) and series read in part (origin series)."""
+    index (origin index) and series read in part (origin series). The
+    per-file read state knows no class decision, so a file whose class on
+    its host is decided (read or left, core.work_order.INDEX_RETIRING_STATES)
+    is not proposed, and the filter runs before each cut, so a host's next
+    open row stands in for it; a class reopened is proposed again. One scan
+    of the series first settles the open series items (a whole series is
+    resolved, a count that moved is rewritten in its item), then proposes
+    the partial series that have none (core.work_order.settle_series,
+    propose_series)."""
     made = []
+    resolver = None
     try:
+        from itertools import islice
+        from core import work_order as W
         from core.artifact_value import unexamined_high_value
         from core.contents_index import host_view_on, view_items
+        classes = W._ledger_classes(case_dir)
+        resolver = W._resolver(case_dir) if classes else None
+
+        def keep(u: dict) -> bool:
+            return not classes or not W.retired_classes({"target": _proposal_target(u)}, case_dir, classes,
+                                                        W.INDEX_RETIRING_STATES, resolver)
         if host_view_on():
             # The contents index's rows in the host-first view's order, after
             # the other unread artefacts (a mounted volume's, a file's).
-            unread = [u for u in unexamined_high_value(case_dir, limit=10_000)
-                      if not str(u.get("source") or "").startswith("index:")][:12]
-            unread += view_items(case_dir, limit=12)
+            unread = list(islice((u for u in unexamined_high_value(case_dir, limit=10_000)
+                                  if not str(u.get("source") or "").startswith("index:") and keep(u)), 12))
+            unread += view_items(case_dir, limit=12, keep=keep)
         else:
-            unread = unexamined_high_value(case_dir, limit=12)
+            unread = list(islice((u for u in unexamined_high_value(case_dir, limit=10_000) if keep(u)), 12))
         for u in unread:
-            target = {"host": str(u.get("host") or "")}
-            if u.get("path"):
-                target["path"] = str(u["path"])
-            else:
-                target["source_hint"] = str(u.get("lpath") or u.get("name") or "")
-            if u.get("handle"):
-                target["handle"] = str(u["handle"])
-            made.append(log.add_work_item("index", [], "", target,
+            made.append(log.add_work_item("index", [], "", _proposal_target(u),
                                           f"the case index lists {u.get('name')} and no call read it",
                                           status="proposed", source_ref={"kind": "index", "key": u.get("key")}))
     except Exception:  # noqa: BLE001
         pass
+    finally:
+        if resolver is not None:
+            resolver.close()
     try:
-        from core.source_sets import partially_examined_series
-        for sr in partially_examined_series(case_dir):
-            made.append(log.add_work_item(
-                "series", [], "", None,
-                f"{sr['examined']} of {sr['total']} {sr['pattern']} under {sr['directory']} read",
-                status="proposed", source_ref={"kind": "series", "directory": sr["directory"]}))
+        from core import work_order as W
+        from core.source_sets import series_states
+        scan = series_states(case_dir, memo=True)
+        W.settle_series(log, case_dir, scan)
+        made += W.propose_series(log, scan)
     except Exception:  # noqa: BLE001
         pass
     return made

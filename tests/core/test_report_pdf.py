@@ -416,7 +416,27 @@ class TestNeverRaises:
         with caplog.at_level("WARNING", logger="core.report_pdf"):
             assert _is_pdf(report_pdf.render_pdf(SAMPLE))
         assert len(calls) == 2
-        assert any(r.exc_info for r in _fallbacks(caplog))
+        [record] = _fallbacks(caplog)
+        assert "ValueError: layout engine refused" in record.getMessage()
+        assert record.exc_info, "an unexpected failure keeps its stack"
+
+    def test_a_recursion_failure_is_logged_without_its_stack(self, monkeypatch,
+                                                             caplog):
+        """A parser that recursed out leaves thousands of its own frames:
+        the record is one line with the failure's type and message."""
+        real = report_pdf._render
+
+        def _render(md_text, title, case_id, *, plain):
+            if not plain:
+                raise RecursionError("maximum recursion depth exceeded")
+            return real(md_text, title, case_id, plain=True)
+
+        monkeypatch.setattr(report_pdf, "_render", _render)
+        with caplog.at_level("WARNING", logger="core.report_pdf"):
+            assert _is_pdf(report_pdf.render_pdf(SAMPLE, case_id="CASE-A"))
+        [record] = _fallbacks(caplog)
+        assert "CASE-A (RecursionError: maximum recursion depth exceeded)" in record.getMessage()
+        assert not record.exc_info
 
     @pytest.mark.parametrize("source", [SAMPLE, LINKED_REPORT])
     def test_an_ordinary_report_does_not_fall_back(self, source, caplog):

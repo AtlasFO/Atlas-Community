@@ -1,10 +1,13 @@
 """Every CLI command answers --help, the read-only ones run on a scratch
 case, the trace verifier tells a good chain from a tampered one, and the
-helper scripts start from the repository's own venv. Enumerated from the
-parser's own help so a new command is covered the day it is added."""
+helper scripts start from any directory and pick their interpreter in a
+fixed order. Enumerated from the parser's own help so a new command is
+covered the day it is added."""
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -174,36 +177,143 @@ class TestVerifyTrace:
         assert code != 0 and "CHAIN BROKEN" in text
 
 
+# A stand-in interpreter: it reports which candidate the launcher ran and
+# what the launcher handed it.
+_STUB_PYTHON = """#!/bin/sh
+echo "picked={label}"
+echo "args=$*"
+echo "path=$PATH"
+echo "pythonpath=${{PYTHONPATH:-}}"
+echo "cwd=$(pwd)"
+"""
+# Launcher -> the module it runs.
+_LAUNCHERS = [
+    pytest.param("atlas", "agent.cli", id="atlas"),
+    pytest.param("atlas-dashboard", "dashboard.serve", id="atlas-dashboard"),
+    pytest.param("atlas-dev", "devtools.cli", id="atlas-dev",
+                 marks=pytest.mark.skipif(not DEVTOOLS_SHIPPED, reason=NO_DEVTOOLS)),
+]
+# Variables that override a launcher's own choice of interpreter or checkout.
+_LAUNCHER_OVERRIDES = ("VENV_PY", "ATLAS_DIR")
+
+
 class TestHelperScripts:
     """The launchers are bash; they are tested as the operator runs them."""
 
-    def test_dashboard_launcher_prefers_the_repository_venv(self, tmp_path):
-        """A home without ~/.venv must not make the dashboard fall back to a
-        system python that lacks the dependencies."""
-        env = {k: v for k, v in os.environ.items() if k != "VENV_PY"}
-        env["HOME"] = str(tmp_path)
-        r = subprocess.run([str(_ROOT / "bin" / "atlas-dashboard"), "--help"],
-                           cwd=_ROOT, env=env, capture_output=True, text=True, timeout=120)
+    @staticmethod
+    def _launcher_help(tmp_path, name):
+        """Run a real launcher with --help the way a link on PATH starts it.
+
+        No interpreter or checkout override, an empty HOME and an unrelated
+        working directory, so the launcher itself has to find its checkout
+        and make it importable. The first python3 on PATH is a wrapper that
+        execs the interpreter running pytest, the one interpreter known to
+        hold the dependencies: a checkout with its own .venv still runs from
+        that, a checkout without one reaches the wrapper as the launcher's
+        last resort instead of an arbitrary system python3."""
+        bindir, home, cwd = (tmp_path / d for d in ("pytest-python", "home", "elsewhere"))
+        for d in (bindir, home, cwd):
+            d.mkdir()
+        wrapper = bindir / "python3"
+        wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        wrapper.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k not in _LAUNCHER_OVERRIDES}
+        env.update(HOME=str(home), PATH=f"{bindir}{os.pathsep}{env.get('PATH', os.defpath)}")
+        return subprocess.run([str(_ROOT / "bin" / name), "--help"], cwd=cwd, env=env,
+                              check=False, capture_output=True, text=True, timeout=120)
+
+    def test_dashboard_launcher_help_exits_zero_from_another_directory(self, tmp_path):
+        """bin/atlas-dashboard resolves its checkout and serves from it."""
+        r = self._launcher_help(tmp_path, "atlas-dashboard")
         assert r.returncode == 0, (r.stdout + r.stderr)[-600:]
         assert "usage: atlas-dashboard" in r.stdout + r.stderr
 
     @pytest.mark.skipif(not DEVTOOLS_SHIPPED, reason=NO_DEVTOOLS)
-    def test_atlas_dev_is_a_command(self):
+    def test_atlas_dev_is_a_command(self, tmp_path):
         path = _ROOT / "bin" / "atlas-dev"
         assert os.access(path, os.X_OK), "bin/atlas-dev must be executable — its docs say run it"
-        r = subprocess.run([str(path), "--help"], cwd=_ROOT, capture_output=True,
-                           text=True, timeout=120)
-        assert r.returncode == 0 and "usage: atlas-dev" in r.stdout + r.stderr
+        r = self._launcher_help(tmp_path, "atlas-dev")
+        assert r.returncode == 0, (r.stdout + r.stderr)[-600:]
+        assert "usage: atlas-dev" in r.stdout + r.stderr
 
     def test_atlas_launcher_help_exits_zero(self, tmp_path):
-        """bin/atlas is the command every guide starts from; like the
-        dashboard launcher it must run from the repository's own venv."""
-        env = {k: v for k, v in os.environ.items() if k != "VENV_PY"}
-        env["HOME"] = str(tmp_path)
-        r = subprocess.run([str(_ROOT / "bin" / "atlas"), "--help"],
-                           cwd=_ROOT, env=env, capture_output=True, text=True, timeout=120)
+        """bin/atlas is the command every guide starts from; it resolves its
+        checkout and imports the CLI from it, whatever the working directory."""
+        r = self._launcher_help(tmp_path, "atlas")
         assert r.returncode == 0, (r.stdout + r.stderr)[-600:]
         assert "usage: atlas [" in r.stdout
+
+    @staticmethod
+    def _run_launcher_copy(tmp_path, launcher, venvs, *, through_link=False, venv_py=False):
+        """Run a copy of a launcher in a synthetic checkout whose interpreter
+        candidates are stubs, and return what the chosen stub reported.
+
+        ``venvs`` names the venvs that exist: "repo" (<checkout>/.venv) and
+        "home" (~/.venv). A python3 stub is always first on PATH."""
+        base = tmp_path.resolve()  # the launchers resolve their own location
+        root, home = base / "checkout", base / "home"
+        places = {"repo": root / ".venv" / "bin", "home": home / ".venv" / "bin",
+                  "path": base / "sysbin", "override": base / "override"}
+        (root / "bin").mkdir(parents=True)
+        (root / "dashboard").mkdir()
+        (root / "dashboard" / "serve.py").touch()  # the dashboard launcher's checkout test
+        home.mkdir()
+        for label in (*venvs, "path", *(["override"] if venv_py else [])):
+            places[label].mkdir(parents=True)
+            for name in ("python", "python3"):
+                stub = places[label] / name
+                stub.write_text(_STUB_PYTHON.format(label=label))
+                stub.chmod(0o755)
+        script = Path(shutil.copy2(_ROOT / "bin" / launcher, root / "bin" / launcher))
+        if through_link:
+            link = base / "linked" / "bin" / launcher
+            link.parent.mkdir(parents=True)
+            link.symlink_to(script)
+            script = link
+        env = {k: v for k, v in os.environ.items() if k not in _LAUNCHER_OVERRIDES}
+        env.update(HOME=str(home),
+                   PATH=f"{places['path']}{os.pathsep}{env.get('PATH', os.defpath)}")
+        if venv_py:
+            env["VENV_PY"] = str(places["override"] / "python")
+        r = subprocess.run([str(script), "--help"], cwd=base, env=env, check=False,
+                           capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, (r.stdout + r.stderr)[-600:]
+        return dict(line.split("=", 1) for line in r.stdout.splitlines()), root, places
+
+    @pytest.mark.parametrize("launcher, module", _LAUNCHERS)
+    @pytest.mark.parametrize("venvs, through_link, expected", [
+        pytest.param(("repo", "home"), False, "repo", id="checkout-venv-first"),
+        pytest.param(("home",), False, "home", id="home-venv-second"),
+        pytest.param((), False, "path", id="path-python3-last"),
+        pytest.param(("repo", "home"), True, "repo", id="started-through-a-symlink"),
+    ])
+    def test_launcher_interpreter_order(self, tmp_path, launcher, module, venvs,
+                                        through_link, expected):
+        """Every launcher takes the checkout's own venv, then ~/.venv, then the
+        python3 on PATH, also when started through a symlink in another
+        directory (the installed shape). A foreign or dead ~/.venv taken ahead
+        of the checkout's venv makes the launcher die at import. The chosen
+        interpreter gets the module and the arguments, its own bin directory
+        first on PATH (the tool wrappers look up console scripts there) and
+        the checkout as the place modules are imported from."""
+        out, root, places = self._run_launcher_copy(tmp_path, launcher, venvs,
+                                                    through_link=through_link)
+        assert out["picked"] == expected
+        assert out["args"] == f"-m {module} --help"
+        assert out["path"].split(os.pathsep)[0] == str(places[expected])
+        if launcher == "atlas-dashboard":
+            assert out["cwd"] == str(root)
+        else:
+            assert out["pythonpath"].split(os.pathsep)[0] == str(root)
+
+    def test_dashboard_launcher_takes_venv_py_before_every_venv(self, tmp_path):
+        """A set VENV_PY names the dashboard's interpreter outright: it is the
+        head of the order, ahead of the checkout's venv."""
+        out, root, places = self._run_launcher_copy(tmp_path, "atlas-dashboard",
+                                                    ("repo", "home"), venv_py=True)
+        assert out["picked"] == "override"
+        assert out["path"].split(os.pathsep)[0] == str(places["override"])
+        assert out["cwd"] == str(root)
 
     def test_atlas_secret_help_exits_zero(self):
         r = subprocess.run([str(_ROOT / "bin" / "atlas-secret"), "--help"],

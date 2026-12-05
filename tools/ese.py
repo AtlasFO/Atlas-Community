@@ -2,20 +2,21 @@
 (SRUM's SRUDB.dat, WebCacheV01.dat, Windows.edb, the DHCP and Exchange
 stores), exported table by table with libesedb's esedbexport.
 
-ez.srumecmd is the readable route for SRUM; this is the generic one for
-every other ESE file, and the raw route when dotnet is absent.
+The reader of every ESE file on any host. ez.srumecmd names SRUM's tables
+where its program runs (it refuses a non-Windows host; the run then marks
+it unavailable, tools.tool_capabilities.cannot_run_tools).
 """
 from __future__ import annotations
 
 import os
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import DEFAULT_TIMEOUT, output_safe, run
 from core.input_kind import refuse_non_ese
 from core.paths import assert_output_safe, missing_program_result, tool_program
 
-mcp = FastMCP("ese")
+mcp = ToolServer("ese")
 
 _INSTALL = ("apt install libesedb-utils (libesedb-tools with the GIFT PPA), "
             "or re-run ./install.sh")
@@ -47,7 +48,7 @@ def _tables_in(export_dir: str) -> list[dict]:
     return rows
 
 
-@mcp.tool(meta={"input_names": ["*.edb", "SRUDB.dat", "WebCacheV01.dat"]})
+@mcp.tool(meta={"input_shape": "file"})      # a table list names structure (a listing): esedb_export declares the input names
 def esedb_info(db_path: str) -> dict:
     """
     Tables and record counts of an ESE database (esedbinfo), to pick a table
@@ -64,7 +65,7 @@ def esedb_info(db_path: str) -> dict:
     return run([program, db_path], timeout=DEFAULT_TIMEOUT)
 
 
-@mcp.tool(meta={"input_names": ["*.edb", "SRUDB.dat", "WebCacheV01.dat"]})
+@mcp.tool(meta={"input_shape": "file", "input_names": ["*.edb", "SRUDB.dat", "WebCacheV01.dat"]})
 @output_safe
 def esedb_export(db_path: str, output_dir: str, table: str = "", mode: str = "tables") -> dict:
     """
@@ -72,8 +73,7 @@ def esedb_export(db_path: str, output_dir: str, table: str = "", mode: str = "ta
     one tab-separated text file per table under output_dir/<name>.export/.
     table: export only this table (names from esedb_info). mode: tables
     (default) or all (tables and their indexes). SRUM tables carry GUID
-    names; for a readable SRUM use ez.srumecmd and keep this for the other
-    ESE files, or as the raw route when dotnet is absent.
+    names.
     """
     bad = refuse_non_ese(db_path)
     if bad:

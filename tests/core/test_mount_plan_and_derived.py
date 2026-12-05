@@ -364,6 +364,7 @@ def test_a_plan_that_says_mounted_is_mounted_again_when_the_mount_is_gone(tmp_pa
     # The same plan with the mount live gets no call.
     mounts.clear()
     with patch("core.mount_plan._path_is_mounted", return_value=True), \
+         patch("tools.ewf._existing_mount_of", return_value=None), \
          patch("core.mount_plan._auto_mount_e01", side_effect=_mount):
         build_mount_plan(case, persist=True, auto_mount=True)
     assert mounts == []
@@ -406,6 +407,7 @@ def test_images_of_one_name_get_folders_of_their_own(tmp_path: Path, monkeypatch
 
     # A rebuild keeps every folder; the live mounts are reused, not remounted.
     with patch("core.mount_plan._path_is_mounted", return_value=True), \
+         patch("tools.ewf._existing_mount_of", return_value=None), \
          patch("core.mount_plan._auto_mount_e01") as again:
         plan2 = build_mount_plan(case, persist=True, auto_mount=True)
     again.assert_not_called()
@@ -440,3 +442,275 @@ def test_a_folder_shared_through_a_reuse_record_goes_back_to_the_image_that_moun
     _assign_mount_stems(case, images)
     assert images[1]["mount_stem"] == "disk"
     assert images[0]["mount_stem"].startswith("disk-")
+
+
+# ── a raw CD image (2352-byte sectors) is read through its user data ──────
+
+def _cd_case(tmp_path: Path, mode: int = 1):
+    from core.mount_plan import _assign_mount_stems, _classify_image, save_mount_plan
+    from tests.core.test_artifact_kind_and_obligations import optical_volume, raw_cd
+    case = tmp_path / "CASE-A"
+    (case / ".atlas").mkdir(parents=True)
+    (case / "evidence").mkdir()
+    disc = case / "evidence" / "CORP-DISC01.bin"
+    disc.write_bytes(raw_cd(optical_volume(volume_id=b"CORP_DISC_A"), mode))
+    images = [_classify_image(disc)]
+    _assign_mount_stems(case, images)
+    save_mount_plan(case, {"images": images})
+    return case, disc
+
+
+def test_a_raw_cd_image_is_read_through_the_copy_of_its_user_data(tmp_path: Path):
+    """Every reader asks raw_device_for: a 2352-byte-sector image answers
+    with the 2048-byte copy of its user data in the image's own mount folder,
+    kept while its source is the same file, written again when it is not."""
+    import os
+    from core.artifact_kind import optical_volume_at
+    from core.mount_plan import raw_device_for
+    from tests.core.test_artifact_kind_and_obligations import optical_volume
+    for mode in (1, 2):
+        case, disc = _cd_case(tmp_path / f"mode{mode}", mode)
+        copy, why = raw_device_for(case, disc)
+        assert why == "" and copy == str(case / "mnt" / "CORP-DISC01" / "user-data.iso")
+        data = Path(copy).read_bytes()
+        assert len(data) == 40 * 2048 and data[16 * 2048 + 1:16 * 2048 + 6] == b"CD001"
+        assert data[16 * 2048 + 40:16 * 2048 + 51] == b"CORP_DISC_A"
+        assert optical_volume_at(copy, 0) == "iso9660"
+    first = os.stat(copy).st_ino
+    assert raw_device_for(case, disc) == (copy, "") and os.stat(copy).st_ino == first      # kept
+    st = disc.stat()
+    os.utime(disc, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    assert raw_device_for(case, disc) == (copy, "") and os.stat(copy).st_ino != first      # written again
+    assert raw_device_for(case, copy) == (None, "")             # the copy itself is read as it is
+    iso = case / "evidence" / "CORP-DISC02.iso"
+    iso.write_bytes(optical_volume())
+    assert raw_device_for(case, iso) == (None, "")
+    assert [p.name for p in (case / "mnt" / "CORP-DISC01").iterdir() if p.name.endswith(".part")] == []
+
+
+def test_two_raw_cd_images_of_one_name_and_length_never_share_a_copy(tmp_path: Path):
+    """A CD image the plan does not hold (one inside a mounted filesystem, a
+    path a tool was given) gets a folder named by its stem and its real
+    path: two track01.bin of one length each read as themselves."""
+    from core.mount_plan import raw_device_for
+    from tests.core.test_artifact_kind_and_obligations import optical_volume, raw_cd
+    case = tmp_path / "CASE-A"
+    (case / ".atlas").mkdir(parents=True)
+    paths = []
+    for host, vol in (("CORP-WS01", b"DISC_ONE"), ("CORP-WS02", b"DISC_TWO")):
+        p = case / "mnt" / host / "fs" / "Users" / "jane.doe" / "track01.bin"
+        p.parent.mkdir(parents=True)
+        p.write_bytes(raw_cd(optical_volume(volume_id=vol)))
+        paths.append(p)
+    one, two = (raw_device_for(case, p)[0] for p in paths)
+    assert one and two and one != two
+    assert raw_device_for(case, paths[0])[0] == one
+    for copy, vol in ((one, b"DISC_ONE"), (two, b"DISC_TWO")):
+        assert Path(copy).read_bytes()[16 * 2048 + 40:16 * 2048 + 48] == vol
+
+
+def test_a_raw_cd_image_whose_copy_cannot_be_written_says_why(tmp_path: Path, monkeypatch):
+    """No room above the disk-space floor: no copy is started, the reader
+    gets the reason."""
+    from core import diskguard
+    from core.mount_plan import raw_device_for
+    from core.raw_views import CD_COPY_FAILED
+    case, disc = _cd_case(tmp_path)
+    monkeypatch.setattr(diskguard, "check", lambda path=None: {
+        "ok": True, "path": str(path), "free_bytes": 100 * 2**20, "required_bytes": 2048 * 2**20,
+        "free_mb": 100.0, "required_mb": 2048.0})
+    copy, why = raw_device_for(case, disc)
+    assert copy is None and why.startswith(CD_COPY_FAILED) and "MB" in why
+    assert not (case / "mnt" / "CORP-DISC01" / "user-data.iso").exists()
+
+
+# The custody record (hash_preflight) stays with an image across plan
+# rebuilds while the image's files are, by stat, the ones it was taken from;
+# a kept record that still stands spares the preflight read. Invented files.
+
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+
+import pytest  # noqa: E402
+
+_FULL = {"success": True, "full_hash": True, "md5": "a" * 32}
+_DEFERRED = {"success": True, "full_hash": False, "deferred": True, "sampled_sha256": "5" * 64}
+
+
+@pytest.fixture
+def ewf_case(tmp_path, monkeypatch):
+    import tools.hashing as h
+    monkeypatch.setenv("ATLAS_PLANE_A_AUTO_MOUNT", "force")
+    monkeypatch.setattr(h, "_HASH_CACHE_PATH", str(tmp_path / "cache" / "hash_cache.json"))
+    monkeypatch.setattr(h, "_HASH_CACHE", None)
+    case = tmp_path / "case"
+    ev = case / "evidence"
+    ev.mkdir(parents=True)
+    for name, body in (("CORP-WS01.E01", b"\x11" * 4096), ("CORP-WS01.E02", b"\x22" * 4096)):
+        (ev / name).write_bytes(body)
+        os.utime(ev / name, (1_000_000_000, 1_000_000_000))
+    from core.evidence_profile import ensure_evidence_profile
+    ensure_evidence_profile(case, refresh=True)
+    yield case.resolve()
+    monkeypatch.setattr(h, "_HASH_CACHE", None)
+
+
+class _Verify:
+    def __init__(self, result):
+        self.result, self.calls = result, 0
+
+    def __call__(self, path):
+        self.calls += 1
+        return dict(self.result)
+
+
+def _e01(case, verify, *, auto=True, mounted=False, name="CORP-WS01.E01"):
+    with patch("tools.hashing.verify_evidence_hash", side_effect=verify), \
+         patch("tools.ewf.mount_full_image", return_value={"success": True}), \
+         patch("core.mount_plan._path_is_mounted", return_value=mounted):
+        plan = build_mount_plan(case, persist=True, auto_mount=auto)
+    return next(i for i in plan["images"] if i.get("basename") == name)
+
+
+def test_a_kept_record_survives_every_pass_and_spares_the_preflight(ewf_case):
+    import core.paths
+    verify = _Verify(_FULL)
+    rec = _e01(ewf_case, verify)["hash_preflight"]
+    assert verify.calls == 1
+    assert rec["segments_stat"] and rec["cap_gb"] == core.paths.FULL_HASH_MAX_GB and rec["hashed_at"]
+    assert _e01(ewf_case, verify)["hash_preflight"] == rec                    # stale mount: mounted again
+    assert _e01(ewf_case, verify, auto=False)["hash_preflight"] == rec        # no auto-mount this pass
+    assert _e01(ewf_case, verify, mounted=True)["hash_preflight"] == rec      # still mounted
+    assert verify.calls == 1
+
+
+def _new_inode_same_stat(path):
+    st = os.stat(path)
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_bytes(path.read_bytes())
+    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(tmp, path)
+
+
+@pytest.mark.parametrize("change", ["second segment touched", "first segment rewritten",
+                                    "second segment replaced, same name, size and mtime"])
+def test_a_changed_segment_preflights_again(ewf_case, change):
+    ev = ewf_case / "evidence"
+    verify = _Verify(_FULL)
+    _e01(ewf_case, verify)
+    if change == "second segment touched":
+        os.utime(ev / "CORP-WS01.E02", (1_000_000_100, 1_000_000_100))
+    elif change == "first segment rewritten":
+        (ev / "CORP-WS01.E01").write_bytes(b"\x13" * 4096)
+    else:
+        _new_inode_same_stat(ev / "CORP-WS01.E02")
+    _e01(ewf_case, verify)
+    assert verify.calls == 2
+
+
+@pytest.mark.parametrize("result", [{"success": False, "error": "no such tool"},
+                                    dict(_FULL, acquisition_error="ewfverify gave no verdict")])
+def test_a_record_that_cannot_stand_is_carried_and_preflighted_again(ewf_case, result):
+    verify = _Verify(result)
+    rec = _e01(ewf_case, verify)["hash_preflight"]
+    assert _e01(ewf_case, verify, auto=False)["hash_preflight"] == rec
+    _e01(ewf_case, verify)
+    assert verify.calls == 2
+
+
+def test_a_deferred_record_stands_until_the_cap_changes_or_full_digests_exist(ewf_case, monkeypatch):
+    import core.paths
+    import tools.hashing as h
+    verify = _Verify(_DEFERRED)
+    _e01(ewf_case, verify)
+    rec = _e01(ewf_case, verify)["hash_preflight"]
+    assert rec["deferred"] is True                                             # over-cap record kept
+    assert _e01(ewf_case, verify, mounted=True)["hash_preflight"] == rec       # still mounted
+    assert _e01(ewf_case, verify, auto=False)["hash_preflight"] == rec         # no auto-mount
+    assert verify.calls == 1
+    monkeypatch.setattr(core.paths, "FULL_HASH_MAX_GB", core.paths.FULL_HASH_MAX_GB + 1)
+    _e01(ewf_case, verify)
+    assert verify.calls == 2
+    img = str(ewf_case / "evidence" / "CORP-WS01.E01")
+    h.seed_hash_cache([(h._cache_key(os.stat(img), img), {
+        "success": True, "size_bytes": 4096, "md5": "a" * 32, "sha1": "b" * 40, "sha256": "c" * 64})])
+    _e01(ewf_case, verify)
+    assert verify.calls == 3
+
+
+def test_a_record_without_its_files_identity_is_not_carried(ewf_case):
+    _e01(ewf_case, _Verify(_FULL))
+    plan_file = ewf_case / ".atlas" / "mount_plan.json"
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    for img in plan["images"]:
+        (img.get("hash_preflight") or {}).pop("segments_stat", None)
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    assert "hash_preflight" not in _e01(ewf_case, _Verify(_FULL), auto=False)
+
+
+def test_after_the_intake_scan_the_preflight_reads_nothing_and_keeps_the_intake_time(ewf_case):
+    import tools.hashing as h
+    from core.evidence_catalog import scan_evidence
+    units = scan_evidence(ewf_case)
+    unit = next(u for u in units.values() if u["path"].endswith("CORP-WS01.E01"))
+    reads = []
+    real = h.file_digests
+    with patch.object(h, "_ewf_acquisition", return_value={}), \
+         patch.object(h, "file_digests", side_effect=lambda *a, **k: (reads.append(1), real(*a, **k))[1]), \
+         patch("tools.ewf.mount_full_image", return_value={"success": True}), \
+         patch("core.mount_plan._path_is_mounted", return_value=False):
+        plan = build_mount_plan(ewf_case, persist=True, auto_mount=True)
+    rec = next(i for i in plan["images"] if i.get("basename") == "CORP-WS01.E01")["hash_preflight"]
+    assert reads == []
+    assert (rec["success"], rec["full_hash"], rec["cache_hit"]) == (True, True, True)
+    assert rec["md5"] == hashlib.md5(b"\x11" * 4096).hexdigest()
+    from datetime import datetime, timezone
+    assert rec["hashed_at"] == datetime.fromtimestamp(
+        unit["hashed_at_ns"] / 1e9, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_the_set_identity_is_the_ledger_set(ewf_case):
+    from core.evidence_profile import ensure_evidence_profile
+    from core.paths import image_set
+    ev = ewf_case / "evidence"
+    for name, body in (("CORP-WS01.E01.txt", b"imager log, examiner jane.doe\n"),
+                       ("CORP-WS06.Ex01", b"\x61" * 4096), ("CORP-WS06.Ex02", b"\x62" * 4096)):
+        (ev / name).write_bytes(body)
+        os.utime(ev / name, (1_000_000_000, 1_000_000_000))
+    ensure_evidence_profile(ewf_case, refresh=True)
+    assert image_set(str(ev / "CORP-WS06.Ex01")) == [str(ev / "CORP-WS06.Ex01"), str(ev / "CORP-WS06.Ex02")]
+    assert image_set(str(ev / "CORP-WS01.E01")) == [str(ev / "CORP-WS01.E01"), str(ev / "CORP-WS01.E02")]
+    verify = _Verify(_FULL)
+    e01 = _e01(ewf_case, verify)["hash_preflight"]                            # one pass, both sets
+    ex01 = _e01(ewf_case, verify, name="CORP-WS06.Ex01")["hash_preflight"]
+    assert verify.calls == 2
+    (ev / "CORP-WS01.E01.txt").write_bytes(b"imager log, examiner jane.doe, amended\n")
+    _new_inode_same_stat(ev / "CORP-WS06.Ex02")
+    assert _e01(ewf_case, verify)["hash_preflight"] == e01                    # the log is no segment
+    assert verify.calls == 3                                                  # a re-copied .Ex02
+    assert _e01(ewf_case, verify, name="CORP-WS06.Ex01")["hash_preflight"]["segments_stat"] != ex01["segments_stat"]
+
+
+@pytest.mark.parametrize("result, again", [
+    (dict(_FULL, acquisition_hashes={"md5": "a" * 32}, acquisition_verified=True), False),
+    (dict(_FULL, acquisition_hashes={"md5": "a" * 32}, acquisition_verified=False), False),
+    (dict(_FULL, acquisition_hashes={"md5": "a" * 32}, acquisition_verified=None), True),
+    (dict(_DEFERRED, acquisition_hashes={"md5": "a" * 32}, acquisition_verified=None), True),
+])
+def test_a_cap_change_preflights_only_the_records_the_cap_shaped(ewf_case, monkeypatch, result, again):
+    import core.paths
+    verify = _Verify(result)
+    _e01(ewf_case, verify)
+    monkeypatch.setattr(core.paths, "FULL_HASH_MAX_GB", core.paths.FULL_HASH_MAX_GB + 1)
+    _e01(ewf_case, verify)
+    assert verify.calls == (2 if again else 1)
+
+
+def test_an_image_that_stores_no_digest_keeps_its_record(ewf_case):
+    from tools.hashing import NO_ACQUISITION_DIGEST
+    verify = _Verify(dict(_FULL, acquisition_error=NO_ACQUISITION_DIGEST))
+    rec = _e01(ewf_case, verify)["hash_preflight"]
+    assert rec["acquisition_error"] == NO_ACQUISITION_DIGEST
+    assert _e01(ewf_case, verify)["hash_preflight"] == rec
+    assert verify.calls == 1

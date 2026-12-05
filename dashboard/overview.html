@@ -676,7 +676,7 @@ const STOP_REASON_LABELS = {
   turn_cap: 'Run stopped — turn limit reached',
   wall_clock: 'Run stopped — time limit reached',
   llm_deadline: 'Run stopped — LLM deadline reached',
-  token_cap: 'Run stopped — token budget reached',
+  llm_transport: 'Run stopped — the model call stayed lost after the retries',
   gate_deadlock: 'Run stopped — every tool call was being refused (protocol deadlock)',
   model_refusal: 'Run stopped — the model provider declined three requests in a row',
   died: 'Run process ended without recording an exit',
@@ -688,11 +688,32 @@ const STOP_REASON_LABELS = {
   // to do" and hid that.
   stall: 'Run stopped — stalled on a protocol gate (DAIR re-engage)',
   finish_deferred: 'Run stopped — the finish was held back and nothing followed',
+  // The model wrote no report after the wrap-up and the loop could not close
+  // the phase out itself; the exit path still writes a report.
+  report_stall: 'Run stopped — the report phase stalled after the wrap-up',
+  // Refused before any run state was written; the record's error says which
+  // refusal it was.
+  loop_mode_refused: 'Run not started — the loop mode (ATLAS_LOOP) was refused',
   // The server's undecided_end (run_manager) and the activity panel's
   // last_stop (read_models): content classes with neither a read credited
   // nor a reason recorded make the run a stopped one, never a finished one.
   undecided_evidence: 'Run stopped — content classes have neither a read nor a reason',
 };
+// The keys are the stopped_reason words docs/cli-reference.md lists (finished
+// and closed_out are said by the finish itself) plus the read model's own
+// died and undecided_evidence; test_overview_js.py holds this table, the
+// docs and the writers in agent/ to one vocabulary.
+
+// A recorded reason in words. A word the table does not hold is said as
+// itself when the record is one a run wrote at its end (it carries a
+// finish_status; a live or starting record carries none), so a stop is never
+// shown as nothing or as bare exit-code words. The word is the record's:
+// both callers escape the result.
+function stopReasonLabel(reason, finishStatus) {
+  const word = String(reason || '');
+  if (Object.hasOwn(STOP_REASON_LABELS, word)) return STOP_REASON_LABELS[word];
+  return word && finishStatus ? `Run stopped (${word})` : '';
+}
 // The exit codes atlas run documents (agent/cli.py, the run command's
 // epilog, and its sys.exit(4) for a finish without complete coverage).
 const EXIT_LABELS = {
@@ -707,9 +728,9 @@ const EXIT_LABELS = {
 // exit code uses) is "finished" even when a stop came a moment after; a stop
 // someone pressed is said as such, also when the child ended before it could
 // record why (a stop in its first seconds); then the run's own recorded
-// reason; then the documented exit codes in words, any other code as a number.
+// reason (stopReasonLabel); then the documented exit codes in words, any
+// other code as a number.
 function endedLabel(st) {
-  const reason = String(st.stopped_reason || '');
   if (st.finished_itself) {
     return st.returncode === 4 ? EXIT_LABELS[4] : 'Run finished';
   }
@@ -717,7 +738,8 @@ function endedLabel(st) {
     return st.stop_requested_by ? `Run stopped by ${st.stop_requested_by}` : 'Run stopped';
   }
   if (st.undecided_end) return STOP_REASON_LABELS.undecided_evidence;
-  if (STOP_REASON_LABELS[reason]) return STOP_REASON_LABELS[reason];
+  const recorded = stopReasonLabel(st.stopped_reason, st.finish_status);
+  if (recorded) return recorded;
   if (st.returncode === null || st.returncode === undefined) return 'Run ended';
   return EXIT_LABELS[st.returncode] || `Run ended (exit code ${st.returncode})`;
 }
@@ -727,7 +749,7 @@ function endedLabel(st) {
 // dashboard restart. A requested stop is not shown as an error.
 function stopLineHtml(act) {
   const stop = act && act.last_stop;
-  const label = stop ? STOP_REASON_LABELS[stop.reason] : null;
+  const label = stop ? stopReasonLabel(stop.reason, stop.finish_status) : '';
   if (!label) return '';
   const colour = stop.reason === 'stop_requested' ? 'var(--fg-1)' : 'var(--bad)';
   return `<div class="activity-line" style="color:${colour};">
@@ -785,7 +807,8 @@ function runStripHtml(st, act) {
   }
   // Counts only, and in the run's own row of facts — the detail sits in
   // the folded log on the activity card. A refused call is reported plainly
-  // rather than in red: nothing ran, so nothing broke.
+  // rather than in red: the call was declined and the model was told what
+  // to change.
   const errCount = st.error_count || 0;
   const refusedCount = st.refusal_count || 0;
   if (errCount) {
@@ -827,9 +850,10 @@ function deltaHtml(last) {
   return `<div class="band-delta">${text}${when}</div>`;
 }
 
-// The run's log: what a tool reported as a failure, and what the toolbox
-// refused before running anything. Folded and low-contrast on purpose —
-// see the .runlog note in the stylesheet.
+// The run's log: what a tool reported as a failure, and which calls were
+// declined (the call's shape, a check of Atlas's, a repeat of a call that
+// already ran). Folded and low-contrast on purpose — see the .runlog note
+// in the stylesheet.
 function runLogHtml(st) {
   if (!st) return '';
   const failed = st.recent_errors || [];
@@ -841,9 +865,11 @@ function runLogHtml(st) {
   if (errCount) counts.push(`${errCount} tool failure${errCount > 1 ? 's' : ''}`);
   if (refusedCount) counts.push(`${refusedCount} refused call${refusedCount > 1 ? 's' : ''}`);
   const note = refusedCount
-    ? `<div class="rl-note">A refused call never reached its tool: Atlas checked
-       the arguments against the tool's own parameters, declined the call and
-       told the model how to write it. The investigation carries on.</div>`
+    ? `<div class="rl-note">A refused call was declined: its arguments did
+       not fit the tool, a check declined it (a finding its cited reads do
+       not back, a call that already ran), or the tool could not be run.
+       The refusal tells the model what to change, and the investigation
+       carries on.</div>`
     : '';
   const item = (text, cls) => `
       <div class="rl-item ${cls}"><span class="rl-dot"></span>
@@ -932,8 +958,16 @@ async function renderRunOptionsBody() {
   const help = document.getElementById('run-opt-mode-help');
   if (help) help.textContent = info ? info.help : '';
   const go = document.getElementById('run-opt-start');
-  if (go) go.textContent = info ? info.label : 'Start';
+  const goLabel = info ? info.label : 'Start';
+  if (go) go.textContent = goLabel;
   body.innerHTML = runOptionsFormHtml(RUN_OPTIONS_CACHE[mode]);
+  // Start mode resume continues the prior run and wipes nothing, so the
+  // button says that and not the mode's own "Start over". The form above
+  // is new on every render, with the start mode blank again.
+  const startMode = document.getElementById('run-opt-start_mode');
+  if (go && startMode) startMode.addEventListener('change', () => {
+    go.textContent = startMode.value === 'resume' ? 'Resume' : goLabel;
+  });
 }
 
 function collectRunOptions() {
@@ -1084,9 +1118,14 @@ function questionRow(caseDir, q) {
   const statusClass = bucket === 'answered' ? 'ok' : bucket === 'partial' ? 'partial'
     : q.status === 'blocked_missing_evidence' ? 'warn' : 'info';
 
+  // The summary is written in the report's language (derive_task_answer's
+  // "language"). The verdict label is the producer's, English but for a
+  // few German scaffold forms that carry no language of their own, so it
+  // keeps the page's lang.
+  const ansLang = a.language ? ` lang="${esc(a.language)}"` : '';
   const answerHtml = a.has_answer
     ? `${a.verdict ? `<div class="verdict">${esc(a.verdict)}</div>` : ''}
-       ${a.summary ? `<div class="ans">${esc(a.summary)}</div>` : ''}`
+       ${a.summary ? `<div class="ans"${ansLang}>${esc(a.summary)}</div>` : ''}`
     : '<div class="ans none">No supporting finding is linked to this question yet.</div>';
 
   const gaps = (a.gaps || []).length

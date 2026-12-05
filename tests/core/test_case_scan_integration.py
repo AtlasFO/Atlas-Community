@@ -142,6 +142,24 @@ class TestEventLogObligationIsSatisfiable:
         assert not ob["met"]
         assert "Security.evtx" in ob["detail"]
 
+    def test_a_log_named_past_the_head_of_a_record_is_not_analysed(self, tmp_path):
+        """The duty reads a call's arguments to the head of the record
+        (core.execution_log.searched_head): a refused finding that names the
+        log past it read nothing."""
+        from core.execution_log import SEARCHED_ARGS_CHARS, args_record
+        from core.investigation_obligations import list_obligations
+        case = self._case(tmp_path, analysed=[])
+        long = ("No logon by jane.doe appears on CORP-WS01. " + "The host was examined across its hives. " * 12
+                + "Security.evtx holds none.")
+        rec = args_record({"confidence": "UNCONFIRMED", "description": long})
+        assert rec.find("Security.evtx") > SEARCHED_ARGS_CHARS
+        (case / "analysis" / "CASE_trace.json").write_text(json.dumps([
+            {"type": "tool_call", "call_id": 1, "cmd": "<py>:misc_record_finding", "success": False,
+             "failure_class": "gate_refusal", "args": rec}]), encoding="utf-8")
+        ob = next(o for o in list_obligations(case) if o["id"] == "event_logs_analysed")
+        assert not ob["met"]
+        assert "Security.evtx" in ob["detail"]
+
 
 @pytest.mark.usefixtures("todays_pivots")
 class TestPivotTargetQuality:

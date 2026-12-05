@@ -38,7 +38,7 @@ Inside a case directory (`CASE.md`, `evidence/`, or `analysis/` present), `--cas
 | `share` | SMB evidence share: `enable`, `disable`, `status`, `passwd` (set or change the share's Samba password) |
 | `addon` | Addons: `list`, `create NAME` |
 | `intel` | Indicators and threat reports for a case: `add --file FILE` or `add --doc DOC` (`--format`, `--name`, `--tlp`, `--map`), `pull --source NAME`, `list [--all] [--json]`, `withdraw --id ID` or `--source NAME`, both with `--reason`, `sources` ([intel.md](intel.md)) |
-| `autofill` | Propose CASE.md Evidence Links rows from the evidence (`--yes` accepts every suggestion) |
+| `autofill` | Propose CASE.md Evidence Links rows from the evidence (`--yes` accepts every suggestion) and Environment rows from the system baseline (asked per row; `--yes` adds none) |
 | `skin` | Pick the live-dashboard animation (`atlas`, `matrix`, `radar`, `wave`, `aquarium`); `--preview` prints a few frames |
 
 ---
@@ -94,11 +94,11 @@ class still undecided ends unfinished: `finish_status` is `stopped_undecided`
 and the exit code is 2 (the dashboard's activity panel calls it
 `undecided_evidence`). The report then carries an *Evidence not decided*
 section naming each class, and `--resume` continues on those classes. For
-`run`, `train` and `interactive`, a stop from the dashboard or a `kill -TERM`
-writes the report the findings support, prints one line (`Run stopped on
-request`) and exits with code 2, without a traceback. A stopped `atlas rerun`
-(the dashboard's *Continue*) records `stop_requested` too, but ends with the
-interrupt. Ctrl+C still raises its interrupt. A start without `--resume` after such an end clears the
+`run`, `train`, `interactive` and `rerun` (the dashboard's *Continue*), a stop
+from the dashboard or a `kill -TERM` writes the report the findings support,
+prints one line (`Run stopped on request`, ending in `; report written` when
+the stopped command wrote or rewrote a report) and exits with code 2, without
+a traceback. Ctrl+C still raises its interrupt. A start without `--resume` after such an end clears the
 working files (start rule below). The `--json` result and
 `.atlas/run_status.json` name the ending; see [How a run ends](#how-a-run-ends).
 
@@ -239,12 +239,13 @@ atlas report [--case DIR] [--format term|md|html|pdf|navigator|stix] [--output P
 | `--format` | What it does |
 |------------|--------------|
 | `term` (default) | The report, pretty-printed in the terminal |
-| `md`, `html`, `pdf` | The report as that file, next to the report or at `--output` |
+| `md`, `html`, `pdf` | The report as that file, next to the report or at `--output`; `md` without `--output` is printed. A report that sits only in a snapshot folder (`reports/initial_report/`, `reports/rerun_NNNN/`) gets no file beside it: the command stops and asks for `--output` |
 | `navigator` | An ATT&CK Navigator layer, `<CASE_ID>.navigator.json`, from the findings' validated technique ids (none, no file) |
 | `stix` | The indicator list as a STIX 2.1 bundle, `<CASE_ID>.iocs.stix.json`, and the same rows as CSV, `<CASE_ID>.iocs.csv`. Only indicators a tool output that read evidence shows are exported, each with the first time the evidence shows it; values only named (in a finding, the brief or the threat context) are listed as context in the report's indicator file and never exported. |
 
 `navigator` and `stix` write to the case's `exports/` unless `--output` names a
-directory. The same files come from the `export.export_iocs` and
+directory. An `--output` inside a snapshot folder, also through `reports/latest`,
+is refused for every format: a snapshot is never written to. The same files come from the `export.export_iocs` and
 `export.export_navigator` tools during a run.
 
 ---
@@ -378,6 +379,7 @@ atlas rerun --regenerate-sections
 - On material change + new deliverables → `reports/rerun_NNNN/` (same NNNN as journal `run-NNNN`)  
 - Appends to `reports/diff_report.md` (state-based, not Markdown diffs)  
 - Updates `reports/latest` symlink  
+- A report inside `initial_report/` or `rerun_NNNN/` is that run's record: it is never rewritten, and it does not count as the next run's report. A later run is asked for its own and writes it into `reports/`  
 
 See [investigation-state.md](investigation-state.md) and [architecture-investigation.md](architecture-investigation.md).
 
@@ -515,11 +517,15 @@ atlas serve
 |------|-----------------|
 | `0` | Success |
 | `1` | Generic failure (`run`: LLM or configuration error, or a crash; `train` / `review`: reviewer error) |
-| `2` | Run did not finish (a requested stop of `run`, `train` or `interactive`, content classes left undecided, or a stop before any ending) / command error |
+| `2` | Run did not finish (a requested stop of `run`, `train`, `interactive` or `rerun`, content classes left undecided, or a stop before any ending) / command error |
 | `3` | Train review NEEDS WORK, or live review stalled |
 | `4` | `run` / `train`: the run ended through one of the loop's endings, but coverage or beliefs do not support calling it complete |
 
-`atlas rerun`: `0` success, `2` failure (e.g. bad `--diff`).
+`atlas rerun`: `0` success. `1`: no case given or found, the case is held by
+another run, `--diff` not written as `RUN_A..RUN_B`, `--correct-context`
+without `-q`, a failed `--diff` or `--assemble-report`, or an LLM or
+configuration error. `2`: the scan failed, a context id names no entry, a
+`--diff` that failed under `--json`, or a requested stop.
 
 ---
 
@@ -527,7 +533,10 @@ atlas serve
 
 `atlas run --json` and `.atlas/run_status.json` carry two fields.
 `stopped_reason` says how the loop stopped. `finish_status` says whether the
-investigation counts as done, and it decides the exit code.
+investigation counts as done, and it decides the exit code. When the coverage
+verdict is not `complete`, `finish_reasons` names each condition that did not
+hold (for example `due_reads`, `questions_open`, `review_points`,
+`fallback_answers`, `report_not_written`).
 
 These reasons are endings. Their `finish_status` comes from the coverage
 verdict:
@@ -536,14 +545,14 @@ verdict:
 |------------------|---------|
 | `finished` | The model called the finish and it was accepted |
 | `closed_out` | The loop wrote the reports itself once the report gate passed |
-| `report_stall` | The report gate was ready, the model never wrote the report, and the loop closed the phase |
+| `report_stall` | The report phase stalled after the wrap-up: the model wrote no report and the loop could not write it either, because the report gate was not ready or its own close-out wrote nothing. The report is then written on exit from what the findings support |
 | `finish_deferred` | The finish was held back for the report or for coverage, and nothing followed |
 | `quiet` | No progress was detected |
 | `stall` | The forensic tools stayed held behind the phase director's assessment |
 
 | `finish_status` | Exit | Meaning |
 |-----------------|------|---------|
-| `complete` | `0` | Beliefs, the report, a synthesis, a ready pre-report check, no open question, no due read and every content class decided |
+| `complete` | `0` | Beliefs, the report, a synthesis, a ready pre-report check, no open question, no read still owed, no review point on a class that still offers a step, no answer whose composed text the check refused and every content class decided |
 | `incomplete_coverage` | `4` | It ended, but coverage or an open question does not support calling it complete |
 | `exited_degraded_incomplete` | `4` | It ended with no beliefs and no read still due |
 | `stopped_undecided` | `2` | Content classes have neither a read nor a reason; the dashboard says `undecided_evidence`, and `--resume` continues |
@@ -553,7 +562,7 @@ These reasons are stops. Their `finish_status` is the reason itself, or
 
 | `stopped_reason` | Exit | Meaning |
 |------------------|------|---------|
-| `stop_requested` | `2` | The dashboard's Stop or a `kill -TERM` (`finish_status` `interrupted`); a stopped `atlas rerun` records it too but ends with the interrupt |
+| `stop_requested` | `2` | The dashboard's Stop or a `kill -TERM` of `run`, `train`, `interactive` or `rerun` (`finish_status` `interrupted`). A rerun stopped after its scan found nothing to investigate exits with `2` as well and keeps the previous run's record |
 | `keyboard_interrupt` | interrupt | Ctrl+C (`finish_status` `interrupted`) |
 | `llm_error` | `1` | The model provider failed (`finish_status` `error`) |
 | `crashed` | `1` | An unexpected error (`finish_status` `error`) |
@@ -561,7 +570,7 @@ These reasons are stops. Their `finish_status` is the reason itself, or
 | `model_refusal` | `2` | The provider's safety classifiers declined three requests in a row |
 | `llm_deadline`, `llm_transport` | `2` | A model call ran past its deadline or stayed lost after the retries, where no wrap-up could follow |
 | `turn_cap`, `wall_clock` | `2` | A turn or elapsed-time limit ended the run; none is set by default |
-| `loop_mode_refused` | `2` | A resume asked for the other `ATLAS_LOOP` mode than the trace was started in |
+| `loop_mode_refused` | `2` | The run did not start: `ATLAS_LOOP=frontier` with `ATLAS_INCIDENT_MAP` off, or a resume that asked for the other `ATLAS_LOOP` mode than the trace was run in. The record's `error` says which |
 
 A run process that ended without recording any of these is shown in the
 dashboard as `died`.

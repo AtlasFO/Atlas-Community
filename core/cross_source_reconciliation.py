@@ -31,7 +31,7 @@ _EID_COLS = ("EventId", "Event ID", "EventID", "event_id", "eventID")
 # (core.table_rows.record_moment), this list the fallback.
 _TS_COLS = ("TimeCreated", "Timestamp", "timestamp", "timecreated", "Date")
 _HOST_COLS = ("Computer", "computer", "Hostname", "host", "Machine")
-_USER_COLS = ("UserName", "User", "user", "TargetUserName", "SubjectUserName")
+from core.table_rows import account_cell  # noqa: E402 - the one reader of a row's account
 _IP_COLS = ("IpAddress", "ipAddress", "src_ip", "Source Network Address", "SourceIp")
 
 
@@ -285,7 +285,7 @@ def _csv_to_events(path: Path, profile: str, eids: set[int], kind: str) -> list[
                     profile=profile,
                     timestamp=ts,
                     host=_pick(row, _HOST_COLS),
-                    user=_pick(row, _USER_COLS),
+                    user=account_cell(row),
                     event_id=str(eid),
                     logon_type=logon_type,
                     src_ip=ip,
@@ -300,12 +300,26 @@ def _csv_to_events(path: Path, profile: str, eids: set[int], kind: str) -> list[
     return out
 
 
+def _is_summary_row(title: str) -> bool:
+    """Whether a row of the curated timeline is a summary (a count of
+    events with lists of their users and addresses) and no event: by the
+    title forms the timeline addon writes, taken from the addon itself.
+    Without the addon there is no such file to read."""
+    try:
+        from plugins.timeline_builder.aggregate import is_summary_title
+    except Exception:  # noqa: BLE001
+        return False
+    return is_summary_title(title)
+
+
 def _timeline_to_events(path: Path, profile: str, eids: set[int]) -> list[NormalizedEvent]:
     out: list[NormalizedEvent] = []
     try:
         with open(path, newline="", encoding="utf-8", errors="replace") as fh:
             reader = csv.DictReader(fh, delimiter="\t")
             for i, row in enumerate(reader, 1):
+                if _is_summary_row(_pick(row, ("Event", "event", "title"))):
+                    continue                             # a count is no logon of one user from one address
                 desc = " ".join(str(v) for v in row.values())
                 eid = ""
                 for token in ("4688", "4624", "4625", "5156"):

@@ -175,6 +175,94 @@ class TestPeTools:
         assert out["success"] is False and "not a PE file" in out["error"]
         assert not mock_run.called
 
+    @staticmethod
+    def _pe32_with_one_import() -> bytes:
+        """A minimal PE32 image, built here field by field: one section
+        holding an import table with KERNEL32.dll!ExitProcess."""
+        import struct
+        rva = 0x1000
+        ilt, iat = rva + 40, rva + 48
+        hint = rva + 56
+        dll = hint + 2 + len(b"ExitProcess\0") + 1
+        sec = bytearray(0x200)
+        struct.pack_into("<IIIII", sec, 0, ilt, 0, 0, dll, iat)
+        struct.pack_into("<II", sec, 40, hint, 0)
+        struct.pack_into("<II", sec, 48, hint, 0)
+        sec[58:70] = b"ExitProcess\0"
+        sec[dll - rva:dll - rva + 13] = b"KERNEL32.dll\0"
+        dos = bytearray(0x40)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x40)
+        file_header = struct.pack("<HHIIIHH", 0x14C, 1, 1930000000, 0, 0, 0xE0, 0x0102)
+        opt = bytearray(0xE0)
+        struct.pack_into("<HBBIIIIII", opt, 0, 0x10B, 1, 0, 0x200, 0, 0, 0x1000, 0x1000, 0x1000)
+        struct.pack_into("<IIIHHHHHHIIIIHHIIIIII", opt, 28, 0x400000, 0x1000, 0x200, 4, 0, 0, 0, 4, 0, 0,
+                         0x2000, 0x200, 0, 3, 0, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+        struct.pack_into("<II", opt, 96 + 8, rva, 40)          # data directory 1: the import table
+        section = bytearray(40)
+        section[0:6] = b".idata"
+        struct.pack_into("<IIIIIIHHI", section, 8, 0x200, rva, 0x200, 0x200, 0, 0, 0, 0, 0xC0000040)
+        head = dos + b"PE\0\0" + file_header + opt + section
+        return bytes(head + bytes(0x200 - len(head)) + sec)
+
+    def test_pe_scanner_reports_the_import_hash_and_says_what_it_is(self, tmp_path):
+        """The import hash by its published definition: the MD5 of the
+        ordered, lower-cased "dll.function" list, the library named without
+        its extension."""
+        import hashlib
+        pytest.importorskip("pefile")
+        from tools.misc import pe_scanner
+        blob = tmp_path / "invoice.exe"
+        blob.write_bytes(self._pe32_with_one_import())
+        out = pe_scanner(str(blob))
+        assert out["success"] and out["import_dlls"] == ["KERNEL32.dll"] and out["import_count"] == 1
+        assert out["imphash"] == hashlib.md5(b"kernel32.exitprocess").hexdigest()
+        assert "import list, not of the file" in out["imphash_is"]
+        assert out["compile_timestamp_utc"].startswith("2031-")
+        keys = list(out)
+        assert keys.index("imphash") == keys.index("import_count") + 1
+        small = [h for h in out["hints"] if "very small import table" in h]
+        assert small and "shared by unrelated files" in small[0]
+
+    def test_no_import_hash_is_no_key_and_a_failed_one_is_said(self, tmp_path):
+        """An empty import hash (no import directory) and a parser without
+        one leave the key out; a parser that raises is a hint, so a missing
+        key never reads as "no imports"."""
+        from tools.misc import _pe_report
+
+        class Sec:
+            Name = b".text\x00"; Characteristics = 0x60000020; Misc_VirtualSize = 16
+            SizeOfRawData = 16; PointerToRawData = 0x200
+            def get_data(self): return b"\x90" * 16
+
+        class Imp:
+            name = b"ExitProcess"
+
+        class Entry:
+            dll = b"KERNEL32.dll"; imports = [Imp()]
+
+        def pe(imports, imphash):
+            class PE:
+                class OPTIONAL_HEADER: Subsystem = 3; AddressOfEntryPoint = 0x1000; ImageBase = 0x400000
+                class FILE_HEADER: TimeDateStamp = 1930000000; Machine = 0x14C
+                sections = [Sec()]
+                DIRECTORY_ENTRY_IMPORT = imports
+                def is_dll(self): return False
+                def is_driver(self): return False
+                def get_imphash(self): return imphash()
+            return PE()
+
+        def boom():
+            raise UnicodeDecodeError("ascii", b"\xff", 0, 1, "ordinal not in range")
+
+        f = tmp_path / "x.exe"
+        f.write_bytes(bytes(0x210))
+        empty = _pe_report(pe([], lambda: ""), str(f))
+        assert "imphash" not in empty and "imphash_is" not in empty and "no import table" in empty["hints"]
+        failed = _pe_report(pe([Entry()], boom), str(f))
+        assert "imphash" not in failed and any("import hash not computed" in h for h in failed["hints"])
+        assert any(h == "very small import table: a loader or packed stub" for h in failed["hints"])
+
     def test_pe_carver(self, mock_run, tmp_path):
         from tools.misc import pe_carver
         pe_carver("/malware/blob.bin", str(tmp_path / "carved"))
@@ -215,6 +303,88 @@ class TestUsnParser:
 
 
 class TestHindsight:
+    @pytest.fixture(autouse=True)
+    def spill_dir(self, tmp_path, monkeypatch):
+        """The run's spill folder, under tmp_path."""
+        d = tmp_path / "CASE-A" / "analysis" / "tool-output"
+        d.mkdir(parents=True)
+        monkeypatch.setattr("core.executor._spill_target_dir", lambda: str(d))
+        return d
+
+    @staticmethod
+    def _own_paths(cmd):
+        return cmd[cmd.index("-l") + 1], cmd[cmd.index("--temp_dir") + 1]
+
+    def test_the_log_and_the_copies_go_beside_the_runs_spills_never_beside_the_program(
+            self, mock_run, spill_dir, tmp_path):
+        """hindsight's defaults sit beside its script and a relative path is
+        re-rooted there: only absolute paths move the log and the copy folder.
+        The output folder holds hindsight's output alone."""
+        from tools.misc import hindsight_chrome
+        out = tmp_path / "out"
+        hindsight_chrome("/x/Default", str(out))
+        cmd = mock_run.call_args.args[0]
+        log, copies = self._own_paths(cmd)
+        assert log == str(spill_dir / "hindsight.log")
+        assert os.path.dirname(copies) == str(spill_dir)
+        assert os.path.basename(copies).startswith("hindsight-temp-")
+        program_dir = os.path.dirname(cmd[cmd.index("-i") - 1])
+        for path in (log, copies):
+            assert os.path.isabs(path)
+            assert not path.startswith((program_dir + os.sep, str(out) + os.sep)), path
+
+    def test_each_call_copies_into_a_folder_of_its_own_that_no_outcome_leaves_behind(
+            self, mock_run, tmp_path):
+        """A store's -wal beside another profile's copy of the same store is
+        replayed into it: no two calls share a copy folder and none outlives
+        its call, whether the run was killed or the call raised."""
+        from tools.misc import hindsight_chrome
+        seen = []
+        killed = {"success": False, "timed_out": True, "stdout": "", "stderr": "",
+                  "exit_code": -9, "cmd": "hindsight.py"}
+
+        def copying_run(cmd, **kwargs):
+            copies = cmd[cmd.index("--temp_dir") + 1]
+            assert not os.path.lexists(copies), "hindsight makes the folder, nothing is in it before"
+            seen.append(copies)
+            os.makedirs(copies)
+            for name in ("History", "History-wal"):
+                open(os.path.join(copies, name), "w").close()
+            if len(seen) == 3:
+                raise RuntimeError("spawn failed")
+            return killed
+
+        mock_run.side_effect = copying_run
+        assert hindsight_chrome("/x/Default", str(tmp_path / "out")) is killed
+        assert hindsight_chrome("/x/Default", str(tmp_path / "out")) is killed
+        with pytest.raises(RuntimeError):
+            hindsight_chrome("/x/Default", str(tmp_path / "out"))
+        assert len(set(seen)) == 3
+        assert not any(os.path.lexists(p) for p in seen)
+
+    def test_without_a_spill_folder_both_go_under_the_output_folder_as_absolute_paths(
+            self, mock_run, tmp_path, monkeypatch):
+        from tools.misc import hindsight_chrome
+        monkeypatch.setattr("core.executor._spill_target_dir", lambda: None)
+        monkeypatch.chdir(tmp_path)
+        hindsight_chrome("/x/Default", "exports/browser")
+        log, copies = self._own_paths(mock_run.call_args.args[0])
+        base = os.path.abspath("exports/browser")
+        assert os.path.isabs(base) and log == os.path.join(base, "hindsight.log")
+        assert os.path.dirname(copies) == base
+
+    def test_a_remote_run_keeps_hindsights_own_places(self, mock_run, spill_dir, tmp_path, monkeypatch):
+        """The two paths are local ones: under remote the argv names neither
+        and nothing is made or removed on this side."""
+        from tools.misc import hindsight_chrome
+        monkeypatch.setattr("core.remote.is_enabled", lambda: True)
+        out = str(tmp_path / "out")
+        hindsight_chrome("/x/Default", out)
+        cmd = mock_run.call_args.args[0]
+        assert "-l" not in cmd and "--temp_dir" not in cmd
+        assert cmd[-6:] == ["-i", "/x/Default", "-o", os.path.join(out, "hindsight_chrome"), "-f", "jsonl"]
+        assert os.listdir(spill_dir) == []
+
     def test_hindsight_chrome(self, mock_run, tmp_path):
         from tools.misc import hindsight_chrome
         hindsight_chrome("/mnt/wkstn01/Users/jsmith/AppData/Local/Google/Chrome/User Data/Default", str(tmp_path))
@@ -260,9 +430,9 @@ class TestHindsight:
         assert "install.sh" in res["hint"]
         assert "Traceback" not in str(res), "the model reads a reason, not a traceback"
 
-    def test_no_refusal_of_the_tool_sends_the_model_to_table_for_the_profile(self, mock_run, tmp_path):
-        """A Chromium profile is raw SQLite and LevelDB: table.* refuses it, SQLECmd does not
-        run on Linux. Both refusals say the history was not parsed and is a limitation."""
+    def test_both_refusals_send_the_model_to_table_for_the_sqlite_stores_and_keep_the_gap(self, mock_run, tmp_path):
+        """A Chromium profile is SQLite stores and LevelDB folders: table.* reads the
+        stores as they lie, nothing here reads the rest. Both refusals say both."""
         from tools.misc import hindsight_chrome
         mock_run.return_value = {"success": False, "stdout": "", "exit_code": 1,
                                  "stderr": self.DIED_ON_IMPORT, "cmd": "hindsight.py"}
@@ -271,8 +441,8 @@ class TestHindsight:
             absent = hindsight_chrome("/x/Default", str(tmp_path))
         for res in (module, absent):
             assert res["gate"] == "program_missing"
+            assert "table.table_schema" in res["hint"] and "table.table_query" in res["hint"]
             assert "limitation" in res["hint"] and "install.sh" in res["hint"]
-            assert "table" not in res["hint"].lower(), res["hint"]
 
     def test_the_refusal_reads_as_a_search_that_never_ran(self, mock_run, tmp_path):
         """An absence claim after a crashed parser is a gap, not a negative result."""
@@ -1238,6 +1408,83 @@ class TestRecordAgentMessageWithFindings:
         narr = [e for e in l._entries if e["type"] == "investigation_narration"]
         assert narr[0]["kind"] == "disposition"
         assert not [e for e in l._entries if e["type"] == "finding"]
+
+    def test_rules_out_records_owned_values_and_names_what_it_leaves_out(self, tmp_path):
+        """rules_out makes the message a disposition and keeps the values a
+        side says are the owner's or another party's, as written (an account
+        or a key in the printed domain/user form the extractor does not read
+        back, a side spelled "third-party"); an undetermined value is left
+        out with a line that points it to a finding, an attacker or subject
+        value with one that says it is evidence, and offers no side that
+        would rule it out."""
+        from tools.misc import record_agent_message
+        from core.execution_log import ExecutionLog
+        l = ExecutionLog()
+        l.configure("RAM-005", str(tmp_path / "trace.json"))
+        tid = l.record_tool_call("table_grep auth.log", True, False, 0, 0, stdout_excerpt="rows")
+        with patch("core.execution_log.log", l):
+            r = record_agent_message(
+                content="198.51.100.200 is the site's VPN concentrator; https://update.example.com/feed its "
+                        "agent's feed; corp/svc-backup the site's backup account; 198.51.100.23 failed logons only",
+                input_call_ids=[tid],
+                rules_out=[{"value": "198.51.100.200", "side": "victim"},
+                           {"value": "https://update.example.com/feed", "side": "Third-Party"},
+                           {"value": "corp/svc-backup", "side": "victim"},
+                           {"value": "hklm/software/run/upd", "side": "third party"},
+                           {"value": "198.51.100.23", "side": "undetermined"},
+                           {"value": "203.0.113.9", "side": "attacker"},
+                           {"value": "CORP-WS01", "side": "subject"},
+                           {"value": " ", "side": "victim"}])
+        (narr,) = [e for e in l._entries if e["type"] == "investigation_narration"]
+        assert narr["kind"] == "disposition"
+        assert narr["rules_out"] == [{"value": "198.51.100.200", "side": "victim"},
+                                     {"value": "https://update.example.com/feed", "side": "third_party"},
+                                     {"value": "corp/svc-backup", "side": "victim"},
+                                     {"value": "hklm/software/run/upd", "side": "third_party"}]
+        dropped = r["rules_out_dropped"]
+        assert [d.split(":", 1)[0] for d in dropped] == ["198.51.100.23", "203.0.113.9", "CORP-WS01", "(empty)"]
+        assert "undetermined and goes in a finding" in dropped[0]
+        for line in dropped[1:3]:
+            assert "is evidence, nothing ruled out: record it in a finding" in line
+            assert "victim" not in line and "third_party" not in line
+
+    def test_rules_out_whose_entries_were_all_dropped_stays_narration(self, tmp_path):
+        """A message every rules_out entry of which was dropped rules nothing
+        out, so it is plain narration (it reaches the report, it ends no
+        address line), and the lines say why."""
+        from tools.misc import record_agent_message
+        from core.execution_log import ExecutionLog
+        l = ExecutionLog()
+        l.configure("RAM-006", str(tmp_path / "trace.json"))
+        tid = l.record_tool_call("table_grep auth.log", True, False, 0, 0, stdout_excerpt="10.0.0.50 rows")
+        with patch("core.execution_log.log", l):
+            r = record_agent_message(content="10.0.0.50 is the attacker staging host", input_call_ids=[tid],
+                                     rules_out=[{"value": "10.0.0.50", "side": "attacker"}])
+        (narr,) = [e for e in l._entries if e["type"] == "investigation_narration"]
+        assert narr.get("kind", "") != "disposition" and not narr.get("rules_out")
+        assert r["success"] is True and r["rules_out_dropped"][0].startswith("10.0.0.50: side attacker is evidence")
+
+    def test_an_account_ruled_out_as_the_blocker_prints_it_clears_its_demand(self, tmp_path):
+        """The recurring-indicator texts print an account as domain/user, a
+        form the extractor does not read back; ruled out in that form through
+        the tool it clears its demand, while an entry naming no value is
+        stored and rules nothing out."""
+        from tools.misc import record_agent_message
+        from core.execution_log import ExecutionLog
+        from core.ioc_pivots import unrecorded_evidence_indicators
+        l = ExecutionLog()
+        l.configure("RAM-007", str(tmp_path / "trace.json"))
+        ids = [l.record_tool_call("table_grep auth.log", True, False, 0, 0,
+                                  stdout_excerpt=f"logon CORP\\svc-backup from 203.0.113.9 at 09:1{i}")
+               for i in range(3)]
+        demanded = [d["value"] for d in unrecorded_evidence_indicators(l._entries, None, min_calls=3)]
+        assert demanded == ["corp/svc-backup", "203.0.113.9"]
+        with patch("core.execution_log.log", l):
+            r = record_agent_message(content="corp/svc-backup is the site's backup account", input_call_ids=ids[:1],
+                                     rules_out=[{"value": "corp/svc-backup", "side": "victim"},
+                                                {"value": "the backup job", "side": "victim"}])
+        assert "rules_out_dropped" not in r
+        assert [d["value"] for d in unrecorded_evidence_indicators(l._entries, None, min_calls=3)] == ["203.0.113.9"]
 
     def test_with_confirmed_findings_writes_atomic(self, tmp_path):
         from tools.misc import record_agent_message
@@ -2358,6 +2605,59 @@ class TestTierLanguageLint:
         assert r["success"] is True
         assert "tier_language_warning" not in r
 
+    @pytest.mark.parametrize("description", [
+        "A second logon on CORP-WS01 was not confirmed",               # negated
+        "The registry key confirmed the device serial 7A21",           # the active verb with its object
+        "An upload from CORP-WS01 is unconfirmed",                     # the band below LIKELY is one band
+    ])
+    def test_a_negated_word_an_active_verb_and_a_word_of_the_same_band_pass(self, tmp_path, description):
+        """A word that asserts no grade above the tier raises nothing; so
+        does a weaker word under a stronger tier (a hedge)."""
+        from tools.misc import record_finding
+        l = _seed_log_with_dair(tmp_path)
+        with patch("core.execution_log.log", l):
+            r = record_finding(description, "SUSPECTED", "ez.recmd", input_call_ids=[1])
+        assert r["success"] is True
+        assert "tier_language_warning" not in r
+
+    @pytest.mark.parametrize("description,noted", [
+        ("The confirmed logon (F-001) preceded the copy of report.zip on CORP-WS01", False),   # a cross-reference
+        ("The copy of report.zip on CORP-WS01 is confirmed (F-001)", True),                    # a citation
+    ])
+    def test_a_word_tied_to_another_findings_bracket_is_a_cross_reference(self, tmp_path, description, noted):
+        """A scale word tied to an F-id bracket grades that finding, not
+        this one; after a predicative word the bracket cites a source."""
+        from tools.misc import record_finding
+        l = _seed_log_with_dair(tmp_path)
+        with patch("core.execution_log.log", l):
+            r = record_finding(description, "SUSPECTED", "ez.recmd", input_call_ids=[1])
+        assert r["success"] is True
+        assert ("tier_language_warning" in r) is noted
+
+    def test_the_note_names_the_word_the_tier_and_the_downgrade_that_set_it(self, tmp_path, monkeypatch):
+        """A scale word above the recorded tier is noted with what set the
+        tier."""
+        monkeypatch.setenv("ATLAS_FINDING_AUTO_DOWNGRADE", "1")
+        from core.execution_log import ExecutionLog
+        from tools.misc import record_finding
+        l = ExecutionLog()
+        l.configure("TIER-NOTE", str(tmp_path / "trace.json"))
+        l.record_dair_call("Triage", "", False, "", "", "stay", "")
+        tid = l.record_tool_call("vol.psscan", True, False, 0, 0)
+        l.record_reason_call("reason_hypothesize", True, "OK", {})
+        l.record_reason_call("reason_evaluate_finding", True, "VERDICT: SUPPORTED", {})
+        # A citation check without a confidence score: the downgrade path.
+        l.record_reason_call("reason_cite_check", True, 'CITE_CHECK:\n{"verdict": "ALL_CITED"}', {},
+                             inputs={"user_message": "injection into svchost confirmed"})
+        with patch("core.execution_log.log", l):
+            r = record_finding("Injection into svchost confirmed", "CONFIRMED", "vol.psscan",
+                               linked_call_id=tid, input_call_ids=[tid])
+        assert r["success"] is True and r["tier_auto_downgraded_from"] == "CONFIRMED"
+        note = r["tier_language_warning"]
+        assert note.startswith(f'The description says "confirmed" (CONFIRMED), but it is recorded at '
+                               f'{r["confidence"]} (lowered from CONFIRMED: {r["tier_auto_downgrade_reason"]}).')
+        assert "supersedes=" in note
+
 
 class TestMissingProgramsAreReportedNotCrashed:
     """Six tools were invoked from a hardcoded /usr/local/bin path that the
@@ -2475,6 +2775,21 @@ class TestRecordFindingIndicators:
         node = next(n for n in load_graph(l.case_dir())["nodes"].values() if n.get("kind") == "claim")
         assert {x["value"] for x in node["indicators"]} == {"198.51.100.7", "svc.exe"}
         assert [d["value"] for d in node["indicators_dropped"]] == ["198.51.100.9"]
+
+    def test_the_role_a_row_states_is_echoed_with_the_kept_row_and_marks_nothing(self, tmp_path):
+        from tools.misc import record_finding
+        l = _seed_log_with_dair(tmp_path)
+        tid = l.record_tool_call("net.pcap_conversations", True, False, 0, 0,
+                                 stdout_excerpt="10.0.0.5 -> 198.51.100.7:443 tls 2031-02-04 10:41:03 UTC svc.exe")
+        with patch("core.execution_log.log", l):
+            r = record_finding("svc.exe on WS01 opened a TLS session from 10.0.0.5 to 198.51.100.7", "SUSPECTED",
+                               "net.pcap_conversations", input_call_ids=[tid], host="WS01",
+                               indicators=[{"type": "ip", "value": "198.51.100.7", "side": "attacker"},
+                                           {"type": "ip", "value": "10.0.0.5", "side": "victim", "role": "src"}])
+        assert r["success"] is True
+        kept = {x["value"]: x for x in r["indicators_kept"]}
+        assert kept["10.0.0.5"]["role"] == "source" and kept["10.0.0.5"]["side"] == "victim"
+        assert "compromised" not in kept["10.0.0.5"] and "role" not in kept["198.51.100.7"]
 
     def test_a_malformed_hash_stays_on_its_claim_as_not_exported(self, tmp_path):
         from core.claim_graph import load_graph

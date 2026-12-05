@@ -1,8 +1,9 @@
 """Finalize investigation timeline — sort, merge, export, report hook.
 
-Always writes ``reports/master_timeline.tsv`` (mandatory deliverable).
-When live capture produced nothing, seeds from analysis CSVs/exports.
-Claim Graph findings are never timeline Sources.
+Always writes ``reports/master_timeline.tsv`` (mandatory deliverable), from
+the store the seed keeps (plugins.timeline_builder.seed: the case's tables
+and the rows calls returned). Claim Graph findings are never timeline
+Sources.
 """
 from __future__ import annotations
 
@@ -14,11 +15,12 @@ from plugins.timeline_builder.collapse import collapse_event_chains
 from plugins.timeline_builder.curate import curate_relevant_events
 from plugins.timeline_builder.enrich import enrich_events
 from plugins.timeline_builder.export import (
-    append_snippet_to_report,
+    put_snippet_in_report,
     report_snippet_markdown,
     write_master_timeline,
 )
 from plugins.timeline_builder.mapper.dispatch import extract_payload
+from plugins.timeline_builder import seed as _seed
 from plugins.timeline_builder.seed import seed_case_timeline
 
 
@@ -49,6 +51,9 @@ def finalize_timeline(
     from plugins.timeline_builder.config import TimelineConfig
     cfg = TimelineConfig.load(Path(case_dir))
 
+    # The store is brought up to date when the report is assembled
+    # (REPORT_ASSEMBLING); here the same seed finds nothing to read, or
+    # seeds a case whose report resolved no finding.
     seed_info = seed_case_timeline(case_dir, builder)
     events = builder.merged_sorted_deduped()
     if events:
@@ -57,8 +62,13 @@ def finalize_timeline(
     collapse_stats: dict = {}
     curate_stats: dict = {}
     if events:
+        # Order: collapse, score, coverage promotion, fold (the last three
+        # in curate_relevant_events). A row a call returned (pinned) is a
+        # record a finding may rest on: it goes around the collapse, as it
+        # goes around the fold, and is only scored.
+        pinned = [e for e in events if (e.facts or {}).get("pinned")]
         events, collapse_stats = collapse_event_chains(
-            events,
+            [e for e in events if not (e.facts or {}).get("pinned")],
             keep_interior=cfg.collapse_keep_interior,
             bulk_keep_interior=cfg.collapse_bulk_keep_interior,
             max_gap_seconds=cfg.collapse_max_gap_seconds,
@@ -66,13 +76,18 @@ def finalize_timeline(
             bulk_types=cfg.collapse_bulk_event_types,
         )
         events, curate_stats = curate_relevant_events(
-            events,
+            sorted(events + pinned, key=lambda e: (e.timestamp or "", e.host or "", e.event_type or "")),
             case_dir=case_dir,
             enabled=cfg.curate_enabled,
             max_unmatched_noise=cfg.curate_max_unmatched_noise,
             aggregate=cfg.curate_aggregate,
             aggregate_min_group=cfg.curate_aggregate_min_group,
             aggregate_bucket_seconds=cfg.curate_aggregate_bucket_seconds,
+            # (The seed's own window and its record of the groups' first
+            # times: one start per host for the store and for this rule.)
+            window=_seed.case_window(case_dir),
+            group_firsts=_seed.group_firsts(case_dir),
+            bulk_types=cfg.collapse_bulk_event_types,
         )
 
     # Mandatory: always emit the artifact (header-only only if still empty).
@@ -81,6 +96,9 @@ def finalize_timeline(
     summary["mandatory"] = True
     summary["curated"] = True
     summary["seed"] = seed_info
+    from plugins.timeline_builder.seed import coverage_totals
+    summary["coverage"] = coverage_totals(case_dir)
+    summary["coverage_path"] = str(builder.coverage_path)
     summary["collapse"] = collapse_stats
     summary["curate"] = curate_stats
     if not events:
@@ -104,7 +122,7 @@ def finalize_timeline(
         report_path = _latest_report_path(case_dir)
     if report_path:
         snippet = report_snippet_markdown(summary)
-        append_snippet_to_report(Path(report_path), snippet)
+        put_snippet_in_report(Path(report_path), snippet)
         summary["report_updated"] = str(report_path)
 
     return summary

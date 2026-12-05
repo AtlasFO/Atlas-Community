@@ -80,7 +80,7 @@ def opened_media_with_winevt_work_order(
 
 
 def _trace_cmd_blobs(root: Path) -> list[dict[str, str]]:
-    from core.execution_log import trace_tool_calls
+    from core.execution_log import searched_head, trace_tool_calls
     try:
         from core.contents_index import index_on
         from core.coverage_ledger import _entry_tool
@@ -96,10 +96,10 @@ def _trace_cmd_blobs(root: Path) -> list[dict[str, str]]:
             # image before the first turn) are no analyst's enumeration and
             # no search: no analyst tool made them.
             continue
-        blob = " ".join(
-            str(e.get(k) or "")
-            for k in ("cmd", "mcp_tool", "tool", "args")
-        )
+        # The head of the argument record (searched_head): what was
+        # searched is read from every word of it.
+        head = searched_head(e)
+        blob = " ".join(str(head.get(k) or "") for k in ("cmd", "mcp_tool", "tool", "args"))
         if blob.strip():
             # What the call printed says which event-log layout the media
             # has; what it ran says what was searched.

@@ -7,6 +7,8 @@ time window. Synthetic GateContexts exercise the real gate logic.
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from tools._gates import GateContext
 from tools._gates import negative_completeness as nc
 
@@ -90,6 +92,54 @@ class TestNegativeCompletenessManifest:
     def test_non_unconfirmed_tier_not_gated(self):
         assert nc.check(_ctx("No RDP logon for user01", [("EvtxECmd -f Security.evtx", None)],
                              tier="LIKELY")) is None
+
+
+_LOGON_PAD = ("The workstation CORP-WS01 was examined for the account jane.doe across the period of "
+              "interest; the user profile, the registry hives and the browser history were reviewed. ") * 3
+_LOGON_CLAIM = ("No RDP (logon type 10) and no external network logon appear for jane.doe on CORP-WS01. "
+                + _LOGON_PAD + "Security.evtx and Microsoft-Windows-TerminalServices-LocalSessionManager"
+                "%4Operational.evtx hold none.")
+_PERSISTENCE_CLAIM = ("No persistence mechanism was found on CORP-WS01: services, scheduled tasks, Startup "
+                      "and WMI show nothing.")
+
+
+def _refused_finding(description):
+    from core.execution_log import args_record
+    return {"type": "tool_call", "call_id": 7, "cmd": "<py>:misc_record_finding", "success": False,
+            "failure_class": "gate_refusal",
+            "args": args_record({"confidence": "UNCONFIRMED", "description": description})}
+
+
+def _search_naming_the_sources():
+    from core.execution_log import args_record
+    return {"type": "tool_call", "call_id": 8, "cmd": "<py>:search_grep", "success": True,
+            "args": args_record({"path": "evidence/CORP-WS01/" + "b" * 380 + "/notes.txt",
+                                 "pattern": "services|scheduled task|startup|wmi"})}
+
+
+class TestTheArgumentRecordIsReadToItsHead:
+    """The gate takes a call's arguments as what it searched, every word of
+    them, the analyst's own included. Past the head of the record
+    (core.execution_log.SEARCHED_ARGS_CHARS) a refused finding's own
+    description or a search's pattern satisfies no source."""
+
+    @pytest.mark.parametrize("claim, entries, named", [
+        (_LOGON_CLAIM, lambda: [_refused_finding(_LOGON_CLAIM)], "Security.evtx"),
+        (_PERSISTENCE_CLAIM, lambda: [{"type": "tool_call", "cmd": "recmd -f SOFTWARE --bn run", "success": True},
+                                      _search_naming_the_sources()], "services"),
+    ], ids=["refused_finding_retried_verbatim", "search_pattern_names_the_sources"])
+    def test_words_past_the_head_satisfy_no_source(self, claim, entries, named):
+        from core.execution_log import SEARCHED_ARGS_CHARS
+        calls = entries()
+        assert calls[-1]["args"].find(named) > SEARCHED_ARGS_CHARS
+        first = nc.check(_ctx(claim))
+        retry = nc.check(GateContext(
+            description=claim, confidence="Unconfirmed", tier="UNCONFIRMED", source="test", linked_call_id=0,
+            tested_hypothesis_id="", log=MagicMock(**{"case_dir.return_value": None}),
+            idx=SimpleNamespace(by_call_id={}, by_type={"tool_call": calls}), window=[], input_call_ids=[],
+            supporting_evidence=""))
+        assert first is not None and first["gate"] == "negative_completeness"
+        assert retry is not None and retry["gate"] == "negative_completeness"
 
 
 class TestNegativeCompletenessCoverage:

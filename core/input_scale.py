@@ -13,7 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from core.envfile import env_int
-from core.paths import INPUT_PATH_PARAM_NAMES
+from core.paths import path_args
+
+# The per-file inputs of the bulk parsers, the inputs this budget counts. A
+# folder hunt (chainsaw's evtx_dir) and a tool's rules folder are no bulk
+# input; tests/core/test_input_path_registry.py keeps these evidence names.
+BULK_INPUT_PARAM_NAMES = (
+    "file_path", "file1", "file2", "directory", "path", "image_path", "evtx_path", "hive_path",
+    "evidence_path", "input_path", "target_path",
+)
 
 MAX_DIR_FILES = env_int("ATLAS_INPUT_MAX_DIR_FILES", 1)
 MAX_FILE_BYTES = env_int("ATLAS_INPUT_MAX_FILE_BYTES", 64 * 1024 * 1024)
@@ -124,13 +132,26 @@ def _has_narrowing(args: dict) -> bool:
     return False
 
 
-def _input_paths(args: dict) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    for key in INPUT_PATH_PARAM_NAMES:
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            out.append((key, os.path.expanduser(val.strip())))
-    return out
+def writes_to_disk(tool_name: str, args: dict | None) -> bool:
+    """Whether a call's output goes to a file rather than into the
+    conversation: its arguments name an output (core.paths.output_paths), or
+    the tool's registration declares ``writes_output`` (its output folder
+    defaults to the case's own). Such a parse adds no text per input file to
+    the context; its result is the artifact summary."""
+    from core.paths import output_paths
+    if output_paths(dict(args or {})):
+        return True
+    try:
+        from tools.tool_capabilities import tool_declares
+        return tool_declares(tool_name, "writes_output")
+    except Exception:  # noqa: BLE001 - no registry: the call's own arguments decide
+        return False
+
+
+def _input_paths(tool_name: str, args: dict) -> list[tuple[str, str]]:
+    """The bulk inputs a call names; none of a live tool (its paths are the
+    endpoint's, core.paths.remote_paths)."""
+    return [(k, os.path.expanduser(v)) for k, v in path_args(tool_name, args, BULK_INPUT_PARAM_NAMES)]
 
 
 def _dir_children(path: str, exts: set[str] | None = None) -> list[Path]:
@@ -297,6 +318,10 @@ def should_force_artifact_only(
     """
     if not is_bulk_parse_tool(tool_name):
         return False
+    # A folder parsed to disk: its result is compacted as a large file's is,
+    # filtered or not (the per-file text never enters the context).
+    if any(os.path.isdir(p) for _k, p in _input_paths(tool_name, args)) and writes_to_disk(tool_name, args):
+        return True
     try:
         from core.llm_check import session_limits
         lim = session_limits()
@@ -308,7 +333,7 @@ def should_force_artifact_only(
         return False
     tool_budget = (
         available_tool_tokens if available_tool_tokens is not None else 8_000)
-    for _key, path in _input_paths(args):
+    for _key, path in _input_paths(tool_name, args):
         if not path or not os.path.exists(path) or os.path.isdir(path):
             continue
         try:
@@ -356,8 +381,10 @@ def check(
     """Return a refusal dict if the call is over scale/budget, else None.
 
     Large **single files** without filters are not refused — they run
-    disk-first (see ``should_force_artifact_only``). Multi-file directories and
-    over-budget directory aggregates still refuse with a shard plan.
+    disk-first (see ``should_force_artifact_only``), and so does a directory
+    parse written to disk (writes_to_disk). A multi-file directory whose
+    output would enter the conversation, and an over-budget aggregate of
+    one, still refuse with a shard plan.
     """
     if not is_bulk_parse_tool(tool_name):
         return None
@@ -368,12 +395,20 @@ def check(
         available_tool_tokens if available_tool_tokens is not None else 8_000)
     focus = _focus_text_from_case(case_dir)
     narrowing = _has_narrowing(args)
+    to_disk = None
 
-    for key, path in _input_paths(args):
+    for key, path in _input_paths(tool_name, args):
         if not path or not os.path.exists(path):
             continue
 
         if os.path.isdir(path):
+            # The file count stands for context only when each file's output
+            # enters the conversation; a parse written to disk runs whole and
+            # its result is compacted (should_force_artifact_only).
+            if to_disk is None:
+                to_disk = writes_to_disk(tool_name, args)
+            if to_disk:
+                continue
             kids = (_dir_children(path, _EVTX_EXT)
                     or _dir_children(path, _BULK_EXTS))
             if not kids:

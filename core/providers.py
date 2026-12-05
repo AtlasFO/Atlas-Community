@@ -171,7 +171,8 @@ class Provider:
 
 # Every variable a provider instance has, by suffix: what a removal deletes
 # (dashboard/config_llm.py delete_provider) and what doctor calls an orphan.
-INSTANCE_SUFFIXES = ("BASE_URL", "MODEL", "THINKING", "API", "API_KEY", "PRESET", "AUTH_HEADER", "AUTH_PREFIX")
+INSTANCE_SUFFIXES = ("BASE_URL", "MODEL", "THINKING", "API", "API_KEY", "PRESET", "AUTH_HEADER", "AUTH_PREFIX",
+                     "KEEP_WARM")
 
 
 def var(name: str, suffix: str) -> str:

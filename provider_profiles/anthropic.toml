@@ -52,6 +52,11 @@ temperature = false                  # current models refuse a non-default tempe
 # cache_read_input_tokens, on every model the API serves (the rate-limits page: Claude
 # Haiku 3.5, the exception, is retired except on Google Cloud).
 rate_limit_counts_cache_reads = false
+# A prompt-cache entry lives 5 minutes from its last read or write (the default
+# ephemeral entry; the prompt-caching page). The analyst's conversation pings its
+# own cached prefix before the entry ends when its next request is late, so a
+# slow turn reads the prefix instead of writing it again (agent/llm.py keep-warm).
+cache_lifetime_seconds = 300
 # The Messages API states no limit on how many tools a request may carry (its
 # documented limits are 10,000 deferred tools and 4 MB of rendered tool text).
 # Above Atlas's common 128 the window bounds the list, one schema per 2,000

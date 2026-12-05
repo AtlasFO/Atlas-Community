@@ -2,7 +2,8 @@
 (core.coverage_ledger._opc_part, _package_structure): a FIFO or a link named
 like a package part gives nothing and never blocks, also when the file is
 swapped between the check and the open, and a file reached through a link
-out of the unit is never read. Invented parts only."""
+out of the unit is never read, also when the link is a folder on the way to
+the part. Invented parts only."""
 from __future__ import annotations
 
 import os
@@ -11,7 +12,7 @@ import threading
 import pytest
 
 from core import coverage_ledger as cl
-from tests.core.test_package_structure import RELS_NS, TYPES_NS, _rels, _types
+from tests.core.test_package_structure import ODT, RELS_NS, TYPES_NS, _manifest, _rels, _types
 
 STREAM = "[Content_Types].xml"
 
@@ -109,10 +110,32 @@ def test_a_file_reached_through_a_link_out_of_the_unit_is_never_read(tmp_path, m
         (root / STREAM).write_text(_types(), encoding="utf-8")
         (root / "_rels" / ".rels").write_text(_rels(("officeDocument", "word/document.xml", False)), encoding="utf-8")
     inside = [str(unit / STREAM), str(unit / "_rels" / ".rels")]
-    assert cl._package_structure(str(unit), inside) == set(inside)  # the unit's own package
+    assert set(cl._package_structure(str(unit), inside)) == set(inside)  # the unit's own package
     read: list[str] = []
     real = cl._opc_part
     monkeypatch.setattr(cl, "_opc_part", lambda p, *a: read.append(p) or real(p, *a))
     # the extracted outputs give each file resolved: a link to elsewhere arrives as its target
-    assert cl._package_structure(str(unit), [str(outside / STREAM), str(outside / "_rels" / ".rels")]) == set()
+    assert cl._package_structure(str(unit), [str(outside / STREAM), str(outside / "_rels" / ".rels")]) == {}
     assert not any(p.startswith(str(outside)) for p in read)
+
+
+def test_a_manifest_below_a_linked_folder_is_no_declaration(tmp_path, monkeypatch):
+    # An open refuses a link only as a path's last component, and an ODF
+    # manifest sits one folder below its package root: META-INF as a link to
+    # a folder out of the unit would be read through. The walk enters no
+    # linked folder, and only a manifest it found is a declaration.
+    outside = tmp_path / "elsewhere"
+    for d in (tmp_path / "unit" / "doc" / "META-INF", tmp_path / "unit" / "linked", outside):
+        d.mkdir(parents=True)
+    for d in (tmp_path / "unit" / "doc" / "META-INF", outside):
+        (d / "manifest.xml").write_text(_manifest(), encoding="utf-8")
+    for d in (tmp_path / "unit" / "doc", tmp_path / "unit" / "linked"):
+        (d / "mimetype").write_text(ODT, encoding="ascii")
+    (tmp_path / "unit" / "linked" / "META-INF").symlink_to(outside, target_is_directory=True)
+    unit, files = cl._derived_files(tmp_path, {"path": "unit"})      # the files as the extracted outputs give them
+    opened = _opens(monkeypatch)
+    # the unit's own package is wiring; the mimetype beside the link stays content
+    assert set(cl._package_structure(unit, files)) == {os.path.join(unit, "doc", "mimetype"),
+                                                       os.path.join(unit, "doc", "META-INF", "manifest.xml")}
+    assert opened and not any(p.startswith((os.path.realpath(outside), os.path.join(unit, "linked", "META-INF")))
+                              for p in opened)

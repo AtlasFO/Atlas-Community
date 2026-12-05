@@ -40,7 +40,8 @@ def tool(name: str | None = None, description: str | None = None) -> Callable:
 # docs/addons.md — that is the whole extension contract.
 AFTER_TOOL_CALL = "after_tool_call"
 REPORT_FINALIZED = "report_finalized"
-EVENTS = frozenset({AFTER_TOOL_CALL, REPORT_FINALIZED})
+REPORT_ASSEMBLING = "report_assembling"
+EVENTS = frozenset({AFTER_TOOL_CALL, REPORT_FINALIZED, REPORT_ASSEMBLING})
 
 
 def hook(event: str = AFTER_TOOL_CALL) -> Callable:
@@ -54,6 +55,12 @@ def hook(event: str = AFTER_TOOL_CALL) -> Callable:
     final report has been written, whichever writer produced it. Return a
     dict describing what the addon produced (it reaches the caller and the
     run's record); raising is caught and reported as a failed hook.
+
+    ``report_assembling`` — ``method(case_dir: str)`` before core resolves
+    the evidence of a report's findings (the readiness check, the assembly
+    and each section's projection all come through that one resolution, so
+    it fires several times per report: a hook does its work once per state
+    of its inputs). For an addon that keeps a store the report reads.
 
     An unknown event name is refused at decoration time rather than silently
     never firing.
@@ -120,8 +127,8 @@ class Addon:
         hook_methods = _bound_marked(self, "_atlas_hook")
 
         if tool_methods:
-            from fastmcp import FastMCP
-            sub = FastMCP(self.name)
+            from core.tool_server import ToolServer
+            sub = ToolServer(self.name)
             for bound in tool_methods:
                 meta = bound.method._atlas_tool
                 sub.tool(name=meta["name"], description=meta["description"])(
@@ -149,23 +156,40 @@ def _build_hook_middleware(addon_name: str, hooks: list[_Bound]):
     """
     from fastmcp.server.middleware import Middleware
 
+    from core.report_exit import addon_writes_followed
+
     class _HookMiddleware(Middleware):
         async def on_call_tool(self, context, call_next):
             result = await call_next(context)
             tool_name = context.message.name
             args = dict(context.message.arguments or {})
-            for bound in hooks:
-                try:
-                    bound.method(tool_name, args, result)
-                except Exception as exc:  # noqa: BLE001 — fail-open, always
-                    print(
-                        f"[Atlas WARN] addon {addon_name!r} hook "
-                        f"{bound.name!r} failed on {tool_name!r}: {exc!r}",
-                        file=sys.stderr,
-                    )
+            # After the tool, around the hooks alone: what a hook writes
+            # into a report core stamped is followed in the stamp
+            # (dispatch_event does the same for the other events); what the
+            # tool itself wrote is not taken for an addon's.
+            with addon_writes_followed(_active_case_dir()):
+                for bound in hooks:
+                    try:
+                        bound.method(tool_name, args, result)
+                    except Exception as exc:  # noqa: BLE001 — fail-open, always
+                        print(
+                            f"[Atlas WARN] addon {addon_name!r} hook "
+                            f"{bound.name!r} failed on {tool_name!r}: {exc!r}",
+                            file=sys.stderr,
+                        )
             return result
 
     return _HookMiddleware()
+
+
+def _active_case_dir() -> str | None:
+    """The case the process works on (the trace's), None when there is
+    none: a tool call carries no case of its own."""
+    try:
+        from core.execution_log import log
+        return log.case_dir()
+    except Exception:  # noqa: BLE001 - no case: nothing is followed
+        return None
 
 
 def hooks_for(instance: Any, event: str) -> list[_Bound]:

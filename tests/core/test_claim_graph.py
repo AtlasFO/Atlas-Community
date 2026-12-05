@@ -166,6 +166,10 @@ class TestWhichMachineAClaimIsAbout:
         assert same_host("PROD-SQL-02", "sql-02")
         assert same_host("dc01.corp.example", "DC01")
 
+    def test_a_word_two_labels_share_is_not_the_same_machine(self):
+        from core.claim_graph import same_host
+        assert not same_host("ACME-SERVER", "CORP-SERVER")
+
     def test_a_fragment_too_short_to_identify_is_not(self):
         from core.claim_graph import same_host
         assert not same_host("dc", "prod-dc")

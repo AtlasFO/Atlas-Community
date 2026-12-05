@@ -344,9 +344,12 @@ function timeHtml(rows, conflicts) {
   const timed = rows.filter(n => momentOf(n))
     .sort((x, y) => momentOf(x).localeCompare(momentOf(y)) || String(x.id).localeCompare(String(y.id)));
   const untimed = rows.length - timed.length;
-  const foot = untimed ? `<div class="time-foot">${esc(t('claims.time.noMoment', { n: untimed }))}</div>` : '';
+  // The Time layout's keyed words carry the UI language inside this
+  // English page.
+  const lang = AtlasShell.lang();
+  const foot = untimed ? `<div class="time-foot" lang="${lang}">${esc(t('claims.time.noMoment', { n: untimed }))}</div>` : '';
   if (!timed.length) {
-    return `<div class="state-empty">${esc(t('claims.time.empty'))}<div class="hint">${esc(t('claims.time.emptyHint'))}</div></div>${foot}`;
+    return `<div class="state-empty" lang="${lang}">${esc(t('claims.time.empty'))}<div class="hint">${esc(t('claims.time.emptyHint'))}</div></div>${foot}`;
   }
   const days = new Map();
   for (const n of timed) {
@@ -425,7 +428,7 @@ function toolsHtml(counts, laneKeys, shown, total) {
       <span class="seg">
         <button type="button" class="chip${State.layout === 'board' ? ' on' : ''}" data-layout="board" title="Lanes by host, columns by confidence">Board</button>
         <button type="button" class="chip${State.layout === 'list' ? ' on' : ''}" data-layout="list" title="Every belief and observation as one list">List</button>
-        <button type="button" class="chip${State.layout === 'time' ? ' on' : ''}" data-layout="time" title="${esc(t('claims.time.chipTitle'))}">${esc(t('claims.time.chip'))}</button>
+        <button type="button" class="chip${State.layout === 'time' ? ' on' : ''}" data-layout="time" lang="${AtlasShell.lang()}" title="${esc(t('claims.time.chipTitle'))}">${esc(t('claims.time.chip'))}</button>
       </span>
       ${State.layout === 'list' ? `<select class="chip" id="sort" title="Order of the list">
         <option value="newest"${State.sort === 'newest' ? ' selected' : ''}>Newest first</option>
@@ -509,7 +512,7 @@ function render() {
   const html = `
     <div class="hero">
       <h1 class="page-title">Case Findings</h1>
-      <span class="meta">${esc(cd)} · ${State.layout === 'list' ? 'every belief and observation, in one list' : State.layout === 'time' ? esc(t('claims.time.meta')) : 'what the case holds, by confidence and host'}</span>
+      <span class="meta">${esc(cd)} · ${State.layout === 'list' ? 'every belief and observation, in one list' : State.layout === 'time' ? `<span lang="${AtlasShell.lang()}">${esc(t('claims.time.meta'))}</span>` : 'what the case holds, by confidence and host'}</span>
     </div>
     ${bandHtml(counts, hosts)}
     ${toolsHtml(counts, allLaneKeys, visible.length, all.length)}

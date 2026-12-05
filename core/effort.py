@@ -112,6 +112,13 @@ ROLES: tuple[EffortRole, ...] = (
         "text already in hand, so it asks for a low level.",
     ),
     EffortRole(
+        "reason_judge_leave", "ATLAS_EFFORT_JUDGE_LEAVE", "Leave judge",
+        "Reads why the analyst leaves a class unread and says whether the "
+        "reason states what the class's own files hold or rests on something "
+        "else. A judgement about text already in hand, so it asks for a low "
+        "level.",
+    ),
+    EffortRole(
         "reason_audit_findings", "ATLAS_EFFORT_AUDIT_FINDINGS",
         "Finding audit",
         "Reviews the findings recorded so far against the narration around "

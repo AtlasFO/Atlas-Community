@@ -286,6 +286,91 @@ class TestQuotedThingNames:
             out = pag.check(_ctx(desc))
             assert out is not None and out["gate"] == "principal_attribution_grounding", desc
 
+    def test_a_quoted_name_after_by_is_the_actor(self):
+        for quoted in ('"Jane Doe"', "'Jane Doe'", "\u201cJane Doe\u201d"):
+            desc = f"The planning files were uploaded by {quoted} to the bucket."
+            out = nag.check(_ctx(desc))
+            assert out is not None and out["gate"] == "named_actor_attribution_grounding", quoted
+
+    def test_an_owners_folder_names_a_person_not_a_thing(self):
+        """A profile, home or user folder is named after its owner: its
+        quotation is no thing's label, also when a farther thing-noun
+        stands before it."""
+        descs = ['Jane Doe, whose profile folder "Jane Doe" holds the staged archive, uploaded the files.',
+                 'Jane Doe uploaded the file from her profile folder "Jane Doe" to the bucket.',
+                 'The file in the profile folder "Jane Doe" was staged; Jane Doe uploaded it.',
+                 'The user\u2019s folder "Jane Doe" holds the archive that Jane Doe uploaded.',
+                 'Jane Doe uploaded the file from her home directory "Jane Doe" to the bucket.',
+                 'Jane Doe uploaded the file from her profile directory "Jane Doe" to the bucket.']
+        descs += [f'The user whose {owner} folder "Jane Doe" holds the archive uploaded it.'
+                  for owner in ("profile", "home", "user", "user's")]
+        for desc in descs:
+            out = nag.check(_ctx(desc))
+            assert out is not None and out["gate"] == "named_actor_attribution_grounding", desc
+        out = pag.check(_ctx('The account svc_backup of the profile folder "Jane Doe" is operated by Jane Doe.'))
+        assert out is not None and out["gate"] == "principal_attribution_grounding"
+
+    def test_a_things_quoted_name_stays_a_label(self):
+        """The noun nearest a quotation governs it: a task, a job or a file
+        inside an owner's folder keeps its label."""
+        for desc in ('The task "Daily Upload" uploaded the archive daily.',
+                     'The share "Finance Reports" held reports that were copied.',
+                     'The folder "Project Falcon" was copied; project files were uploaded later.',
+                     'The document "Jane Doe Resume" was copied; Jane reviewed it.',
+                     'The user setting "Auto Upload" uploaded the files.',
+                     'The directory "Project Falcon" was copied to the share.',
+                     'The home folder holds the task "Daily Upload", which uploaded the archive.',
+                     "The profile folder's sync job \"Blue Harbor\" uploaded the planning files to the bucket.",
+                     'The user folder with the file "Finance Reports" was copied to the share.'):
+            assert nag.check(_ctx(desc)) is None, desc
+        for desc in ('The account svc_backup is used by the job "Blue Harbor"; Blue Harbor is the backup tool.',
+                     "The account svc_backup of the profile folder's job \"Blue Harbor\" is operated by "
+                     "Blue Harbor."):
+            assert pag.check(_ctx(desc)) is None, desc
+
+    def test_a_quoted_profile_path_names_its_owner(self):
+        """A quoted path's segment under a profile root is its owner's
+        directory, as in the bare path; the rest of the path stays a label."""
+        for desc in ('Jane Doe uploaded the file "C:\\Users\\Jane Doe\\Documents\\Plan.docx" to the bucket.',
+                     "Jane Doe uploaded the file 'C:\\Users\\Jane Doe\\Documents\\Plan.docx' to the bucket.",
+                     'Jane Doe uploaded the file "/home/Jane Doe/plan.txt" to the bucket.',
+                     'The files in "C:\\Users\\Jane Doe\\Documents" were uploaded by Jane Doe.'):
+            out = nag.check(_ctx(desc))
+            assert out is not None and out["gate"] == "named_actor_attribution_grounding", desc
+        out = pag.check(_ctx('The account svc_backup of the folder "C:\\Users\\Jane Doe" is operated by Jane Doe.'))
+        assert out is not None and out["gate"] == "principal_attribution_grounding"
+        # A file titled with a person's name hides her (the stated ceiling).
+        assert nag.check(_ctx('Jane Doe uploaded the file "C:\\Users\\jdoe\\Documents\\Jane Doe Plan.docx" '
+                              'to the bucket.')) is None
+
+    def test_a_thing_noun_appositive_labels_the_quotation(self):
+        """'by "X", the scheduled task' says X is a thing; an appositive
+        naming a person, a possessive or a role keeps X the actor."""
+        for desc in ('The planning files were uploaded by "Nightly Sync", the scheduled task that runs up.exe.',
+                     'The planning files were uploaded by "Cloud Backup", a scheduled task, to the bucket.',
+                     'The planning files were uploaded by "Daily Upload" (scheduled task).',
+                     'The planning files were uploaded by "Daily Upload" (a scheduled task).',
+                     'The archive was uploaded by "Nightly Sync", the on-demand job.'):
+            assert nag.check(_ctx(desc)) is None, desc
+        assert pag.check(_ctx('The account svc_backup is operated by "Blue Harbor", the backup job.')) is None
+        for desc in ('The planning files were uploaded by "Jane Doe", the file owner.',
+                     'The planning files were uploaded by "Jane Doe", the share\'s owner.',
+                     'The planning files were copied by "Jane Doe", the file server\'s admin, to the share.',
+                     'The planning files were uploaded by "Jane Doe" (job owner).',
+                     'The planning files were uploaded by "Jane Doe" (see the task file).',
+                     'The planning files were uploaded by "Jane Doe", a contractor on the project.',
+                     'The planning files were uploaded by "Jane Doe", the project lead.',
+                     'The planning files were uploaded by "Jane Doe" to the bucket.',
+                     'Jane Doe uploaded the "Jane Doe" folder to the bucket.',
+                     'The archive was uploaded by "Jane Doe", the lead on projects.',
+                     *(f'The archive was uploaded by "Jane Doe" ({tail}).' for tail in (
+                         "from the share", "in the file", "on the share", "see the file", "per the task",
+                         "via the share", "three files", "all files", "both files", "lead on project"))):
+            out = nag.check(_ctx(desc))
+            assert out is not None and out["gate"] == "named_actor_attribution_grounding", desc
+        out = pag.check(_ctx('The account svc_backup is operated by "Jane Doe", the job owner.'))
+        assert out is not None and out["gate"] == "principal_attribution_grounding"
+
 
 # ── the cited call's retained output ─────────────────────────────────────────
 

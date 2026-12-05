@@ -86,8 +86,11 @@ def test_write_projected_degraded_without_beliefs(tmp_path: Path):
     assert r["success"] is True, r
     assert r.get("degraded") is True
     assert r.get("reporting_model") == "investigation-driven-degraded"
-    assert out.is_file()
-    text = out.read_text(encoding="utf-8")
+    # The case report has one name, whatever name the call asked for.
+    written = case / "reports" / "StateTest_investigation_report.md"
+    assert written.is_file() and not out.exists()
+    assert "the case report's name" in r.get("note", "") and "out.md" in r["note"]
+    text = written.read_text(encoding="utf-8")
     assert "Timeline unavailable" in text or "Limitations" in text
     assert r.get("fallback") != "write_final_report"
 
@@ -141,7 +144,7 @@ def test_write_projected_degraded_without_timeline_evidence(tmp_path: Path):
     assert r.get("degraded") is True
     assert r.get("reporting_model") == "investigation-driven-degraded"
     assert (r.get("projection") or {}).get("degraded") is True
-    text = out.read_text(encoding="utf-8")
+    text = (case / "reports" / "StateTest_investigation_report.md").read_text(encoding="utf-8")
     assert "Timeline unavailable" in text
     assert "## Limitations" in text
 
@@ -237,3 +240,29 @@ def test_section_calls_do_not_stale_the_pre_report_check(tmp_path: Path):
                            truncated=False, retries=0, exit_code=0)
     with patch("core.execution_log.log", l):
         assert _pre_report_ready_gate() is None
+
+
+def test_the_case_report_has_one_name_by_the_cases_hosts(tmp_path: Path):
+    """The report tool chooses the case report's name: estate_report.md for
+    a case of several hosts (its evidence folders give them), the case's
+    investigation report for one; a host's report keeps its own path."""
+    from core.evidence_links import sync_evidence_links
+    from core.report_exit import case_report_path
+    one = tmp_path / "one"
+    (one / "evidence" / "CORP-WS01").mkdir(parents=True)
+    (one / "evidence" / "CORP-WS01" / "corp-ws01.mem").write_bytes(b"x")
+    (one / "evidence" / "CORP-WS01" / "corp-ws01.raw").write_bytes(b"x")
+    (one / "CASE.md").write_text("**Case ID** CASE-A\n", encoding="utf-8")
+    sync_evidence_links(one, persist=True)
+    assert case_report_path(one, "estate").name.endswith("_investigation_report.md")
+    two = tmp_path / "two"
+    for h in ("CORP-WS01", "CORP-WS02"):
+        (two / "evidence" / h).mkdir(parents=True)
+        (two / "evidence" / h / "disk.raw").write_bytes(b"x")
+    (two / "CASE.md").write_text("**Case ID** CASE-B\n", encoding="utf-8")
+    sync_evidence_links(two, persist=True)
+    assert case_report_path(two).name == "estate_report.md"
+    bare = tmp_path / "bare"
+    (bare / "evidence").mkdir(parents=True)
+    assert case_report_path(bare, "estate").name == "estate_report.md"
+    assert case_report_path(bare, "case").name.endswith("_investigation_report.md")

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from agent.llm import ChatResponse, ToolCall
 from agent.loop import Agent
 from core import frontier_queue as Q
@@ -60,6 +62,7 @@ def test_a_resume_in_the_other_mode_is_refused(tmp_path, monkeypatch):
     out = a.run("sys", "user")
     assert "run in conversation mode; a resume in frontier mode is refused" in out
     assert a.stats["stopped_reason"] == "loop_mode_refused"
+    assert a.stats["error"] == out, "the record says which refusal it was"
     monkeypatch.setenv("ATLAS_LOOP", "conversation")
     assert a._loop_mode_refusal("conversation") == ""
 
@@ -109,6 +112,18 @@ def test_a_state_already_synthesised_is_not_synthesised_again(tmp_path, monkeypa
     made = [fr._synthesis(state) is not None for _ in range(5)]
     assert made == [True, True, False, False, True] and Q.load_state(case)["synthesised"] == ["A", "B", "C"]
     assert len([i for i in log.work_items() if i["origin"] == "synthesis"]) == 3
+
+
+@pytest.mark.parametrize("brief, name", [("**System owner:** victim\n", "incident map"), ("", "case map")])
+def test_the_synthesis_item_names_the_map_in_the_briefs_frame(tmp_path, monkeypatch, brief, name):
+    from agent.frontier import FrontierRun
+    case = _case(tmp_path)
+    (case / "CASE.md").write_text(f"# CASE-A\n\n{brief}", encoding="utf-8")
+    _trace(case, monkeypatch)
+    fr = FrontierRun(Agent(_Client([]), _Box(), case_dir=case, quiet=True))
+    fr.m = type("M", (), {"fingerprint": lambda self: "A"})()
+    item = fr._synthesis({"mode": "frontier"})
+    assert item["why"] == f"read the whole {name}: what cannot both hold, and the reads that would close a gap"
 
 
 def test_a_not_ready_gate_turns_its_issues_into_one_item_and_stops_on_a_repeat(tmp_path, monkeypatch):
@@ -221,14 +236,19 @@ def test_the_brief_item_labels_what_the_brief_states_and_a_finding_against_it_co
 
 
 
+@pytest.mark.parametrize("owner, own", [("**System owner:** victim\n\n", "the organisation's"),
+                                        ("", "the owner's")])
 def test_a_brief_conflict_never_asks_to_supersede_evidence_and_a_changed_brief_drops_its_old_labels(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, owner, own):
+    """The note's rule in the words of the brief's frame: a brief that names
+    the owner as the victim speaks of the organisation, a brief that names
+    no owner of the owner."""
     from agent.frontier import FrontierRun
     from core import incident_map as IM
     case = _wide(_case(tmp_path))
     _trace(case, monkeypatch)
     (case / "CASE.md").write_text(
-        "# CASE-A\n\n## Context\njane.doe is the administrators' account.\n"
+        f"# CASE-A\n\n{owner}## Context\njane.doe is the administrators' account.\n"
         "The responders deployed fieldagent.exe on every host.\n", encoding="utf-8")
     client = _Client([_submit(1, "submit_brief", {"entities": [
         {"kind": "account", "value": "jane.doe", "side": "benign", "sentence": "jane.doe is the administrators' account."},
@@ -252,19 +272,23 @@ def test_a_brief_conflict_never_asks_to_supersede_evidence_and_a_changed_brief_d
         note = fr.m.note_text(c)
         assert "the user's own statement" in note and "never supersede a label the evidence holds" in note
     # One rule in the note and the item text: an account the attacker used is labelled attacker from its first
-    # attacker action, and its earlier activity stays the organisation's.
+    # attacker action, and its earlier activity stays its owner's (the organisation's where the brief names a
+    # victim).
     notes = {c["fields"]["ref"]: fr.m.note_text(c) for c in conflicts}
     with fr.m._read() as con:
         kinds = {r: con.execute("SELECT kind FROM entities WHERE eid = ?", (int(r[2:]),)).fetchone()["kind"]
                  for r in notes}
     (account,) = [n for r, n in notes.items() if kinds[r] == "account"]
     (file_,) = [n for r, n in notes.items() if kinds[r] == "file"]
+    assert f"An account or host the brief names as {own} that the attacker used" in account
     assert "attacker_from at the attacker's first action" in account
-    assert "earlier activity stays the organisation's" in account
+    assert f"earlier activity stays {own}" in account
     # a file gets file advice: the evidence's label where the attacker used it, no attacker_from
+    assert f"A file or address the brief names as {own} that the attacker used" in file_
     assert "keeps the evidence's label where the attacker used it" in file_ and "attacker_from" not in file_
+    assert ("organisation" in account + file_) == bool(owner)
     (case / "CASE.md").write_text(
-        "# CASE-A\n\n## Context\njane.doe is the administrators' account.\n", encoding="utf-8")
+        f"# CASE-A\n\n{owner}## Context\njane.doe is the administrators' account.\n", encoding="utf-8")
     fr._brief_item(state)                                    # a changed brief no longer states the file
     assert set(fr.m.brief_labels().values()) == {"benign"} and len(fr.m.brief_labels()) == 1
 
@@ -484,10 +508,22 @@ def test_what_ends_an_item_that_pages_a_large_source(monkeypatch):
 def test_every_reading_item_reads_that_the_brief_is_not_evidence_in_the_conflict_notes_terms():
     from core.frontier_prompts import KINDS, system_text
     for kind in [k for k in KINDS if k != "synthesis"]:
-        text = system_text(kind)
+        text = system_text(kind, "incident")
         assert "The brief tells what the user knows; it is not evidence." in text
         assert "attacker_from at the attacker's first action with it" in text
         assert "its earlier activity stays the organisation's" in text
+
+
+@pytest.mark.parametrize("frame", ["neutral", "subject"])
+def test_outside_the_incident_frame_every_reading_item_reads_the_same_rule_in_the_owners_terms(frame):
+    from core.frontier_prompts import KINDS, system_text
+    for kind in [k for k in KINDS if k != "synthesis"]:
+        text = system_text(kind, frame)
+        assert "The brief tells what the user knows; it is not evidence." in text
+        assert "An account or host the brief calls the owner's can still be used by an attacker" in text
+        assert "attacker_from at the attacker's first action with it" in text
+        assert "its earlier activity stays the owner's" in text
+        assert "organisation" not in text and "the intrusion" not in text
 
 
 # -- the line after an empty round -------------------------------------------------------------

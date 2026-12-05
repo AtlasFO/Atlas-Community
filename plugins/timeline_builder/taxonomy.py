@@ -42,6 +42,7 @@ _EVENT_TYPE_MAP: dict[str, tuple[EvidenceClass, str]] = {
     "investigation_finding": (EvidenceClass.FINDING, "claim_graph"),
     "process_execution": (EvidenceClass.EXECUTION, "security_4688"),
     "process_termination": (EvidenceClass.EXECUTION, "security_4689"),
+    "image_loaded": (EvidenceClass.EXECUTION, "sysmon_7"),
     "successful_logon": (EvidenceClass.AUTHENTICATION, "security_4624"),
     "failed_logon": (EvidenceClass.AUTHENTICATION, "security_4625"),
     "network_logon": (EvidenceClass.AUTHENTICATION, "security_4624_network"),
@@ -55,8 +56,13 @@ _EVENT_TYPE_MAP: dict[str, tuple[EvidenceClass, str]] = {
     "file_created": (EvidenceClass.FILE_PRESENCE, "file_create"),
     "executable_created": (EvidenceClass.FILE_PRESENCE, "exe_create"),
     "executable_deleted": (EvidenceClass.FILE_DELETION, "exe_delete"),
+    "file_deleted": (EvidenceClass.FILE_DELETION, "file_delete"),
+    "file_renamed": (EvidenceClass.FILE_MODIFICATION, "file_rename"),
     "network_share_access": (EvidenceClass.NETWORK, "security_5140"),
     "network_connection": (EvidenceClass.NETWORK, "sysmon_3"),
+    "dns_query": (EvidenceClass.NETWORK, "sysmon_22"),
+    "registry_change": (EvidenceClass.OTHER, "sysmon_registry"),
+    "windows_event": (EvidenceClass.OTHER, "windows_event"),
     "scheduled_task_created": (EvidenceClass.PERSISTENCE, "security_4698"),
     "persistence_run_key": (EvidenceClass.PERSISTENCE, "run_key"),
     "persistence_service": (EvidenceClass.PERSISTENCE, "service"),
@@ -117,15 +123,24 @@ _CLASS_KEYWORDS: list[tuple[EvidenceClass, re.Pattern[str]]] = [
         r"4719|1102)\b", re.I)),
 ]
 
-# High-volume types: keep via entity match / asserted class / aggregation,
-# never via "host alone".
+# High-volume types: every type a mapper emits once per logon, process,
+# connection, file change, registry write or log record. Kept through a
+# claim value they hold or through the incident window (curate), never
+# through "host alone", and never corroborative: the two sets are disjoint.
 VOLUME_EVENT_TYPES = frozenset({
     "process_execution",
     "process_termination",
+    "image_loaded",
+    "network_connection",
+    "dns_query",
+    "registry_change",
+    "windows_event",
     "session_activity",
     "file_accessed",
     "file_modified",
     "file_created",
+    "file_deleted",
+    "file_renamed",
     "special_privileges",
     "privilege_escalation",
     "network_share_access",
@@ -150,19 +165,11 @@ CORROBORATIVE_EVENT_TYPES = frozenset({
     "powershell_activity",
     "executable_created",
     "executable_deleted",
-    "network_connection",
 })
 
-# Types that may be summarized (storm aggregation).
-AGGREGATABLE_EVENT_TYPES = frozenset({
-    "failed_logon",
-    "successful_logon",
-    "network_logon",
-    "process_execution",
-    "session_activity",
-    "file_accessed",
-    "network_share_access",
-})
+# "Sysmon ... Event ID 1" as the mapper writes a source (EID-1, "(Event ID
+# 1)") or a path names it (/1): the id itself, never the head of 11 or 13.
+_SYSMON_1_RE = re.compile(r"(?:\beid[ -]?|\bevent id |/)1(?!\d)")
 
 
 def classify_event(
@@ -186,8 +193,7 @@ def classify_event(
         return EvidenceClass.USER_INTERACTION, "userassist"
     if "setupapi" in blob or "usbstor" in blob:
         return EvidenceClass.USB_DEVICE, "usb"
-    if "sysmon" in blob and (
-            "eid 1" in blob or "event id 1" in blob or "/1" in blob):
+    if "sysmon" in blob and _SYSMON_1_RE.search(blob):
         return EvidenceClass.EXECUTION, "sysmon_1"
     if "powershell" in blob or "psreadline" in blob:
         return EvidenceClass.COMMAND_EXECUTION, "powershell"

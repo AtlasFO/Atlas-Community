@@ -36,6 +36,13 @@ _OPEN_TASK_STATUSES = frozenset({
     "open", "in_progress", "partial", "reopened", "blocked_missing_evidence",
 })
 
+# A gate refusal that lists running background jobs under this key was
+# refused for a state that ends with them: the same call, unchanged, is the
+# right one once they have ended. So a repeat of it is not the same refusal
+# met again (agent.loop._note_repeated_refusal) and no tool failure to
+# diagnose (agent.tool_investigate.classify_tool_result).
+WAITS_FOR_JOBS = "waits_for_jobs"
+
 _PATHISH_RE = re.compile(r"[\\/]|^~(?:/|$)")
 _TRACE_CALL_ID_RE = re.compile(r'"(?:_atlas_)?call_id"\s*:\s*"?(\d+)')
 # Atlas's own stamp on a tool result, written after the tool's output: a
@@ -314,12 +321,17 @@ def render_index(memo: CallMemo, *, findings: int | None = None,
     unrec = list(unrecorded or [])
     if unrec:
         lines.append("Indicators seen repeatedly but named by no finding or "
-                     "disposition yet - record each that matters in a finding "
-                     "(one may name several), and rule the rest out in a "
-                     "disposition (misc.record_agent_message with "
-                     "disposition=True, naming the values), not in a finding:")
+                     "ruled out by a disposition yet - record each that matters "
+                     "or whose owner no source shows in a finding (one may name "
+                     "several), and rule the rest out in a disposition "
+                     "(misc.record_agent_message with rules_out listing each "
+                     "value and its side, victim or third_party, citing the "
+                     "calls that showed or searched them), not in a finding:")
+        from core.ioc_pivots import ruling_gap
         for d in unrec:
-            lines.append(f"  {d.get('value')} ({d.get('kind')}, {d.get('calls')} calls)")
+            gap = ruling_gap(d)
+            lines.append(f"  {d.get('value')} ({d.get('kind')}, {d.get('calls')} calls"
+                         + (f"; {gap})" if gap else ")"))
     bulk = list(unrecorded_bulk or [])
     if bulk:
         # Not a request: a population this size is not ruled on one by one,

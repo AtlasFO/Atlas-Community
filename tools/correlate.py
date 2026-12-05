@@ -8,14 +8,14 @@ import json
 import os
 import re
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from tools.mitre import (
     DEFAULT_TECHNIQUES_PATH as DEFAULT_MITRE_PATH,
     load_techniques as _load_mitre_techniques,
 )
 
-mcp = FastMCP("correlate")
+mcp = ToolServer("correlate")
 
 
 def _load_mitre(path: Optional[str] = None) -> dict:

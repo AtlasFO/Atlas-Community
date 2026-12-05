@@ -166,12 +166,21 @@ function renderAutofillPanel(proposal) {
   const rows = proposal.rows || [];
   const unsure = proposal.unsure || [];
   const pk = proposal.prior_knowledge || {};
-  if (!rows.length && !unsure.length && !proposal.investigation_requests_empty && !pk.original) {
-    panel.innerHTML = '<p class="field-hint">CASE.md already covers every evidence file found — nothing to add.</p>';
+  const env = proposal.environment || [];
+  const envInfo = environmentInfoHtml(proposal);
+  // A code block that never closes hides the rows and requests after it
+  // from every parser, so what is offered below may already be in the brief
+  // unread. The one-line message is blanked by the next key; this stays
+  // above the review for as long as the review is open.
+  const fence = proposal.unclosed_fence
+    ? `<p class="autofill-review-banner">${esc(fenceNote(proposal.unclosed_fence))}</p>` : '';
+  if (!rows.length && !unsure.length && !proposal.investigation_requests_empty && !pk.original && !env.length) {
+    panel.innerHTML = fence
+      + '<p class="field-hint">CASE.md already covers every evidence file found — nothing to add.</p>' + envInfo;
     return;
   }
   const needsReviewCount = unsure.filter(u => u.question).length;
-  let html = '';
+  let html = fence;
   if (needsReviewCount) {
     html += `<p class="autofill-review-banner">${needsReviewCount} item${needsReviewCount === 1 ? '' : 's'}
       below ${needsReviewCount === 1 ? 'is' : 'are'} unchecked because the AI asked a question instead of
@@ -203,6 +212,7 @@ function renderAutofillPanel(proposal) {
       Add standard Investigation Request: "${esc(proposal.standard_request)}"</label></p>`;
   }
   if (pk.original) html += priorKnowledgeHtml(pk);
+  html += environmentHtml(env) + envInfo;
   html += `<div class="autofill-actions">
     <button class="btn ok" id="af-apply-btn">Insert into editor</button>
     <button class="btn" id="af-cancel-btn">Cancel</button>
@@ -243,6 +253,44 @@ function priorKnowledgeHtml(pk) {
   return html;
 }
 
+// Environment candidates from the system baseline: each unchecked (a
+// laptop's DHCP network may be a hotel's), in rows of their own (data-env)
+// that the evidence-row loop of applyAutofill never reads.
+function environmentHtml(env) {
+  if (!env.length) return '';
+  let html = `<div class="autofill-block"><h3>Environment</h3>
+    <p class="field-hint">Networks and domains the system baseline shows. Tick the ones that are
+      the owner's; a ticked row goes into the Environment table with its basis as its note.</p>
+    <table><tbody>`;
+  env.forEach((r, i) => {
+    html += `<tr data-env="${i}">
+      <td><input type="checkbox" class="af-env-include"></td>
+      <td>${esc(r.kind)}</td><td>${esc(r.value)}</td><td>${esc(r.basis)}</td></tr>`;
+  });
+  return html + '</tbody></table></div>';
+}
+
+// The baseline line (none read yet) and the brief's Environment rows that
+// bind nothing, each with why.
+function environmentInfoHtml(proposal) {
+  let html = '';
+  if (proposal.environment_note) html += `<p class="field-hint">${esc(proposal.environment_note)}</p>`;
+  (proposal.environment_unread || []).forEach((u) => {
+    html += `<p class="autofill-review-banner">Environment row not read: ${esc(u.row)} (${esc(u.reason)})</p>`;
+  });
+  return html;
+}
+
+function environmentSelection(proposal) {
+  const out = [];
+  document.getElementById('autofill-panel').querySelectorAll('tr[data-env]').forEach((tr) => {
+    if (!tr.querySelector('.af-env-include').checked) return;
+    const r = (proposal.environment || [])[Number(tr.dataset.env)];
+    if (r) out.push({ kind: r.kind, value: r.value, notes: r.basis || '' });
+  });
+  return out;
+}
+
 function priorKnowledgeSelection() {
   const include = document.getElementById('af-pk-include');
   if (!include || !include.checked) return null;
@@ -281,6 +329,7 @@ async function applyAutofill(proposal) {
       case: currentCase, rows: finalRows,
       add_standard_request: addRequest ? addRequest.checked : false,
       prior_knowledge: priorKnowledgeSelection(),
+      environment: environmentSelection(proposal),
       version: proposal.version,
     });
     const ta = document.getElementById('md-editor');
@@ -324,7 +373,7 @@ function render(cd, data, canEdit) {
       : 'This case has no brief (CASE.md) yet.'}</p>
     <div class="md-actions">
       ${canEdit ? `<button class="btn ok" id="md-save-btn" title="Writes the editor content to CASE.md. Shortcut: Ctrl/Cmd+S">Save</button>` : ''}
-      ${canEdit ? `<button class="btn" id="md-autofill-btn" title="Scans evidence/ for files not yet in the Evidence Links table, classifies them automatically where it can, and asks the connected LLM about anything ambiguous. Also asks it to shape 'What you already know' into one bullet per fact, moving any request written there to Investigation Requests, without dropping a fact. Opens a review list below — nothing is written until you apply it here and then click Save.">AI Autofill</button>` : ''}
+      ${canEdit ? `<button class="btn" id="md-autofill-btn" title="Scans evidence/ for files not yet in the Evidence Links table, classifies them automatically where it can, and asks the connected LLM about anything ambiguous. Also asks it to shape 'What you already know' into one bullet per fact, moving any request written there to Investigation Requests, without dropping a fact. Lists the networks and domains the system baseline shows, unchecked, for the Environment table. Opens a review list below — nothing is written until you apply it here and then click Save.">AI Autofill</button>` : ''}
       <span class="md-msg" id="md-msg"></span>
     </div>
     ${canEdit ? '<p class="field-hint" style="margin:-4px 0 10px;">Shortcut: Ctrl/Cmd+S saves from anywhere in the editor.</p>' : ''}

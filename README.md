@@ -196,7 +196,7 @@ Per case: **Overview** (one status band: run state, questions, findings, indicat
 | [Other distributions](docs/other-distros.md) | [Your own YARA rules](docs/yara-rules.md) | [Writing addons](docs/addons.md) |
 | [xmount alongside GIFT's Plaso](docs/xmount-manual-install.md) | [Network share (SMB evidence intake)](docs/network-share.md) | [Bundled datasets](docs/datasets.md) |
 | [Proxmox LXC container](docs/proxmox-lxc.md) | [Multi-user VM](docs/multi-user.md) | [Investigation architecture](docs/architecture-investigation.md) |
-| | | [Case-driven architecture](docs/architecture-case-driven.md) |
+| | [Tools reference](docs/tools.md) | [Case-driven architecture](docs/architecture-case-driven.md) |
 
 ## License
 

@@ -27,6 +27,13 @@ What it does (under the shared fcntl lock so no in-flight write races):
     7. Preserves ~/.cache/atlas/hash_cache.json (evidence-hash memoisation,
        no investigative state)
 
+Refused with nothing changed: a folder that is no case root, a case whose
+run lock another process holds (a live run or another reset; for an
+--output-dir mirror its own lock and that of the case it stands for; a
+folder directly below with a live run), and --purge-outputs while a handling
+stop stands in the case or, for a mirror, in the case it stands for. The
+reset holds the case's run lock, for a mirror both, while it works.
+
 Exit code is 0 on success, 1 on any error (so it's safe to chain in scripts).
 """
 from __future__ import annotations
@@ -154,11 +161,94 @@ def _purge_outputs(case_dir: str, no_backup: bool) -> tuple[str | None, list[str
 
 def reset(case_dir: str, keep_trace: bool = False, no_backup: bool = False,
           purge_outputs: bool = False) -> dict:
-    """Perform the reset. Returns a result dict with what was done."""
+    """Perform the reset. Returns a result dict with what was done.
+
+    A refusal carries ``gate`` and has changed nothing: ``case_root`` (the
+    folder is no case), ``run_lock`` (a run or another reset of the case, of
+    the case a mirror stands for or of a folder directly below is live, or a
+    lock file cannot be opened) and ``handling_stop`` (--purge-outputs while
+    exports/ is quarantined). The case's run lock, for a mirror also the real
+    case's, is held from the check to the last write, so a run started
+    meanwhile ends at its own acquire instead of running over a half-cleared
+    case. A caller that holds a lock itself keeps it."""
     case_dir = os.path.abspath(os.path.expanduser(case_dir))
     if not os.path.isdir(case_dir):
         return {"success": False, "error": f"case_dir not a directory: {case_dir}"}
 
+    from core import handling_stop, run_lock
+    from core.claim_graph import _looks_like_case_root
+
+    def refused(gate: str, error: str) -> dict:
+        return {"success": False, "case_dir": case_dir, "gate": gate, "error": error}
+
+    # Checked before a lock is taken: taking it creates .atlas/, which alone
+    # makes a folder a case root. A parent of several cases that holds none
+    # of the three ends here. One that carries .atlas/, which any lock taken
+    # on it leaves behind, passes, and the check of the folders below covers
+    # it.
+    if not _looks_like_case_root(case_dir):
+        return refused("case_root",
+                       f"Refusing to reset: {case_dir} does not look like a case root (a case root "
+                       "holds .atlas/, evidence/ or analysis/). Pass the case folder itself.")
+
+    # The folder's own lock and, for an --output-dir mirror, the real case's
+    # (handling_stop.clear_targets): a run started on the mirror holds the
+    # first, a run of the real case with --output-dir the second. Each is
+    # taken unless this process holds it already.
+    targets = handling_stop.clear_targets(case_dir)
+    fds: list[int] = []
+    try:
+        for target in targets:
+            if run_lock.held_here(target):
+                continue
+            run_lock_file = run_lock.lock_file(target)
+            whose = str(target) if target is targets[0] else f"{target} (the case this output folder mirrors)"
+            try:
+                fds.append(run_lock.acquire(target))
+            except run_lock.RunLockedError:
+                return refused("run_lock",
+                               f"Refusing to reset: another process holds the run lock {run_lock_file}, so a "
+                               f"run or another reset of {whose} is in progress: stop that run or wait for it "
+                               "to end, then reset again.")
+            except OSError as e:
+                return refused("run_lock",
+                               f"Refusing to reset: the run lock {run_lock_file} cannot be opened ({e}), so a "
+                               f"live run of {whose} cannot be ruled out. Make that file writable for this "
+                               "user, then reset again.")
+        # The unmount reaches every folder under this one, whose runs hold
+        # locks of their own. Limit: a probe of the folders directly below,
+        # not a held lock, so a run that starts there after this line, and a
+        # case nested deeper, are not seen.
+        below = run_lock.held_below(case_dir)
+        if below is not None:
+            return refused("run_lock",
+                           f"Refusing to reset: another process holds the run lock {run_lock.lock_file(below)}, "
+                           f"so a run of {below}, a case folder under {case_dir}, is in progress, and the reset "
+                           f"unmounts everything under {case_dir}: stop that run or wait for it to end, then "
+                           "reset again.")
+        # Read under the locks: a run asserts a stop while it holds its lock,
+        # so none can appear between this check and the purge. A stop of the
+        # real case counts for its mirror: it is never copied into the mirror.
+        found = handling_stop.standing_stop(case_dir) if purge_outputs else None
+        if found:
+            folder, stop = found
+            stop_file = folder / handling_stop.STOP_FILE
+            where = (f"{stop_file}" if folder == targets[0] else
+                     f"{stop_file}, in the case this output folder mirrors, whose evidence these exports came from")
+            return refused("handling_stop",
+                           f"Refusing to purge outputs: a handling stop for {stop.get('class')} material "
+                           f"stands since {stop.get('asserted_at')} ({where}), and exports/ is quarantined for "
+                           "the human examiner. A reset without --purge-outputs still runs; the purge runs "
+                           f"once the examiner has lifted the stop by removing {stop_file}.")
+        return _reset_locked(case_dir, keep_trace, no_backup, purge_outputs)
+    finally:
+        for fd in fds:
+            run_lock.release(fd)
+
+
+def _reset_locked(case_dir: str, keep_trace: bool, no_backup: bool, purge_outputs: bool) -> dict:
+    """The reset itself, from the unmount to the counters. The caller holds
+    the case's run lock."""
     # Never move/rmtree a case tree with a live forensic mount under it (same
     # hazard as clear_case_run): unmount innermost-first, refuse if any survive.
     from core import mounts

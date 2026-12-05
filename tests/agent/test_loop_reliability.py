@@ -5,6 +5,8 @@ above them bounds the run. agent.llm enforces a per-turn time budget
 (LLMDeadlineError) and agent.loop backs it with an optional wall clock that
 reuses the graceful wrap-up path instead of hard-killing the run.
 """
+import json
+
 import httpx
 import pytest
 
@@ -796,6 +798,110 @@ class TestRunLoopPseudoToolRecovery:
         fired = [e["turn"] for e in events
                  if e.get("event") == "tool_failure_investigate"]
         assert fired == [2], fired
+
+    @staticmethod
+    def _batches(monkeypatch, *batches, case_dir=None):
+        """Run one turn per batch of (tool, file_path, result), then finish;
+        the turns the failure latch fired on, and the agent."""
+        monkeypatch.setenv("ATLAS_INPROCESS_DEADLINE", "0")   # the target rule needs no flag
+        events, results = [], {}
+        script = []
+        for t, batch in enumerate(batches):
+            calls = []
+            for i, (tool, path, result, *more) in enumerate(batch):
+                results[f"c{t}-{i}"] = result
+                calls.append(ToolCall(id=f"c{t}-{i}", name=tool, arguments={"file_path": path, **dict(*more)}))
+            script.append(ChatResponse(content="", tool_calls=calls))
+        script.append(_finish_response())
+
+        class _Batches(_DoneAgent):
+            def _run_tool(self, tc):
+                return results[tc.id]
+
+            def _log(self, record):
+                events.append(record)
+        monkeypatch.setattr(loop_mod, "MAX_WALL_SECONDS", 0.0)
+        monkeypatch.setattr(loop_mod, "MAX_TURNS", 0)
+        monkeypatch.setattr(loop_mod, "BLOCKER_EXTENSION_TURNS", 0)
+        monkeypatch.setattr(loop_mod, "BLOCKER_EXTENSION_MAX", 0)
+        agent = _Batches(_ScriptedClient(script), _StubToolbox(), case_dir=case_dir, quiet=True)
+        agent.run("sys", "user")
+        agent.latch_events = [e for e in events if e.get("event") == "tool_failure_investigate"]
+        return [e["turn"] for e in agent.latch_events], agent
+
+    _X = "evidence/logs/Security.evtx"
+    _AUTO = "[namespace auto-loaded]\n"      # the loop's note before a namespace's first result
+    _FAIL = "ERROR: parse failed: unexpected chunk header"
+    _OK = '{"success": true, "rows": 3}'
+
+    def test_an_absent_handle_is_no_failure_and_does_not_hold_the_finish(self, monkeypatch):
+        absent = ("ERROR: 'C/Windows/x.evtx' is not in the contents of evidence/disk/corp-ws01.raw. "
+                  "Near: C/Windows/y.evtx")
+        fired, agent = self._batches(monkeypatch, [("ez_evtxecmd", "CORP-WS01::C/Windows/x.evtx", absent)])
+        assert fired == [] and agent.stats["stopped_reason"] == "finished"
+
+    def test_a_failure_is_settled_by_another_readers_clean_read_of_its_input(self, monkeypatch):
+        fired, _ = self._batches(monkeypatch, [("ez_evtxecmd", self._X, self._FAIL)],
+                                 [("evtx_parse", self._X, self._OK)],
+                                 [("evtx_parse", "evidence/logs/System.evtx", self._OK)])
+        assert fired == [2], fired
+        # a listing of the file is no read of it
+        fired, _ = self._batches(monkeypatch, [("ez_evtxecmd", self._X, self._FAIL)],
+                                 [("misc_list_files", self._X, self._OK)])
+        assert fired[:2] == [2, 3], fired                     # the finish is refused for it too
+
+    def test_a_clean_read_after_the_failure_in_its_batch_settles_it_and_one_before_does_not(self, monkeypatch):
+        fired, _ = self._batches(monkeypatch, [("ez_evtxecmd", self._X, self._FAIL), ("evtx_parse", self._X, self._OK)],
+                                 [("evtx_parse", "evidence/logs/System.evtx", self._OK)])
+        assert fired == [], fired
+        fired, _ = self._batches(monkeypatch, [("ez_evtxecmd", self._X, self._OK),
+                                               ("ez_evtxecmd", self._X, self._FAIL, {"pattern": "chunk"})],
+                                 [("misc_list_files", self._X, self._OK)])
+        assert fired[:2] == [2, 3], fired
+
+    def test_an_absent_handle_leaves_the_images_access_stage(self, monkeypatch, tmp_path):
+        """The absence refusal opens and fails no image: a 7z call on a
+        handle of an image the plan has not opened leaves its stage."""
+        image = tmp_path / "evidence" / "disk" / "corp-ws01.raw"
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"\0" * 512)
+        (tmp_path / ".atlas").mkdir()
+        plan = tmp_path / ".atlas" / "mount_plan.json"
+        plan.write_text(json.dumps({"images": [{"path": str(image), "media_role": "disk",
+                                                "action": "plan_only", "access_stage": "planned"}]}))
+        before = json.loads(plan.read_text())["images"]
+        absent = "ERROR: 'C/x.zip' is not in the contents of evidence/disk/corp-ws01.raw. Near: C/y.zip"
+        for note in ("", self._AUTO):           # also on a namespace's first call
+            fired, _ = self._batches(monkeypatch, [("7z", "/evidence/disk/corp-ws01.raw::C/x.zip", note + absent)],
+                                     case_dir=tmp_path)
+            assert fired == [] and json.loads(plan.read_text())["images"] == before, repr(note)
+
+    def test_a_failure_on_a_namespaces_first_call_is_owed_and_settles_nothing(self, monkeypatch):
+        """The auto-load note before a failed reader's result does not make
+        it a clean read of the input another tool failed on."""
+        fired, agent = self._batches(monkeypatch, [("ez_evtxecmd", self._X, self._FAIL)],
+                                     [("evtx_parse", self._X, self._AUTO + "ERROR: evtx_parse: bad record")])
+        assert fired[:2] == [2, 3], fired
+        owed = agent.latch_events[1]["issues"]
+        assert [(i["tool"], i["inputs"]) for i in owed] == [("evtx_parse", [self._X])], owed
+
+    def test_an_identical_read_the_memo_answers_after_the_failure_settles_it(self, monkeypatch):
+        """A reader that read the input before the failure, called again the
+        same way after it, is answered from the memo and settles the debt."""
+        fired, _ = self._batches(monkeypatch, [("evtx_parse", self._X, self._OK)],
+                                 [("ez_evtxecmd", self._X, self._FAIL)],
+                                 [("evtx_parse", self._X, self._OK)])
+        assert fired == [3], fired
+
+    def test_an_identical_time_cut_read_the_memo_answers_settles_nothing(self, monkeypatch):
+        """A read cut by a time bound (success not false, so memoised) is no
+        clean read when the memo answers its repeat: another tool's failure
+        on the same input stays owed."""
+        cut = '{"success": true, "wall_clock_timed_out": true, "rows": 3}'
+        fired, _ = self._batches(monkeypatch, [("evtx_parse", self._X, cut)],
+                                 [("ez_evtxecmd", self._X, self._FAIL)],
+                                 [("evtx_parse", self._X, cut)])
+        assert fired[:3] == [2, 3, 4], fired
 
     def test_a_text_call_with_a_wide_tool_list_shrinks_the_list_and_retries(self, monkeypatch):
         """No function call arrived although the model wrote one into the
@@ -3194,10 +3300,190 @@ class TestCloseOutHold:
         assert [(e["event"], e["turn"]) for e in events if str(e.get("event", "")).startswith("close_out")] == \
             [("close_out_deferred", 2), ("close_out_deferred", 3), ("close_out_called", 4)]
 
+    _A = ("derived", "analysis/web", "jpg")
+    _B = ("derived", "analysis/web", "exe")
+    _SEQ = ("close_out_deferred", "close_out_held", "close_out_unanswered", "close_out_called",
+            "atlas_finish_coverage_deferred")
+
+    def _after_showing(self, monkeypatch, tmp_path, script, deferral):
+        """Keys {A, B} at the showing and the turn after it, {A} after one
+        answered turn; the model's replies are `script`, then plain calls.
+        Returns the agent, the hold's events and each request's messages."""
+        events = []
+        ab, a = frozenset({self._A, self._B}), frozenset({self._A})
+        agent = self._agent(monkeypatch, tmp_path, events, [ab, ab, a, a], [deferral])
+        ask = ChatResponse(content="", tool_calls=[ToolCall(id="1", name="dair_assess", arguments={})])
+        agent.client.script = list(script) + [ask] * 8
+        sent = []
+        chat = agent.client.chat
+
+        def _chat(messages, tools=None, role=None, **_kw):
+            sent.append([dict(m) for m in messages])
+            return chat(messages, tools=tools, role=role)
+        agent.client.chat = _chat
+        return agent, events, sent
+
+    @staticmethod
+    def _users(request):
+        return [str(m.get("content") or "") for m in request if m.get("role") == "user"]
+
+    @pytest.mark.parametrize("failed, ask_again", [
+        # cut off twice: the identical retry, then the loop's own ask
+        ([ChatResponse(content="", tool_calls=[], finish_reason="length", output_tokens=900)] * 2,
+         loop_mod._CUT_OFF_MSG),
+        ([ChatResponse(content="Next I will call table.table_query on the parsed output.", tool_calls=[])],
+         loop_mod._NO_CALL_MSG),
+        ([ChatResponse(content="", tool_calls=[], output_tokens=0)], loop_mod._EMPTY_REPLY_MSG),
+    ], ids=["cut_off", "narrated", "empty"])
+    def test_a_reply_the_loop_asks_again_for_keeps_the_close_out_waiting(self, monkeypatch, tmp_path,
+                                                                         failed, ask_again):
+        ask = ChatResponse(content="", tool_calls=[ToolCall(id="1", name="dair_assess", arguments={})])
+        agent, events, sent = self._after_showing(monkeypatch, tmp_path, [ask, *failed], "DEFERRAL")
+        agent.run("sys", "user")
+        assert [(e["event"], e["turn"]) for e in events if e.get("event") in self._SEQ] == \
+            [("close_out_deferred", 2), ("close_out_unanswered", 3), ("close_out_held", 4),
+             ("close_out_called", 5)]
+        after = next(r for r in sent if ask_again in self._users(r))
+        users = self._users(after)
+        # the failure's own ask stays the last word; the list still stands once, whole
+        assert users[-1] == ask_again
+        assert sum("DEFERRAL" in u for u in users) == 1
+        assert [e for e in events if e.get("event") == "nudge" and e["kind"] == "close_out_deferred"] == \
+            [{"event": "nudge", "kind": "close_out_deferred", "turn": None}] * 2
+
+    def test_a_list_stubbed_before_the_next_turn_is_shown_again_once(self, monkeypatch, tmp_path):
+        ask = ChatResponse(content="", tool_calls=[ToolCall(id="1", name="dair_assess", arguments={})])
+        agent, events, sent = self._after_showing(
+            monkeypatch, tmp_path, [ask, ChatResponse(content="", tool_calls=[], output_tokens=0)], "DEFERRAL")
+        trim = agent._trim_context
+
+        def _trim_then_stub():
+            trim()
+            if str(agent.messages[-1].get("content") or "") == loop_mod._EMPTY_REPLY_MSG:
+                agent._retire_nudge("close_out_deferred")
+        agent._trim_context = _trim_then_stub
+        agent.run("sys", "user")
+        assert [(e["event"], e["turn"]) for e in events if e.get("event") in self._SEQ] == \
+            [("close_out_deferred", 2), ("close_out_unanswered", 3), ("close_out_held", 4),
+             ("close_out_called", 5)]
+        users = self._users(next(r for r in sent if loop_mod._EMPTY_REPLY_MSG in self._users(r)))
+        assert "DEFERRAL" in users[-1] and sum("DEFERRAL" in u for u in users) == 1
+        assert sum(1 for e in events if e.get("event") == "nudge" and e["kind"] == "close_out_deferred") == 3
+
+    def test_declines_after_the_list_do_not_keep_the_close_out_waiting(self, monkeypatch, tmp_path):
+        ask = ChatResponse(content="", tool_calls=[ToolCall(id="1", name="dair_assess", arguments={})])
+        declined = ChatResponse(content="", finish_reason="refusal", output_tokens=40,
+                                refusal={"category": "other"})
+        agent, events, _ = self._after_showing(monkeypatch, tmp_path, [ask] + [declined] * 3, "DEFERRAL")
+        agent.run("sys", "user")
+        assert [(e["event"], e["turn"]) for e in events if e.get("event") in self._SEQ] == \
+            [("close_out_deferred", 2), ("close_out_called", 3)]
+        assert agent.stats["stopped_reason"] == "closed_out"
+
+    def test_lost_calls_after_the_list_do_not_keep_the_close_out_waiting(self, monkeypatch, tmp_path):
+        from agent.llm import LLMTransportError
+        monkeypatch.setenv("ATLAS_MODEL_CALL_ESCAPE", "0")
+        monkeypatch.setattr(loop_mod, "LOST_TURN_RETRIES", 0)
+        ask = ChatResponse(content="", tool_calls=[ToolCall(id="1", name="dair_assess", arguments={})])
+        agent, events, _ = self._after_showing(
+            monkeypatch, tmp_path, [ask, LLMTransportError("connection reset"), LLMTransportError("connection reset")],
+            "DEFERRAL")
+        agent.run("sys", "user")
+        assert [(e["event"], e["turn"]) for e in events if e.get("event") in self._SEQ] == \
+            [("close_out_deferred", 2), ("close_out_called", 3)]
+        assert agent.stats["stopped_reason"] == "closed_out"
+
+    def test_a_quiet_reply_is_an_answer_and_the_close_out_follows(self, monkeypatch, tmp_path):
+        ask = ChatResponse(content="", tool_calls=[ToolCall(id="1", name="dair_assess", arguments={})])
+        agent, events, _ = self._after_showing(
+            monkeypatch, tmp_path, [ask, ChatResponse(content="Nothing more to add.")], "DEFERRAL")
+        agent.run("sys", "user")
+        assert [(e["event"], e["turn"]) for e in events if e.get("event") in self._SEQ] == \
+            [("close_out_deferred", 2), ("close_out_called", 3)]
+
+    def test_the_finishs_deferral_gets_the_next_reply_before_the_close_out(self, monkeypatch, tmp_path):
+        both = ChatResponse(content="", tool_calls=[ToolCall(id="1", name="dair_assess", arguments={}),
+                                                    ToolCall(id="2", name="atlas_finish", arguments={"summary": "x"})])
+        agent, events, sent = self._after_showing(monkeypatch, tmp_path, [both], "FINISH-DEFERRAL")
+        agent.run("sys", "user")
+        assert [(e["event"], e["turn"]) for e in events if e.get("event") in self._SEQ] == \
+            [("atlas_finish_coverage_deferred", 1), ("close_out_unanswered", 2), ("close_out_called", 3)]
+        # the list reaches the model as the finish's tool result, with no user copy
+        assert [m for m in sent[1] if m.get("role") == "tool" and "FINISH-DEFERRAL" in str(m.get("content"))]
+        assert not [u for u in self._users(sent[1]) if "FINISH-DEFERRAL" in u]
+
     def test_without_the_work_order_or_after_the_clock_the_close_out_never_waits(self, monkeypatch, tmp_path):
         events = []
         agent = self._agent(monkeypatch, tmp_path, events, [frozenset({("item", 7)})], ["deferral"])
+        # the guards come before the wait for an answer
+        agent._close_hold_shown = (0, "x")
         assert agent._close_out_held(3, wall_expired=True) is False
         monkeypatch.setenv("ATLAS_WORK_ORDER", "0")
         assert agent._close_out_held(3, wall_expired=False) is False
         assert events == []
+
+
+class TestARepeatedFixedWindowSlackSearchIsToldThereIsNoRest:
+    """An identical tsk.indxparse call whose earlier result listed slack
+    entries up to a fixed past date is pointed at (or replayed) with the
+    window named and the same no-rest hint the record gate gives: no spill
+    to grep, no narrowing, since no call's output holds the later entries."""
+
+    def test_the_pointer_carries_the_no_rest_hint(self):
+        import json
+        from types import SimpleNamespace
+        agent = Agent.__new__(Agent)
+        res = json.dumps({"success": True, "slack_window_fixed": True, "slack_window_end": "2024-01-01",
+                          "stdout_file": "/case/analysis/tool-output/0007_indxparse.stdout", "stdout": "..."})
+        hit = SimpleNamespace(trace_call_id="", tool="tsk_indxparse", result=res, turn=3)
+        why, spill = agent._pointed_result_incomplete(hit)
+        assert why == ("it listed only slack entries whose timestamps fall up to 2024-01-01; "
+                       "an entry timestamped later is not listed")
+        hint = agent._rest_of_result_hint(hit, spill)
+        assert hint.startswith("No call's output holds slack entries timestamped after 2024-01-01")
+        assert "0007_indxparse.stdout" not in hint and "strings_grep" not in hint
+
+    def test_a_truncated_listing_keeps_the_pointer_to_its_spill(self):
+        """A listing longer than the output limit is cut and spilled too: a
+        repeat of it asks for the unseen entries inside the window, which
+        are on disk, so the pointer and the replay name the spill first and
+        then that nothing holds the entries past the window."""
+        import json
+        from types import SimpleNamespace
+        agent = Agent.__new__(Agent)
+        res = json.dumps({"success": True, "truncated": True, "slack_window_fixed": True,
+                          "slack_window_end": "2024-01-01",
+                          "stdout_file": "/case/analysis/tool-output/0007_indxparse.stdout", "stdout": "..."})
+        hit = SimpleNamespace(trace_call_id="", tool="tsk_indxparse", result=res, turn=3)
+        why, spill = agent._pointed_result_incomplete(hit)
+        assert why == ("it listed only slack entries whose timestamps fall up to 2024-01-01 (an entry "
+                       "timestamped later is not listed), and its output was truncated")
+        hint = agent._rest_of_result_hint(hit, spill)
+        assert hint.startswith("The complete output is on disk at /case/analysis/tool-output/"
+                               "0007_indxparse.stdout: search it with strings.strings_grep")
+        assert "The call's output holds the entries up to 2024-01-01 only." in hint
+        assert hint.index("0007_indxparse.stdout") < hint.index("No call's output holds slack entries "
+                                                                "timestamped after 2024-01-01")
+
+    CUT = ("{\"success\": true, \"stdout\": \"" + "SLACK ENTRY: notes.txt\\n" * 40
+           + "\", \"truncated\": true, \"slack_window_fixed\": true, \"slack_window_end\": \"2024-01-01\", "
+           "\"stdout_file\": \"/case/analysis/tool-output/0007_indxparse.stdout\", \"_atlas_call_id\": 157}")
+
+    @pytest.mark.parametrize("path", [TestAPointerAtACutResultNamesTheCut, TestAReplayOfACutResultNamesTheCut])
+    def test_the_pointer_and_the_replay_of_a_truncated_listing_name_the_spill_and_the_window(
+            self, path, monkeypatch):
+        import json
+        args = {"index_path": "analysis/CORP-WS01-users-I30.bin"}
+        script = [ChatResponse(content="", tool_calls=[
+            ToolCall(id=f"l{i}", name="tsk_indxparse", arguments=dict(args))]) for i in range(2)]
+        script.append(ChatResponse(content="", tool_calls=[
+            ToolCall(id="f", name="atlas_finish", arguments={"summary": "x"})]))
+        agent = _quiet_run(path()._agent(self.CUT), script, monkeypatch)
+        second = path._tool_results(agent)[1]
+        replayed = second.startswith("[replayed from turn")
+        assert replayed is (path is TestAReplayOfACutResultNamesTheCut)
+        text = second.split("]\n", 1)[0] if replayed else json.loads(second)["error"]
+        assert ("up to 2024-01-01 (an entry timestamped later is not listed), and its output was "
+                "truncated") in text
+        assert "The complete output is on disk at /case/analysis/tool-output/0007_indxparse.stdout" in text
+        assert "No call's output holds slack entries timestamped after 2024-01-01" in text

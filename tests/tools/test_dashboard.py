@@ -177,13 +177,13 @@ class TestStandaloneServer:
         assert {"ALPHA", "BETA"} <= ids
         alpha = next(c for c in data["cases"] if c["case_id"] == "ALPHA")
         assert alpha["traces"][0]["path"] == "/alpha-case/analysis/ALPHA_trace.json"
-        assert "tokens" in alpha
-        assert alpha["tokens"]["total_tokens"] == 0
+        assert "tokens" not in alpha        # no page reads it; /api/tokens answers per folder
 
     def test_api_tokens_reads_the_usage_ledger(self, standalone_server):
-        """Every role of every run of the case, as the ledger recorded them;
-        the trace and the transcript in the folder are no source (a nudge
-        logs a reply twice there, the report and reviewer calls not at all)."""
+        """Every role of every command recorded in the case folder, as the
+        ledger recorded them, and the run run_status.json names; the trace
+        and the transcript in the folder are no source (a nudge logs a reply
+        twice there, the report and reviewer calls not at all)."""
         from core import usage_ledger
         from dashboard.serve import case_token_totals
 
@@ -194,20 +194,26 @@ class TestStandaloneServer:
             "case_id": "TOK",
             "entries": [{"type": "reason_call", "input_tokens": 99999, "output_tokens": 999}],
         }))
+        here = usage_ledger.case_fields(case)
         for run_id, role, tin, tout in (("r1", "analyst", 1000, 40), ("r1", "reason", 100, 20),
                                         ("r2", "dair", 50, 10)):
-            with usage_ledger.context(case_id="TOK", run_id=run_id):
+            with usage_ledger.context(**here, run_id=run_id):
                 usage_ledger.record(role=role, provider="llmhub", model="m",
                                     input_tokens=tin, output_tokens=tout)
         with usage_ledger.context(case_id="OTHER", run_id="r9"):
             usage_ledger.record(role="analyst", provider="llmhub", model="m",
                                 input_tokens=5000, output_tokens=5)
+        (case / ".atlas").mkdir()
+        (case / ".atlas" / "run_status.json").write_text(json.dumps({"run_id": "r1"}))
         assert usage_ledger.totals("TOK", "r1")["input_tokens"] == 1100
         totals = case_token_totals(str(case))
         assert totals == {
             "input_tokens": 1150,
             "output_tokens": 70,
             "total_tokens": 1220,
+            "run": {"run_id": "r1", "input_tokens": 1100, "output_tokens": 60,
+                    "total_tokens": 1160},
+            "ledger": True,
         }
         conn = http.client.HTTPConnection(
             "127.0.0.1", standalone_server["port"], timeout=2,
@@ -217,15 +223,8 @@ class TestStandaloneServer:
         assert resp.status == 200
         data = json.loads(resp.read())
         assert data["total_tokens"] == 1220
+        assert data["run"]["total_tokens"] == 1160
         assert data["case"] == "tok-case"
-
-        conn = http.client.HTTPConnection(
-            "127.0.0.1", standalone_server["port"], timeout=2,
-        )
-        conn.request("GET", "/_dashboard/api/cases")
-        cases = json.loads(conn.getresponse().read())["cases"]
-        tok = next(c for c in cases if c["case_dir"] == "tok-case")
-        assert tok["tokens"]["total_tokens"] == 1220
 
     def test_dashboard_html_has_tokens_metric(self, standalone_server):
         port = standalone_server["port"]
@@ -643,3 +642,115 @@ class TestStartExecutionLogIntegratesDashboard:
         assert "dashboard_url" not in r
         assert "dashboard_error" not in r
         assert not (case / "analysis" / "dashboard.url").exists()
+
+
+# ── per-folder token figures ─────────────────────────────────────────────────
+# Copies of one brief share its Case ID; a ledger row names the folder it was
+# recorded in, and the dashboard counts only this folder's rows.
+
+RUN_A, RUN_B, RUN_C = "20310101T000000Z", "20310102T000000Z", "20310103T000000Z"
+_ZERO = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+
+def _copy(root, name, case_id="CASE-A", run_id="", transcripts=()):
+    d = root / name
+    (d / "analysis").mkdir(parents=True)
+    (d / "CASE.md").write_text(f"**Case ID**: {case_id}\n")
+    for stem in transcripts:
+        (d / "analysis" / f"agent_transcript_{stem}.jsonl").write_text("")
+    if run_id:
+        (d / ".atlas").mkdir()
+        (d / ".atlas" / "run_status.json").write_text(json.dumps({"run_id": run_id}))
+    return d
+
+
+def _spend(run_id, tin, folder=None, case_id="CASE-A"):
+    """One call; ``folder`` None records a row from before the folder column."""
+    from core import usage_ledger
+    fields = usage_ledger.case_fields(folder) if folder else {"case_id": case_id, "case_dir": ""}
+    with usage_ledger.context(**{**fields, "case_id": case_id}, run_id=run_id):
+        usage_ledger.record(role="analyst", provider="p", model="m",
+                            input_tokens=tin, output_tokens=1)
+
+
+def _fig(tin, calls=1):
+    return {"input_tokens": tin, "output_tokens": calls, "total_tokens": tin + calls}
+
+
+def test_a_fresh_copy_of_a_brief_counts_nothing_of_the_folder_that_ran(tmp_path):
+    from dashboard.app import case_token_totals
+    ran = _copy(tmp_path, "copy-a", run_id=RUN_A)
+    fresh = _copy(tmp_path, "copy-b")
+    _spend(RUN_A, 100, ran)
+    _spend(RUN_B, 20, ran)
+    _spend(RUN_A, 7000, ran, case_id="CASE-B")    # another Case ID in the same folder
+    assert case_token_totals(str(fresh)) == {**_ZERO, "run": {}, "ledger": True}
+    assert case_token_totals(str(ran)) == {
+        **_fig(120, 2), "run": {"run_id": RUN_A, **_fig(100)}, "ledger": True}
+
+
+def test_the_run_follows_run_status_and_a_status_without_a_run_id_names_none(tmp_path):
+    from dashboard.app import case_token_totals
+    d = _copy(tmp_path, "copy-a", run_id=RUN_A)
+    _spend(RUN_A, 100, d)
+    _spend(RUN_B, 30, d)
+    (d / ".atlas" / "run_status.json").write_text(json.dumps({"stopped_reason": "starting"}))
+    assert case_token_totals(str(d))["run"] == {}     # a fresh start or the intake
+    (d / ".atlas" / "run_status.json").write_text(json.dumps({"run_id": RUN_B}))
+    assert case_token_totals(str(d))["run"] == {"run_id": RUN_B, **_fig(30)}
+
+
+def test_a_cp_r_copy_does_not_claim_the_rows_of_the_folder_it_copied(tmp_path):
+    import shutil
+    from core import usage_import
+    from dashboard.app import case_token_totals
+    orig = _copy(tmp_path, "copy-a", run_id=RUN_A, transcripts=[RUN_A])
+    _spend(RUN_A, 100, orig)
+    copy = tmp_path / "copy-b"
+    shutil.copytree(orig, copy)
+    usage_import.import_history(str(tmp_path))
+    assert case_token_totals(str(copy)) == {**_ZERO, "run": {"run_id": RUN_A, **_ZERO}, "ledger": True}
+    assert case_token_totals(str(orig))["total_tokens"] == 101
+
+
+def test_rows_from_before_the_folder_column_count_for_the_one_folder_holding_their_run(tmp_path):
+    """The history import names the folder of an unnamed row whose
+    transcript one folder holds; a transcript two folders hold (a copy made
+    with it) names none, and a row with no transcript (a review) none."""
+    from core import usage_import
+    from dashboard.app import case_token_totals
+    a = _copy(tmp_path, "copy-a", run_id=RUN_A, transcripts=[RUN_A, RUN_B])
+    b = _copy(tmp_path, "copy-b", run_id=RUN_B, transcripts=[RUN_B])
+    for run_id, tin in ((RUN_A, 100), (RUN_B, 20), (RUN_C, 3)):
+        _spend(run_id, tin)
+    assert case_token_totals(str(a))["total_tokens"] == 0       # not named yet
+    assert usage_import.import_history(str(tmp_path)) == {"runs": 0, "calls": 0}
+    assert case_token_totals(str(a)) == {**_fig(100), "run": {"run_id": RUN_A, **_fig(100)},
+                                         "ledger": True}
+    assert case_token_totals(str(b)) == {**_ZERO, "run": {"run_id": RUN_B, **_ZERO}, "ledger": True}
+    from core import usage_ledger
+    assert usage_ledger.totals("CASE-A")["input_tokens"] == 123     # the Case ID total keeps all
+
+
+def test_a_symlinked_cases_root_names_the_folder_the_writer_named(tmp_path):
+    from agent import cli
+    from core import usage_ledger
+    from dashboard.app import _safe_case_dir, case_token_totals
+    real = tmp_path / "real"
+    d = _copy(real, "copy-a", run_id=RUN_A)
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    cli._configure_usage(d, "run", RUN_A)
+    usage_ledger.record(role="analyst", provider="p", model="m", input_tokens=40, output_tokens=2)
+    full = _safe_case_dir(str(link), "copy-a")
+    assert full == os.path.join(str(link), "copy-a")
+    assert case_token_totals(full)["run"] == {"run_id": RUN_A, "input_tokens": 40,
+                                              "output_tokens": 2, "total_tokens": 42}
+
+
+def test_an_unreadable_ledger_answers_ledger_false(tmp_path):
+    from core import usage_ledger
+    from dashboard.app import case_token_totals
+    d = _copy(tmp_path, "copy-a", run_id=RUN_A)
+    usage_ledger.db_path().write_bytes(b"not a database " * 64)
+    assert case_token_totals(str(d)) == {**_ZERO, "run": {}, "ledger": False}

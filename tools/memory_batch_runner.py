@@ -127,6 +127,7 @@ def run_plugin(man: dict, image: str, plugin: str) -> str:
         if p is not None:
             p.parent.mkdir(parents=True, exist_ok=True)
             flags = ["--save-config", str(p)]
+    from core.executor import command_line
     cmd = [man["vol"], "-s", man["symbols"], *flags, "-f", image, "-r", "json", plugin]
     timeout = int((man.get("timeouts") or {}).get(image) or 3600)
     try:
@@ -136,7 +137,7 @@ def run_plugin(man: dict, image: str, plugin: str) -> str:
     except OSError:
         return "failed"
     result = {"success": code == 0, "stdout": stdout, "stderr": stderr[-2000:],
-              "exit_code": code, "truncated": False, "timed_out": False, "cmd": " ".join(cmd)}
+              "exit_code": code, "truncated": False, "timed_out": False, "cmd": command_line(cmd)}
     if not result["success"] and use:
         V.forget_config(case, image)
         return run_plugin(man, image, plugin)

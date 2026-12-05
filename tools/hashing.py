@@ -5,12 +5,14 @@ import json
 import hashlib
 import glob
 import threading
+import time
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core import (run, DEFAULT_TIMEOUT, VOL_TIMEOUT, PLASO_TIMEOUT, HASH_TIMEOUT,
                   output_safe, with_tool_timeout, scale_timeout)
+from core.evidence_catalog import file_digests
 
-mcp = FastMCP("hashing")
+mcp = ToolServer("hashing")
 
 
 # ── Hash cache (keyed by absolute path + size + mtime) ──────────────────────
@@ -22,29 +24,91 @@ _HASH_CACHE_LOCK = threading.Lock()
 _HASH_CACHE: Optional[dict] = None
 
 
-def _load_hash_cache() -> dict:
-    global _HASH_CACHE
-    if _HASH_CACHE is not None:
-        return _HASH_CACHE
+def _read_cache_file() -> dict:
     try:
         with open(_HASH_CACHE_PATH) as f:
             data = json.load(f)
-        if isinstance(data, dict):
-            _HASH_CACHE = data
-            return _HASH_CACHE
+        return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError, ValueError):
-        pass
-    _HASH_CACHE = {}
+        return {}
+
+
+def _load_hash_cache() -> dict:
+    global _HASH_CACHE
+    if _HASH_CACHE is None:
+        _HASH_CACHE = _read_cache_file()
     return _HASH_CACHE
 
 
+def _cache_get(key: str) -> Optional[dict]:
+    """The cache's entry for ``key``; called under _HASH_CACHE_LOCK. On a
+    miss in this process's copy, the copy first takes in the keys the file
+    holds now, so an entry another process saved after this one loaded the
+    cache (the evidence catalog's intake seed) is served without a read of
+    the evidence. One read of the cache file per miss."""
+    if _HASH_CACHE is not None and key not in _HASH_CACHE:
+        for k, v in _read_cache_file().items():
+            _HASH_CACHE.setdefault(k, v)
+    return _load_hash_cache().get(key)
+
+
 def _save_hash_cache(cache: dict) -> None:
-    os.makedirs(os.path.dirname(_HASH_CACHE_PATH), exist_ok=True)
+    """Merge the keys the file holds now into ``cache`` (an entry another
+    process saved after this one loaded the cache stays), then write it
+    whole to a file beside it and rename that over it: a reader in another
+    process sees the old cache or the new one, never a half-written file it
+    would parse as empty and save over the cache. Two processes saving at
+    the same moment can still lose one's new keys; a lock on the file
+    would close that."""
+    for k, v in _read_cache_file().items():
+        cache.setdefault(k, v)
+    tmp = f"{_HASH_CACHE_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
-        with open(_HASH_CACHE_PATH, "w") as f:
+        os.makedirs(os.path.dirname(_HASH_CACHE_PATH), exist_ok=True)
+        with open(tmp, "w") as f:
             json.dump(cache, f)
+        os.replace(tmp, _HASH_CACHE_PATH)
     except OSError:
-        pass  # cache is opportunistic; tolerate filesystem errors
+        # The cache is opportunistic; tolerate filesystem errors.
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _utc_stamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def seed_hash_cache(rows) -> None:
+    """Add ``(key, entry)`` rows that other code computed in a read of its
+    own (the evidence catalog's intake read) in one save."""
+    global _HASH_CACHE
+    with _HASH_CACHE_LOCK:
+        _HASH_CACHE = {**_load_hash_cache(), **dict(rows)}
+        _save_hash_cache(_HASH_CACHE)
+
+
+def cached_hashes(path: str, *, sampled: bool = False) -> Optional[dict]:
+    """The cache's entry for ``path`` as the file is now: its md5, sha1 and
+    sha256, or with ``sampled`` its sampled fingerprint; None without one.
+    A stat, no read: a changed file has another key."""
+    try:
+        abs_path = os.path.abspath(path)
+        key = _cache_key(os.stat(abs_path), abs_path)
+    except (OSError, ValueError, TypeError):
+        return None
+    with _HASH_CACHE_LOCK:
+        hit = _cache_get(f"sampled|{key}" if sampled else key)
+    if not isinstance(hit, dict) or not (sampled or all(hit.get(n) for n in ("md5", "sha1", "sha256"))):
+        return None
+    return dict(hit)
+
+
+def _served(hit: dict) -> dict:
+    """A cache entry as a tool result: the time of the read that made it is
+    the custody record's (core.mount_plan), not the result's."""
+    return {k: v for k, v in hit.items() if k != "hashed_at"}
 
 
 def _cache_key(stat_result, abs_path: str) -> str:
@@ -85,7 +149,7 @@ def _note_identical(result: dict, path: str) -> dict:
     return result
 
 
-@mcp.tool()
+@mcp.tool(meta={"digests_input": True})
 @output_safe
 @with_tool_timeout(lambda file_path, **_: scale_timeout(HASH_TIMEOUT, file_path),
                    label="hash_file")
@@ -104,29 +168,18 @@ def hash_file(file_path: str) -> dict:
 
     key = _cache_key(stat, abs_path)
     with _HASH_CACHE_LOCK:
-        cache = _load_hash_cache()
-        hit = cache.get(key)
+        hit = _cache_get(key)
         if hit:
-            return _note_identical({**hit, "cache_hit": True, "file": file_path}, abs_path)
+            return _note_identical({**_served(hit), "cache_hit": True, "file": file_path}, abs_path)
 
+    hashed_at = _utc_stamp()
     try:
-        md5 = hashlib.md5()
-        sha1 = hashlib.sha1()
-        sha256 = hashlib.sha256()
-        size = 0
-        with open(file_path, "rb") as f:
-            for chunk in iter(lambda: f.read(65536), b""):
-                md5.update(chunk)
-                sha1.update(chunk)
-                sha256.update(chunk)
-                size += len(chunk)
+        digests, size = file_digests(file_path)
         result = {
             "success": True,
             "file": file_path,
             "size_bytes": size,
-            "md5": md5.hexdigest(),
-            "sha1": sha1.hexdigest(),
-            "sha256": sha256.hexdigest(),
+            **digests,
         }
     except Exception as e:
         return {"success": False, "error": str(e), "file": file_path}
@@ -139,6 +192,7 @@ def hash_file(file_path: str) -> dict:
             "md5": result["md5"],
             "sha1": result["sha1"],
             "sha256": result["sha256"],
+            "hashed_at": hashed_at,
         }
         _save_hash_cache(cache)
 
@@ -344,11 +398,11 @@ def _sampled_fingerprint(evidence_path: str) -> dict:
 
     key = f"sampled|{_cache_key(stat, abs_path)}"
     with _HASH_CACHE_LOCK:
-        cache = _load_hash_cache()
-        hit = cache.get(key)
+        hit = _cache_get(key)
         if hit:
-            return {**hit, "cache_hit": True, "file": evidence_path}
+            return {**_served(hit), "cache_hit": True, "file": evidence_path}
 
+    hashed_at = _utc_stamp()
     try:
         h = hashlib.sha256()
         h.update(str(stat.st_size).encode())
@@ -375,7 +429,7 @@ def _sampled_fingerprint(evidence_path: str) -> dict:
 
     with _HASH_CACHE_LOCK:
         cache = _load_hash_cache()
-        cache[key] = dict(result)
+        cache[key] = {**result, "hashed_at": hashed_at}
         _save_hash_cache(cache)
     return {**result, "cache_hit": False, "file": evidence_path}
 
@@ -391,6 +445,12 @@ _EWF_MEDIA_SIZE_RE = re.compile(r"Media size:.*?\((\d+) bytes\)")
 
 def is_ewf_image(path: str) -> bool:
     return bool(_EWF_FIRST_SEGMENT_RE.search(str(path or "")))
+
+
+# The acquisition_error of an image whose header has no digest: a fact of
+# the file, unlike the other errors, so a custody record carrying it stands
+# (core.mount_plan._preflight_stands).
+NO_ACQUISITION_DIGEST = "the image stores no acquisition digest"
 
 
 def _ewf_acquisition(evidence_path: str, *, force: bool, cap_bytes: int) -> dict:
@@ -410,7 +470,7 @@ def _ewf_acquisition(evidence_path: str, *, force: bool, cap_bytes: int) -> dict
     if media:
         out["media_size_bytes"] = media
     if not digests:
-        out["acquisition_error"] = "the image stores no acquisition digest"
+        out["acquisition_error"] = NO_ACQUISITION_DIGEST
         return out
     out["acquisition_hashes"] = digests
     if not (force or cap_bytes <= 0 or media <= cap_bytes):
@@ -445,7 +505,7 @@ def _acquisition_summary(result: dict) -> str:
     return f" acquisition_{algo}={digest} ({verdict})"
 
 
-@mcp.tool()
+@mcp.tool(meta={"digests_input": True})
 @output_safe
 @with_tool_timeout(lambda evidence_path, **_: scale_timeout(
     HASH_TIMEOUT, evidence_path), label="verify_evidence_hash")
@@ -485,8 +545,12 @@ def verify_evidence_hash(evidence_path: str,
         return {"success": False, "error": str(e), "file": evidence_path}
 
     cap_bytes = FULL_HASH_MAX_GB * (1024 ** 3)
+    # Full digests the cache holds for the file as it is now (an intake
+    # read with --full-hash took them) are served whatever its size:
+    # hash_file returns them without a read. ewfverify keeps its own cap.
     want_full = bool(force_full or expected_md5 or expected_sha1
-                     or cap_bytes <= 0 or size_bytes <= cap_bytes)
+                     or cap_bytes <= 0 or size_bytes <= cap_bytes
+                     or cached_hashes(evidence_path) is not None)
 
     if not want_full:
         result = _sampled_fingerprint(evidence_path)

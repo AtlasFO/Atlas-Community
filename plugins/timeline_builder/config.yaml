@@ -1,43 +1,8 @@
 # Timeline Builder defaults — copy to <case>/timeline_config.yaml to override.
-include_event_types:
-  - process_execution
-  - process_termination
-  - successful_logon
-  - failed_logon
-  - network_logon
-  - network_connection
-  - network_share_access
-  - persistence_service
-  - persistence_scheduled_task
-  - persistence_run_key
-  - lateral_movement
-  - remote_access
-  - privilege_escalation
-  - executable_created
-  - executable_deleted
-  - file_created
-  - file_modified
-  - file_accessed
-  # Optional narrative types from mapped artifacts (not Claim Graph)
-  - investigation_finding
-  - session_activity
-
-include_eids:
-  - 4624
-  - 4625
-  - 4634
-  - 4648
-  - 4672
-  - 4688
-  - 4689
-  - 4698
-  - 4723
-  - 4769
-  - 4776
-  - 5140
-  - 5145
-  - 7045
-
+# No include list by default: every event id, event type and file extension a
+# reader maps enters the store. A case file may narrow that with
+# include_event_types, include_eids or mft_extensions (lists; an empty list
+# admits everything).
 exclude_eids:
   - 0
 
@@ -45,20 +10,14 @@ mft_timestamp_fields:
   - Created0x10
   - LastModified0x10
 
-mft_extensions:
-  - .exe
-  - .dll
-  - .bat
-  - .cmd
-  - .ps1
-  - .zip
-  - .rar
-  - .lnk
-
-max_rows_per_artifact: 5000
-# Cap for remote-session/SIEM session CSVs — full dumps are collapsed further, but
-# ingesting 10k+ rows just to throw them away wastes finalize time.
-max_session_rows_per_artifact: 800
+# How many events the store holds beside the rows tool calls returned. One
+# bound for the whole store: every table is read to its end, each keeps its
+# events nearest the times the findings state on their host (each kind of
+# record's nearest event and each time's nearest events, in turns), and the
+# tables share the bound so
+# that a small table is never crowded out by a large one.
+# reports/master_timeline.coverage.tsv says, per table, what the bound left out.
+max_store_events: 50000
 
 # Curated timeline (not a raw dump): collapse repetitive chains, then keep
 # only investigation-relevant rows (claim focus hosts/users/IPs from SoT).
@@ -77,7 +36,8 @@ curate:
   # When claims exist, score events by narrative binding (entities + asserted
   # evidence classes). 0 = no unmatched noise samples in master_timeline.tsv.
   max_unmatched_noise: 0
-  # Collapse auth/process storms into summary rows (users listed in description).
+  # Fold kept rows of one kind on one host and day into summary rows (counts,
+  # addresses and users in the description).
   aggregate: true
   aggregate_min_group: 8
-  aggregate_bucket_seconds: 600
+  aggregate_bucket_seconds: 86400

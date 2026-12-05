@@ -31,6 +31,8 @@ _WRAPPER = _REPO_ROOT / "bin" / "atlas-smb-share"
 _EMPTY_STATUS = {
     "installed": False, "enabled": False, "service_active": False,
     "share_name": "", "share_path": "", "share_user": "", "password_set": False,
+    # Configured values as testparm reads them; "" when not read.
+    "encryption": "", "min_protocol": "",
 }
 
 
@@ -95,8 +97,8 @@ def status() -> dict:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
         return {**_EMPTY_STATUS, "error": "unexpected status output from atlas-smb-share"}
-    data.setdefault("error", None)
-    return data
+    # Every key is present, also when the wrapper's JSON lacks one.
+    return {**_EMPTY_STATUS, "error": None, **data}
 
 
 def is_installed() -> bool:

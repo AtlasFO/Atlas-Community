@@ -338,15 +338,24 @@ def maybe_compact_rendered(text: str) -> str:
 # tools that return row lists keep the plain text path until measured.
 ROW_VIEW_TOOLS = frozenset({"table_table_grep", "table_table_query", "strings_strings_grep",
                             "search_search_evidence"})
-ROW_LIST_KEYS = ("hits", "rows", "matches", "results")
+# The row list a result holds, in the order the view picks it (core.shown_rows).
+from core.shown_rows import ROW_LIST_KEYS  # noqa: E402
 # Payload keys the view restates (the rows, the alternatives block become the
 # term lines) or that are bulky.
 _VIEW_DROP_KEYS = frozenset(ROW_LIST_KEYS) | {"alternatives", "schema_columns", "terms", "terms_with_no_row",
                                                "distribution", "sources"}
 # The keys a text reader needs when the header must shrink (the control
-# invariants, the call id, the counts); the rest is in the trace.
+# invariants, the call id, the counts); the rest is in the trace. The ragged
+# keys are among them: how the shown rows were bound to their column names is
+# needed to read those rows, as scan_capped is to read the count. A result
+# whose every row fits the header carries none of the three. sheet_bound
+# likewise names the one table of a database a call without sheet read, and
+# the void keys the filtered columns no row holds a value in: without them a
+# zero over such a column reads as a negative.
 _CONTROL_KEEP = frozenset({"_atlas_call_id", "success", "gate", "path", "pattern", "matched_rows",
-                           "returned_rows", "valid_zero", "hit_cap_reached", "scan_capped",
+                           "returned_rows", "valid_zero", "hit_cap_reached", "scan_capped", "untimed_rows",
+                           "ragged_rows", "ragged_share", "ragged_note", "sheet_bound",
+                           "void_columns", "void_note",
                            "_arguments_adjusted", "_instruction_like_text"})
 # The parameters each tool's "next" hint may name, by the switch that adds
 # them. A test reads each tool's signature and pins that every name exists (after
@@ -472,8 +481,13 @@ def _window_text(payload: dict, survey: bool = False) -> str:
     it, or that it had none."""
     start, end, every = payload.get("time_start"), payload.get("time_end"), payload.get("matched_rows_all")
     if (start or end) and isinstance(every, int):
-        outside = max(0, every - int(payload.get("matched_rows") or 0))
-        return f"window: {start or 'the first row'} .. {end or 'the last row'} ({outside} matching rows outside it)"
+        # A match with no time the tool reads was not placed: apart, never "outside".
+        untimed = payload.get("untimed_rows")
+        untimed = untimed if isinstance(untimed, int) and untimed > 0 else 0
+        outside = max(0, every - int(payload.get("matched_rows") or 0) - untimed)
+        apart = f"; {untimed} matching rows with no time this tool reads, not placed" if untimed else ""
+        return (f"window: {start or 'the first row'} .. {end or 'the last row'} "
+                f"({outside} matching rows outside it{apart})")
     return "window: none (every matching row of the file)" if survey else "window: none"
 
 
@@ -677,6 +691,9 @@ def _render_table(payload: dict, rows: list[dict], bound: int, call_id, notes, i
     return text, note
 
 
+_OFFSET_MARK_RE = re.compile(r"@\d+ ")
+
+
 def _render_lines(payload: dict, rows: list[str], bound: int, call_id, notes, instruction_hits,
                   tool: str) -> tuple[str, dict]:
     from core import table_rows as T
@@ -688,7 +705,13 @@ def _render_lines(payload: dict, rows: list[str], bound: int, call_id, notes, in
             alts.append((str(p), re.compile(str(p), re.IGNORECASE)))
         except re.error:
             pass
-    tsets = [{i for i, (_s, rx) in enumerate(alts) if rx.search(r)} for r in rows]
+    # A strings_grep line is "@<byte offset> <string>" and its patterns were
+    # matched on the string (tools/strings_tools.py): the terms and the
+    # match window are read on the string too, the offset put back in front,
+    # so a digit pattern or an anchor never lands on the offset.
+    marks = [_OFFSET_MARK_RE.match(r) if tool == "strings_strings_grep" else None for r in rows]
+    bodies = [r[m.end():] if m else r for r, m in zip(rows, marks)]
+    tsets = [{i for i, (_s, rx) in enumerate(alts) if rx.search(b)} for b in bodies]
     header = _scalar_header(payload, call_id, notes, instruction_hits)
     per = payload.get("matches_by_pattern") if isinstance(payload.get("matches_by_pattern"), dict) else None
     terms = [f"{p}: {c} lines" for p, c in (per or {}).items() if c]
@@ -702,7 +725,8 @@ def _render_lines(payload: dict, rows: list[str], bound: int, call_id, notes, in
     def build(k: int):
         sel = T.select(len(rows), [None] * len(rows), tsets, [""] * len(rows), k, len(alts))
         idx = sorted(i for _t, i in sel)
-        lines = [f"#{i + 1} " + T.kwic(rows[i], alts[0][1] if alts else None, width) for i in idx]
+        lines = [f"#{i + 1} " + (marks[i].group(0) if marks[i] else "")
+                 + T.kwic(bodies[i], alts[0][1] if alts else None, width) for i in idx]
         complete = k >= len(rows)
         shown = (f"all {len(rows)} lines, {order}" if complete else
                  f"{len(idx)} of {len(rows)} lines: the first and last line of each pattern, the rest spread "

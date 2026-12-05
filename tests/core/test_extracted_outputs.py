@@ -71,7 +71,7 @@ def test_every_finish_names_one_file_per_unread_class_under_one_head_and_orders_
     from core import work_order as W
     work = {"parts": [], "derived": [o for o in cl.extracted_outputs(root) if o["open"]], "due": []}
     lines = W.open_work_lines(work)
-    assert lines[0] == cl.EXTRACTED_OPEN_HEAD and "can bear on an open part or question;" in lines[0]
+    assert lines[0] == cl.extracted_open_head() and "can bear on an open part or question;" in lines[0]
     assert "left unread is listed in the report" in lines[0]
     assert lines[1] == ("- exports/carve (\"carve_foremost_carve from corp-ws01.raw\"): read \"exports/carve/jpg/a.jpg\" "
                         "(jpg, 0 of 3 read); read \"exports/carve/gif/d.gif\" (gif, 0 of 2 read); "
@@ -655,3 +655,145 @@ def test_pictures_no_model_can_identify_are_named_in_the_gaps_with_the_reason(ca
     from core import handling_stop as hs
     hs.assert_stop(root, "csam", "intake", frame="subject")
     assert undescribed_picture_lines(root) == []
+
+
+def test_a_rewritten_copy_in_a_derived_folder_counts_as_a_case_file(case, monkeypatch):
+    """A carved file registered as a copy of an image entry is read by a
+    read of that entry; rewritten since (same size, other bytes), it is the
+    case file it is now and the entry's read no longer reaches it."""
+    import hashlib
+    from core import contents_index as ci
+    from core import evidence_identity as ei
+    monkeypatch.setenv("ATLAS_CONTENTS_INDEX", "1")
+    root, log = case
+    img = "evidence/corp-ws01.raw"
+    (root / ".atlas" / "mount_plan.json").write_text(json.dumps({"images": [
+        {"path": str(root / img), "media_role": "disk", "action": "plan_only",
+         "image_type": "raw_or_container"}]}), encoding="utf-8")
+    con = ci._connect(root, create=True)
+    ci._insert_entries(con, "CORP-WS01", img, [{"path": "Users/jane.doe/Pictures/a.jpg", "name": "a.jpg",
+                                               "inode": "77-128-1", "volume": 0, "size": 1}], "image")
+    ci._meta_set(con, f"image:{img}", {"listed": 1, "complete": 1, "host": "CORP-WS01", "volumes": [0]})
+    con.commit()
+    eid = con.execute("SELECT id FROM entries").fetchone()[0]
+    con.close()
+    copy = root / "exports" / "carve" / "jpg" / "a.jpg"
+    ci.record_copy(root, str(copy), eid, 1, 1, hashlib.sha256(b"x").hexdigest())
+    _call(log, "strings_strings_read_text", {"file_path": f"{img}::Users/jane.doe/Pictures/a.jpg"})
+    ei.reset_cache()
+    (out,) = cl.extracted_outputs(root)
+    assert out["classes"]["jpg"] == [1, 3]
+    copy.write_bytes(b"y")                                           # same size, other bytes
+    ei.reset_cache()
+    (out,) = cl.extracted_outputs(root)
+    assert out["classes"]["jpg"] == [0, 3]
+
+
+def _page(log, path, *, ok=True, end=False):
+    """A record loop's page or cut of a file (its scan stamp: read in part)."""
+    scan = {"file": path, "tool": "misc.evtx_filter", "query": {"event_ids": "4624"},
+            "args": {"evtx_path": path, "event_ids": "4624"}, "from": [0, 0], "to": [1, 1], "end": end,
+            "done": 11, "total": 30}
+    cid = log.record_tool_call(f"<py>:evtx_filter {path}", ok, True, 0, 0 if ok else 1, stdout_excerpt="x",
+                               stderr="" if ok else "stopped at the per-call deadline", scan=scan)
+    log.annotate_tool_call(cid, args=json.dumps({"evtx_path": path, "event_ids": "4624"}))
+    return cid
+
+
+def test_a_page_of_a_file_is_no_read_of_it_and_a_cut_no_failed_read(case):
+    root, log = case
+    _page(log, "exports/carve/audit.txt")
+    _page(log, "exports/carve/audit.txt", ok=False)
+    _page(log, "exports/carve/audit.txt", ok=False)
+    (out,) = cl.extracted_outputs(root)
+    assert out["classes"]["txt"] == [0, 1] and "txt" in out["open"]
+    assert out["sample"]["txt"] == "exports/carve/audit.txt"         # two cuts are no two failed reads
+    _call(log, "strings_strings_read_text", {"file_path": "exports/carve/audit.txt"})
+    (out,) = cl.extracted_outputs(root)
+    assert out["classes"]["txt"] == [1, 1] and "txt" not in out["open"]
+
+
+# ── the offer order the open parts give (terms) ──────────────────────────
+
+def _terms(formats=(), names=()):
+    return frozenset(formats), frozenset(names)
+
+
+def _second_output(root, log, folder, names):
+    """Another extracted output registered after the carve, through the
+    producer path the fixture uses."""
+    from core.provenance import reset_cache
+    for n in names:
+        f = root / folder / n
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+    made = log.record_tool_call(f"foremost -o {root}/{folder} evidence/corp-ws01.raw", True, False, 0, 0)
+    log.annotate_tool_call(made, mcp_tool="carve_foremost_carve")
+    prov = root / ".atlas" / "output_provenance.json"
+    files = json.loads(prov.read_text(encoding="utf-8"))["files"]
+    files.update({f"{folder}/{n}": {"call": made, "class": "derived"} for n in names})
+    prov.write_text(json.dumps({"files": files}), encoding="utf-8")
+    reset_cache()
+    assert cl.register_derived_outputs(root, tool_name="carve_foremost_carve",
+                                       arguments={"image_path": "evidence/corp-ws01.raw", "output_dir": folder},
+                                       result_text='{"success": true}') == [folder]
+
+
+def test_no_terms_and_empty_terms_keep_the_reports_order_samples_and_output_order(case):
+    root, _log = case
+    plain = cl.extracted_outputs(root)
+    assert plain[0]["open"] == ["jpg", "gif", "txt"]
+    assert plain[0]["sample"] == {"jpg": "exports/carve/jpg/a.jpg", "gif": "exports/carve/gif/d.gif",
+                                  "txt": "exports/carve/audit.txt"}
+    assert cl.extracted_outputs(root, terms=None) == plain
+    assert cl.extracted_outputs(root, terms=_terms()) == plain
+
+
+def test_a_named_format_ranks_its_class_first_and_the_offered_file_stays(case):
+    root, _log = case
+    (out,) = cl.extracted_outputs(root, terms=_terms(formats={"gif"}))
+    assert out["open"] == ["gif", "jpg", "txt"] and out["sample"]["gif"] == "exports/carve/gif/d.gif"
+
+
+def test_a_named_file_ranks_its_class_first_and_is_the_offered_file_before_a_named_format(case):
+    root, _log = case
+    (out,) = cl.extracted_outputs(root, terms=_terms(names={"e.gif"}))
+    assert out["open"] == ["gif", "jpg", "txt"] and out["sample"]["gif"] == "exports/carve/gif/e.gif"
+    (out,) = cl.extracted_outputs(root, terms=_terms(names={"audit.txt"}))
+    assert out["open"] == ["txt", "jpg", "gif"]
+    (out,) = cl.extracted_outputs(root, terms=_terms(formats={"jpg"}, names={"audit.txt"}))
+    assert out["open"] == ["txt", "jpg", "gif"]
+
+
+def test_a_name_links_a_whole_token_of_a_basename_never_a_folder(case):
+    root, _log = case
+    (root / "exports" / "carve" / "jane.doe").mkdir()
+    (root / "exports" / "carve" / "jane.doe" / "notes.dat").write_bytes(b"x")
+    (out,) = cl.extracted_outputs(root, terms=_terms(names={"jane.doe"}))
+    assert out["open"] == ["jpg", "gif", "dat", "txt"]            # the folder's name links nothing
+    (root / "exports" / "carve" / "jane.doe.dat").write_bytes(b"x")
+    (out,) = cl.extracted_outputs(root, terms=_terms(names={"jane.doe"}))
+    assert out["open"][0] == "dat" and out["sample"]["dat"] == "exports/carve/jane.doe.dat"
+
+
+def test_a_named_member_two_reads_failed_on_is_not_offered_and_its_class_not_ranked_up(case):
+    root, log = case
+    _fail(log, "strings_strings_read_text", {"file_path": "exports/carve/gif/e.gif"})
+    _fail(log, "strings_strings_read_text", {"file_path": "exports/carve/gif/e.gif"})
+    (out,) = cl.extracted_outputs(root, terms=_terms(names={"e.gif"}))
+    assert "gif" in out["open"] and out["sample"]["gif"] == "exports/carve/gif/d.gif"
+    assert out["open"] == ["jpg", "gif", "txt"]
+
+
+def test_the_output_holding_the_named_member_sorts_first_and_registration_order_holds_without_terms(case):
+    root, log = case
+    _second_output(root, log, "exports/carve2", ["notes/report.pdf"])
+    assert [o["path"] for o in cl.extracted_outputs(root)] == ["exports/carve", "exports/carve2"]
+    outs = cl.extracted_outputs(root, terms=_terms(names={"report.pdf"}))
+    assert [o["path"] for o in outs] == ["exports/carve2", "exports/carve"]
+    assert outs[0]["sample"]["pdf"] == "exports/carve2/notes/report.pdf"
+    assert [o["path"] for o in cl.extracted_outputs(root, terms=_terms(formats={"pdf"}))] == \
+        ["exports/carve2", "exports/carve"]
+    # A named file in the first output outranks a named format in the second.
+    assert [o["path"] for o in cl.extracted_outputs(root, terms=_terms(formats={"pdf"}, names={"audit.txt"}))] == \
+        ["exports/carve", "exports/carve2"]

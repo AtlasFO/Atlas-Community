@@ -23,7 +23,8 @@ BANNED = (
 )
 # The text rule that stays for an artifact the case cannot name by identity
 # (a listing row known by name and inner path, a case file by name; a volume
-# file's copy no registration ties to it): reached only through these.
+# file's copy no registration ties to it; a listing row that carries its
+# image's entry, at its inner path on its host): reached only through these.
 TEXT_RULE_CALLERS = {"_item_read", "_named_in", "_unregistered_copy", "_examined_in_trace"}
 # A function reaches the identity module by calling it, by holding its
 # resolver, or by reading what call_reads answered (a call's "reads").
@@ -41,7 +42,8 @@ SITES: dict[str, list[str]] = {
         "core.artifact_value:_trace_calls", "core.artifact_value:_where", "core.artifact_value:_read_by",
         "core.artifact_value:_first_reads",
         "core.artifact_value:high_value_state_uncached", "core.artifact_value:examined_items",
-        "core.artifact_value:reading_calls", "core.artifact_value:_failed_over_folder",
+        "core.artifact_value:reading_calls", "core.artifact_value:read_calls", "core.artifact_value:part_reads",
+        "core.artifact_value:_failed_over_folder",
         "core.contents_index:_annotate",
         "core.contents_index:read_state_by_class", "core.contents_index:inside_counts",
     ],
@@ -54,7 +56,9 @@ SITES: dict[str, list[str]] = {
         "core.coverage_ledger:_entry_reaches", "core.coverage_ledger:images_read",
         "core.coverage_ledger:_reads_and_failures", "core.coverage_ledger:image_reads",
         "core.coverage_ledger:_block_item", "core.coverage_ledger:rederive_container_coverage",
-        "core.coverage_ledger:_misses_at_sector_zero",
+        "core.coverage_ledger:_volume_starts", "core.coverage_ledger:_table_answers",
+        "core.coverage_ledger:_volume_table", "core.coverage_ledger:unopened_volumes",
+        "core.coverage_ledger:_mounted_starts", "core.coverage_ledger:_device_records",
         "core.coverage_ledger:observe_tool_paths", "core.coverage_ledger:_live_reads",
         "core.coverage_ledger:mark_paths",
     ],

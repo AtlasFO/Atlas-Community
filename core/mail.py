@@ -204,12 +204,17 @@ def save_config(data: dict) -> dict:
         "ATLAS_SMTP_FROM": str(data.get("from_addr") or ""),
         "ATLAS_SMTP_STARTTLS": "1" if data.get("starttls", True) else "0",
     }
+    # The password goes into the same write as the other fields, so a value
+    # the env file refuses leaves every field as it was. It is not stripped:
+    # whitespace at an end may be the password's, and the writer quotes it.
     password = str(data.get("password") or "")
+    if password:
+        updates["ATLAS_SMTP_PASSWORD"] = password
     with envfile.lock():
-        envfile.set_values(env_path, updates)
+        try:
+            envfile.set_values(env_path, updates)
+        except ValueError as exc:
+            raise MailError(str(exc)) from None
         for key, value in updates.items():
             os.environ[key] = value
-        if password:
-            envfile.set_values(env_path, {"ATLAS_SMTP_PASSWORD": password})
-            os.environ["ATLAS_SMTP_PASSWORD"] = password
     return status()

@@ -154,7 +154,7 @@ def most_recent_reason_call(window, tool_name: str) -> Optional[dict]:
     return None
 
 
-def lineage_evidence_text(ctx) -> str:
+def lineage_evidence_text(ctx, *, successful_only: bool = False) -> str:
     """The evidence text a grounding gate inspects for a required marker:
     the rows every call referenced by ``linked_call_id`` and
     ``input_call_ids`` printed, echo-free (tools._gates.citation_support
@@ -167,10 +167,28 @@ def lineage_evidence_text(ctx) -> str:
     marker. Used by grounding gates (principal_attribution_grounding,
     exfil_channel_grounding) that demand the *evidence* — not merely the
     description prose — carry a specific artifact marker. Worked out once
-    per record (kept on the context)."""
+    per record (kept on the context).
+
+    ``successful_only`` leaves out every call recorded as failed: a failed
+    look-up is recorded with its error as output ("VirusTotal API key not
+    configured"), and that text names the service a rated claim's marker
+    looks for. It neither reads nor writes the kept text, which holds the
+    failed calls' rows. Limit: a failed call's partial rows (a timed-out
+    read) are left out with it."""
+    if successful_only:
+        return _rows_text(ctx, lambda e: e.get("success") is not False)
     kept = getattr(ctx, "_lineage_text", None)
     if isinstance(kept, str):
         return kept
+    text = _rows_text(ctx, lambda e: True)
+    try:
+        ctx._lineage_text = text
+    except Exception:  # noqa: BLE001 - a context that takes no attribute is read again
+        pass
+    return text
+
+
+def _rows_text(ctx, keep) -> str:
     from .citation_support import call_rows
     parts: list[str] = []
     cids = list(ctx.input_call_ids or [])
@@ -179,19 +197,14 @@ def lineage_evidence_text(ctx) -> str:
     by_id = getattr(ctx.idx, "by_call_id", {}) or {}
     for cid in dict.fromkeys(cids):
         entry = by_id.get(cid)
-        if not entry:
+        if not entry or not keep(entry):
             continue
         try:
             parts.extend(call_rows(entry))
         except Exception:  # noqa: BLE001 - a call whose rows cannot be read shows nothing
             pass
         parts.append(_spilled_rows(entry))
-    text = " \n ".join(p for p in parts if p)
-    try:
-        ctx._lineage_text = text
-    except Exception:  # noqa: BLE001 - a context that takes no attribute is read again
-        pass
-    return text
+    return " \n ".join(p for p in parts if p)
 
 
 def _spilled_rows(entry: dict) -> str:
@@ -283,29 +296,82 @@ _PROFILE_ROOTS = frozenset({"users", "documents and settings", "home", "user"})
 # left out on purpose, and the words between the noun and the quotation may
 # not hold one, nor an attribution cue ("by", "as"): a quoted name after them
 # may be exactly whom a finding accuses ('the task owner "Jane Doe"', 'the job
-# created by "Jane Doe"'). A single quote counts only as a quotation mark
-# standing apart from words, since it is also an apostrophe.
+# created by "Jane Doe"'). Nor may they hold a further thing-noun, so a match
+# starts at the noun nearest the quotation, the one that governs it. Limit: a
+# noun outside the list ends no gap ('the file from the path "X"' reads "X"
+# as the file's). A single quote counts only as a quotation mark standing
+# apart from words, since it is also an apostrophe.
 _PEOPLE_NOUNS = (
     r"user|owner|account|person|people|member|employee|author|sender|recipient|"
     r"operator|admin|administrator|attacker|actor|suspect|subject|individual|"
     r"insider|analyst|examiner|investigator|colleague|manager|contractor|"
     r"customer|client|victim|witness")
-_THING_LABEL_RE = re.compile(
-    r"(?i)\b(?:job|task|title|document|file|folder|field|tag|label|window|service|"
+_THING_NOUNS = (
+    r"job|task|title|document|file|folder|director(?:y|ies)|field|tag|label|window|service|"
     r"bucket|project|sheet|slide|volume|share|playlist|column|rule|schedule|"
-    r"template|setting|entry|item)s?\b"
-    r"(?:(?!\b(?:(?:" + _PEOPLE_NOUNS + r")s?|by|as)\b)[^.!?\"\u201c\u201d\n]){0,40}?"
-    r"(?:[\"\u201c]([^\"\u201d\n]{1,80})[\"\u201d]"
-    r"|(?<![\w'])'([^'\n]{1,80})'(?![\w']))")
+    r"template|setting|entry|item")
+_QUOTATION = (r"(?:[\"\u201c]([^\"\u201d\n]{1,80})[\"\u201d]"
+              r"|(?<![\w'])'([^'\n]{1,80})'(?![\w']))")
+_THING_LABEL_RE = re.compile(
+    r"(?i)\b(?:" + _THING_NOUNS + r")s?\b"
+    r"(?:(?!\b(?:(?:" + _PEOPLE_NOUNS + r"|" + _THING_NOUNS + r")s?|by|as)\b)"
+    r"[^.!?\"\u201c\u201d\n]){0,40}?" + _QUOTATION)
+_QUOTATION_RE = re.compile(_QUOTATION)
+# A thing-noun appositive straight after a quotation labels it too ('by
+# "Nightly Sync", the scheduled task that runs up.exe', '"Daily" (a scheduled
+# task)'): up to two words that are no people-noun, then a thing-noun that is
+# no possessive and ends the phrase. A modifier is no function word either
+# (prepositions and quantifiers, universal English, not case knowledge):
+# '"Jane Doe" (from the share)' and '"Jane Doe" (three files)' place or count
+# what the quoted name did, they do not name it. The word must be followed
+# by a space, so 'the on-demand job' keeps its modifier. Limit: a count or
+# place word outside the list still reads as a modifier. 'by "Jane Doe", the file owner' and
+# '"Jane Doe" (job owner)' stay people. There is no bare '"X" folder' form:
+# it would hide 'the "Jane Doe" folder'.
+_FUNCTION_WORDS = (
+    r"from|in|on|at|to|via|per|see|for|with|of|by|into|onto|under|inside|within|over|across|"
+    r"through|near|all|both|each|every|some|several|many|few|multiple|one|two|three|four|five")
+_APPOSITION_WORDS = (r"(?:(?!(?:" + _PEOPLE_NOUNS + r")s?\b|(?:" + _FUNCTION_WORDS + r")\s)"
+                     r"[a-z][\w-]*\s+){0,2}?")
+_APPOSITIVE_RE = re.compile(
+    r"(?i)\s*,\s*(?:the|a|an)\s+" + _APPOSITION_WORDS + r"(?:" + _THING_NOUNS + r")s?\b"
+    r"(?![\'\u2019]s)(?=\s*(?:[,.;:)]|$)|\s+(?:that|which|running|on|in|for|with|at|to|from)\b)"
+    r"|\s*\(\s*(?:(?:the|a|an)\s+)?" + _APPOSITION_WORDS + r"(?:" + _THING_NOUNS + r")s?\s*\)")
+# The prose twin of _PROFILE_ROOTS: a folder or directory written as a
+# profile's, a home's or a user's ('the profile folder "Jane Doe"', 'her home
+# directory "Jane Doe"') is named after its owner, so its quotation is a
+# person, not a thing's label. Limit: Windows also calls its known folders
+# "user folders" ('the user folder "Saved Games"') and a browser has profile
+# folders ('the Chrome profile folder "Work Profile"'); their quotations are
+# then read as people too.
+_OWNER_FOLDER_RE = re.compile(r"(?i)\b(?:profile|home|users?|user[\u2019']s)\s+$")
+_OWNER_NOUN_RE = re.compile(r"(?i)folder|director")
+
+
+def _quote_words(quoted: str) -> set[str]:
+    """Casefolded words of a quotation, less a quoted path's segment under
+    a profile root: that directory is its owner's, as in named_things_in_text
+    ('"C:\\Users\\Jane Doe\\Documents\\Plan.docx"' labels no Jane)."""
+    segs = re.split(r"[\\/]+", quoted)
+    kept = [seg for i, seg in enumerate(segs)
+            if not (i and segs[i - 1].split(":")[-1].strip().casefold() in _PROFILE_ROOTS)]
+    return {w.casefold() for w in re.findall(r"[A-Za-z][\w'-]*", " ".join(kept))}
 
 
 def labelled_quote_words(text: str) -> set[str]:
     """Casefolded words of quotations a thing-noun introduces: the source's
-    name for a job, a file or a field, not a person the finding names."""
+    name for a job, a file or a field, not a person the finding names; also
+    a quotation a thing-noun appositive follows (``_APPOSITIVE_RE``). An
+    owner's folder (``_OWNER_FOLDER_RE``) labels nothing."""
+    text = text or ""
     out: set[str] = set()
-    for m in _THING_LABEL_RE.finditer(text or ""):
-        quoted = m.group(1) or m.group(2)
-        out.update(w.casefold() for w in re.findall(r"[A-Za-z][\w'-]*", quoted))
+    for m in _THING_LABEL_RE.finditer(text):
+        if _OWNER_NOUN_RE.match(text, m.start()) and _OWNER_FOLDER_RE.search(text, 0, m.start()):
+            continue
+        out |= _quote_words(m.group(1) or m.group(2))
+    for m in _QUOTATION_RE.finditer(text):
+        if _APPOSITIVE_RE.match(text, m.end()):
+            out |= _quote_words(m.group(1) or m.group(2))
     return out
 
 
@@ -392,7 +458,7 @@ def printed_name(entry: dict, name: str, run_start: Optional[float] = None) -> b
     the fields the provider returned; a parser or search through its rows."""
     import json
     from core.forensic_citation import own_words_entry
-    from core.indicators import _output_text, printed_text
+    from core.indicators import printed_text
     needle = (name or "").strip().lower()
     if (not needle or not isinstance(entry, dict) or entry.get("type") != "tool_call"
             or own_words_entry(entry)):
@@ -400,14 +466,25 @@ def printed_name(entry: dict, name: str, run_start: Optional[float] = None) -> b
     if str(entry.get("cmd") or "").startswith("<py>:yara_"):
         if analyst_authored_rule(entry, run_start):
             return False
-        try:
-            data = json.loads(_output_text(entry, 4_000_000))
-        except ValueError:
-            data = None
-        if isinstance(data, dict) and ("matches" in data or "results" in data):
-            # a directory scan nests its matches per file
-            groups = [data] + [r for r in data.get("results") or [] if isinstance(r, dict)]
+        matches = yara_matches(entry)
+        if matches is not None:
             fields = [json.dumps({k: m.get(k) for k in ("rule", "namespace", "tags", "meta")}, default=str)
-                      for g in groups for m in g.get("matches") or [] if isinstance(m, dict)]
+                      for m in matches]
             return needle in " ".join(fields).lower()
     return needle in printed_text(entry).lower()
+
+
+def yara_matches(entry: dict) -> Optional[list[dict]]:
+    """The matches a recorded yara scan's result lists, a directory scan's
+    per-file matches included; None when its output is no scan result."""
+    import json
+    from core.indicators import _output_text
+    try:
+        data = json.loads(_output_text(entry, 4_000_000))
+    except ValueError:
+        return None
+    if not (isinstance(data, dict) and ("matches" in data or "results" in data)):
+        return None
+    # a directory scan nests its matches per file
+    groups = [data] + [r for r in data.get("results") or [] if isinstance(r, dict)]
+    return [m for g in groups for m in g.get("matches") or [] if isinstance(m, dict)]

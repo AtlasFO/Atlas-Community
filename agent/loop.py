@@ -27,7 +27,8 @@ from pathlib import Path
 
 from agent.llm import (_AGENT_ROLE, LLMHubClient, LLMError, LLMDeadlineError, LLMStatusError,
                        LLMTransportError, WAFBlockedError, ToolCall)
-from agent.toolbox import Toolbox, is_call_shape_refusal, split_call_syntax
+from agent.toolbox import (Toolbox, declined_by, refusal_gate, result_head,
+                           result_object, split_call_syntax)
 from agent.tui import UI
 
 # Hard turn abort is OPT-IN. Default 0 = unlimited — stall/progress + wall
@@ -650,6 +651,19 @@ except Exception:  # noqa: BLE001
     _PROTOCOL_MARKER = "[ATLAS_PROTOCOL]"
 _DEFERRED_RE = re.compile(r'"deferred":\s*true')
 
+
+def _refusal_line(name: str, result: str) -> str:
+    """A refused call's run-log line (run_status.json recent_refusals): the
+    tool, the gate that declined it and the gate's words (its ``error``,
+    else its ``stderr``). A refusal that names no gate (the call's shape,
+    a plain text) is quoted as written."""
+    gate = refusal_gate(result)
+    if not gate:
+        return str(result or "")[:200]
+    data = result_object(result)
+    words = str(data.get("error") or data.get("stderr") or "")
+    return f"{name} refused by {gate}: {words}"[:200]
+
 # Warn one batch before the DAIR window ages out. Every expiry costs two
 # turns (refusals → deferred intents → bare dair_assess → the same batch
 # again); a dair_assess at the head of the next batch costs none, because
@@ -683,6 +697,14 @@ _DAIR_CONTINUE_MSG = (
     "and lets you dispose the deferred intents. Emit that call now: do not "
     "describe it in prose, and do not write the report while evidence work "
     "is still gated."
+)
+# What a first quiet turn (a reply with no call) is answered with when no
+# protocol gate holds the tools: the turn goes on, the open work is shown
+# again in the next turn's prompt.
+QUIET_CONTINUE_MSG = (
+    "Continue the investigation. If reason.pre_report_check is not yet "
+    "READY_TO_REPORT:true, finish its blocking_issues first; only then write "
+    "the final report and call atlas_finish."
 )
 
 # Prepended to _WRAPUP_MSG on the quiet path when the blocker is a cold DAIR
@@ -822,15 +844,18 @@ def _ledger_run_tokens(payload: dict) -> dict:
     """This run's tokens from the usage ledger, every role included (the
     reasoning and director calls, the report and the reviewer), as the run
     status's input/output/cached figures; the analyst client's own counts
-    stay beside them as client_*. Nothing changes when the ledger has no
-    run id or cannot be read."""
+    stay beside them as client_*. Only the rows of this context's folder
+    count: two copies of a brief started in the same second share the case
+    and run id. Nothing changes when the ledger has no run id or cannot be
+    read."""
     try:
         from core import usage_ledger
         ctx = usage_ledger.current()
         run_id = str(ctx.get("run_id") or "")
         if not run_id:
             return {}
-        t = usage_ledger.totals(str(ctx.get("case_id") or ""), run_id)
+        t = usage_ledger.totals(str(ctx.get("case_id") or ""), run_id,
+                                str(ctx.get("case_dir") or ""))
     except Exception:  # noqa: BLE001 - the status write must never fail on this
         return {}
     return {"run_id": run_id,
@@ -865,6 +890,11 @@ class Agent:
         # the completion summary panel.
         self.stats: dict = {}
         self._tool_stats: list[dict] = []
+        # Every declined call of the run, in order, as its run-log line: the
+        # toolbox's and the gates' refusals (one stat each, in _tool_stats)
+        # and the loop's own, which run no tool and have no stat (the
+        # identical-call pointer, a caller's before_run gate).
+        self._refusals: list[str] = []
         # Layer-3 blocker-extension identity (core.investigation_exit).
         self._blocker_ext_fingerprint: str = ""
         self._blocker_ext_at_call_id: int = 0
@@ -904,8 +934,8 @@ class Agent:
         Never raises: a status write must not be able to break a real
         investigation run.
 
-        A chat session never writes it. The file is a run's record — its pid
-        is what the dashboard's run indicators check — so a chat that wrote
+        A chat session never writes it. The file is a run's record — its
+        process is what the dashboard's run indicators check — so a chat that wrote
         it would show as a run in progress for as long as its worker lived,
         and would overwrite the record of the finished run it is asking
         about.
@@ -913,15 +943,16 @@ class Agent:
         if not self.case_dir or self.command == "chat":
             return
         try:
+            from core.run_state import own_process
             # Two different things, reported as two: a tool that failed,
-            # and a call the toolbox refused before running anything. Lumping
-            # them together made a run that corrected its own tool calls look
-            # like a run that was breaking.
+            # and a call that was declined (its shape, a gate, the loop's
+            # own pointer or gate). Lumping them together made a run that
+            # corrected its own tool calls look like a run that was
+            # breaking.
             failed = [t.get("error_text") or "tool error"
                       for t in self._tool_stats
                       if t.get("error") and not t.get("refusal")]
-            refused = [t.get("error_text") or "call refused"
-                       for t in self._tool_stats if t.get("refusal")]
+            refused = list(self._refusals)
             infos = sum(1 for t in self._tool_stats if t.get("info"))
             payload = {
                 "finish_status": "",
@@ -954,13 +985,14 @@ class Agent:
                 # contents index's unit model, the same numbers the
                 # evidence table shows), recomputed once per turn.
                 "contents": self._contents_counts(),
-                # This process's own PID — the one thing that stays valid
-                # for a run's entire lifetime regardless of how often this
-                # file itself gets rewritten. Lets a reader confirm the run
-                # is still alive (os.kill(pid, 0)) even when nothing else
-                # here has been updated recently, and regardless of whether
-                # the run was started via the dashboard or the bare CLI.
-                "pid": os.getpid(),
+                # This process, named by pid and kernel start time ("pid",
+                # "pid_start"): the pair stays valid for the run's whole
+                # lifetime however often this file is rewritten, and a
+                # reader tells the run from a later process that was given
+                # its pid (core.run_state.pid_alive), also when nothing
+                # else here was updated recently and whether the run was
+                # started via the dashboard or the bare CLI.
+                **own_process(),
                 "started_at": getattr(self, "_started_at", "") or "",
                 "updated_at": datetime.now(timezone.utc).strftime(
                     "%Y-%m-%dT%H:%M:%SZ"),
@@ -1209,6 +1241,14 @@ class Agent:
                     extra.pop("tool_choice", None)
                 self._note_tool_choice_unavailable(extra.get("tool_choice"))
                 messages = getattr(self, "_escape_messages", None) or self.messages
+                # The conversation loop keeps the analyst's prompt cache warm
+                # between turns: only a request of the conversation's own
+                # shape (its history, its tool list, nothing asked once) opts
+                # in, so an escape's or a one-off ask's body never takes the
+                # place of the prefix the next turn reads.
+                if (not extra and tools and messages is self.messages
+                        and getattr(self, "_keep_warm_turns", False)):
+                    extra["keep_warm"] = True
                 resp = self.client.chat(messages, tools=tools, role=_AGENT_ROLE,
                                         **self._chat_kwargs_taken(extra))
                 self._drop_malformed_calls(resp)
@@ -1566,8 +1606,8 @@ class Agent:
         identity: coverage-ledger units and delivered evidence items no
         longer unseen, disk media no longer waiting for an open, requests no
         longer actionable (or blocked on missing evidence), request parts
-        no longer open and findings no longer under the review Plane A raised
-        on them. A first read, open, block, close or settled review adds a member; a
+        no longer open and findings no longer under the review Plane A or the
+        conclusion door raised on them. A first read, open, block, close or settled review adds a member; a
         re-read, a finding, a variant of one, a refused close, a reopened and
         re-closed part, or a unit registered unseen adds none, and a unit a
         ledger rebuild drops takes nothing away from what was already seen.
@@ -1609,14 +1649,19 @@ class Agent:
             pass
         try:
             # A finding that left a review (re-validated: review_history;
-            # superseded or withdrawn while under review: invalidated_at).
-            # Only Plane A raises a review, so these grow only with what the
-            # run was handed.
+            # superseded or withdrawn while under review: invalidated_at; a
+            # conclusion the door put under review, promoted again or
+            # withdrawn: review_reason). Plane A's reviews grow only with
+            # what the run was handed. The door raises one inside a run,
+            # when a basis is withdrawn or reworded: each is one member, for
+            # one conclusion recorded again or withdrawn, and the report
+            # gate holds on it until then.
             from core.claim_graph import load_graph
             done.update(("review", str(nid))
                         for nid, n in (load_graph(self.case_dir).get("nodes") or {}).items()
                         if isinstance(n, dict) and n.get("status") != "needs_review"
-                        and (n.get("review_history") or n.get("invalidated_at")))
+                        and (n.get("review_history") or n.get("invalidated_at")
+                             or n.get("review_reason")))
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -1745,12 +1790,31 @@ class Agent:
             return True
         if getattr(self, "_wo_neglected", False):
             return True
+        self._settle_series()
         try:
             from core.execution_log import log
-            from core.work_order import counted_due
+            from core.work_order import counted_due, moot_items
+            # After the series, before the count: an item no read can
+            # reach, or one its question outlived and decided, holds nothing.
+            moot_items(log, str(self.case_dir))
             return not counted_due(log, self.case_dir)
         except Exception:  # noqa: BLE001
             return True
+
+    def _settle_series(self) -> None:
+        """The open series items against the series check
+        (core.work_order.settle_series), before a finish reader counts the
+        due reads and before the label is set: a due series item whose
+        last member was read since the planner's tick holds no finish and
+        sets no label. Fail-open."""
+        try:
+            from core.deferred_intents import work_order_on
+            if work_order_on() and self.case_dir:
+                from core.execution_log import log
+                from core.work_order import settle_series
+                settle_series(log, str(self.case_dir), due_only=True)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _work_order_turn(self, turn: int, wrapped_up: bool) -> None:
         """Once per turn: derive items from the run's state, track movement
@@ -1766,24 +1830,45 @@ class Agent:
             W.moot_items(log, str(self.case_dir))
             # Movement is a change of an item's state, by whatever path it
             # came (a call closing it, a question closing and making it moot,
-            # a director dismissal): the states now against last turn's.
-            states = {i["call_id"]: i.get("status") for i in log.work_items()}
+            # a director dismissal): the states now against last turn's. A
+            # series item's state is its count too (the settle rewrites its
+            # reason as members are read), as a next page is movement.
+            # The open review points, read once for the turn: the header
+            # lines, the block's rows and their tools. A point's movement is
+            # its state as point_row derives it (open, owed, its class's
+            # state, declined, the looks left); the live claim is not in it,
+            # so an identical re-record is no movement.
+            points = W.open_points(log, str(self.case_dir))
+            self._wo_points = points
+            by_point = {p["id"]: p for p in points}
+
+            def state_of(i: dict) -> tuple:
+                if W.is_point(i):
+                    p = by_point.get(i["call_id"])
+                    return (i.get("status"), (W.is_owed(p), p["state"], bool(p["declined"]), tuple(p["look"]))
+                            if p else None)
+                return (i.get("status"), i.get("why") if i.get("origin") == "series" else None)
+            states = {i["call_id"]: state_of(i) for i in log.work_items()}
             before = getattr(self, "_wo_states", None) or {}
             moved = set(getattr(self, "_wo_moved", None) or ()) | {
-                cid for cid, st in before.items() if st in ("due", "proposed") and states.get(cid) != st}
+                cid for cid, st in before.items() if st[0] in ("due", "proposed") and states.get(cid) != st}
             self._wo_states = states
             self._wo_moved = set()
             # The streak lives on the loop and restarts at 0 in a resumed
             # session: at most REPORT_STALL_TURNS more turns before neglect,
             # while the items' own presented/unattended counts persist.
+            # A look is never owed: it neither holds off neglect nor sets it.
             shown_last = list(getattr(self, "_wo_shown", None) or [])
+            owed_last = list(getattr(self, "_wo_owed_shown", None) or [])
             if shown_last:
-                if moved & set(shown_last):
+                if owed_last and moved & set(owed_last):
                     self._wo_streak = 0
                     self._wo_neglected = False
-                else:
+                elif owed_last:
                     self._wo_streak = getattr(self, "_wo_streak", 0) + 1
-                W.mark_presented(log, shown_last, moved)
+                # Unattended only (presented counted when shown), before the
+                # block so it ranks on the count; written with the shown pass.
+                W.mark_presented(log, shown_last, moved, presented=False, flush=False)
             if (not getattr(self, "_wo_neglected", False)
                     and getattr(self, "_wo_streak", 0) >= REPORT_STALL_TURNS):
                 self._wo_neglected = True
@@ -1791,16 +1876,40 @@ class Agent:
                            "streak": self._wo_streak, "shown": shown_last})
                 self._director_event(turn, "neglected")
             headers = self._work_order_headers(turn)
+            # With no model call since a finish deferral, the turn's block
+            # lists the deferral's items: placed last, a rank-order list
+            # would undo the deferral's.
+            since = getattr(self, "_finish_named_at", None) == getattr(self, "_model_calls", 0)
+            rows = W.point_rows(points)
             text, shown = W.work_order_block(log, self.case_dir, self._tool_params,
-                                             header_lines=headers)
+                                             header_lines=headers,
+                                             only=(getattr(self, "_finish_shown", None) or ()) if since else (),
+                                             points=rows)
+            # A row is no read: the due set is the reads shown; a look is
+            # never owed, so it neither feeds the streak nor holds it off.
+            row_ids = {r["call_id"] for r in rows}
+            due_shown = [s for s in shown if s not in row_ids]
             had_due = bool(getattr(self, "_wo_had_due", False))
-            self._wo_had_due = bool(shown)
-            if had_due and not shown and getattr(self, "_wo_plan_done", False):
+            self._wo_had_due = bool(due_shown)
+            if had_due and not due_shown and getattr(self, "_wo_plan_done", False):
                 self._director_event(turn, "due_set_empty")
             self._wo_shown = shown
+            self._wo_owed_shown = [s for s in shown if s not in {r["call_id"] for r in rows if r["origin"] == "look"}]
+            if shown:
+                W.mark_presented(log, shown, set(shown))   # shown now: the escape's rule; the turn's one write
             xo_text, xo_readers = self._extracted_open_block(turn)
-            tools = ([i.get("priority_tool") or i.get("tool") for i in log.work_items(statuses=("due",))
-                      if i.get("call_id") in shown] if text else []) + xo_readers
+            # An item read in part may be read on by another tool than its
+            # own (the format's parser, W.ready_tool): that one is listed too.
+            # A shown row's tools are loaded as well (a gateway drops an
+            # unlisted name).
+            tools = ([t for i in log.work_items(statuses=("due",)) if i.get("call_id") in shown
+                      for t in (i.get("priority_tool") or i.get("tool"), W.ready_tool(i) if i.get("paged") else "")]
+                     if text else []) + xo_readers + [t for r in rows if r["call_id"] in shown
+                                                      for t in r["point"]["tools"]]
+            if self._refused_standing_line():
+                # The withdraw call the standing line names stays listed
+                # while the line stands: the turn's load keeps its namespace.
+                tools.append("claim.supersede")
             if tools:
                 # One load for the turn: the due items' tools and the readers
                 # the class block names, so the one's room is never made from
@@ -1814,34 +1923,71 @@ class Agent:
             self._log({"event": "work_order_turn_failed", "turn": turn, "error": str(e)[:200]})
         self._extracted_open_turn(turn)
 
+    def _frame_turn(self, turn: int) -> None:
+        """The system prompt follows the frame. Once the evidence has
+        switched a neutral brief to the incident frame
+        (core.indicators.frame_for), the block that says there is no owner
+        to remediate for is replaced by the block the frame gives now, so no
+        standing text contradicts the switch. Only the swap: the trace
+        entry, the seeded precautions and the note on the tool result are
+        made at the write (core.indicators.announce_evidence_frame). A
+        prompt without the neutral block costs one string test. Fail-open."""
+        try:
+            from core.case_config import NEUTRAL_OWNER_BLOCK, engagement_prompt_note
+            head = self.messages[0] if self.messages else None
+            text = head.get("content") if isinstance(head, dict) else None
+            if not isinstance(text, str) or NEUTRAL_OWNER_BLOCK not in text:
+                return
+            from core.indicators import frame_for
+            if frame_for(self.case_dir) != "incident":
+                return
+            block = engagement_prompt_note(self.case_dir)
+            if not block or block == NEUTRAL_OWNER_BLOCK:
+                return
+            head["content"] = text.replace(NEUTRAL_OWNER_BLOCK, block)
+            self._log({"event": "frame_block_swapped", "turn": turn, "frame": "incident"})
+        except Exception as e:  # noqa: BLE001
+            self._log({"event": "frame_turn_failed", "turn": turn, "error": str(e)[:200]})
+
     def _extracted_open_block(self, turn: int) -> tuple[str, list[str]]:
         """(block, the readers it names) of the extracted file classes no call
         has read and a read is offered on (offered_open), from the first finish
         deferral on; ("", []) before it or when none is left. Computed from the
-        trace each turn (extracted_outputs), never stored; recomputed only when
+        trace each turn (work_order.open_outputs: the files and formats the
+        open parts name offered first), never stored; recomputed only when
         the trace changed (its length or last call id), since a read or a new
-        output is a call. A background job whose outcome lands without a new
-        entry shows one turn late. Fail-open."""
+        output is a call, or the tasks file was written (a part closed
+        reorders the offer). A background job whose outcome lands without a
+        new entry shows one turn late. Fail-open."""
         if not self._closing_stage():
             return "", []
         try:
             from core.execution_log import log
             from core import work_order as W
             classes = self._open_classes_cached()
+            # A case without a tasks file gives a constant, never a raise:
+            # the block's try would blank it.
+            try:
+                from core.investigation_tasks import tasks_path
+                tasks_mark = tasks_path(self.case_dir).stat().st_mtime_ns
+            except Exception:  # noqa: BLE001
+                tasks_mark = None
             mark = (len(log._entries), log._entries[-1].get("call_id") if log._entries else None,
-                    getattr(self, "_oc_cache", (None,))[0])
+                    getattr(self, "_oc_cache", (None,))[0], tasks_mark)
             cached = getattr(self, "_xo_cache", None)
             if cached is None or cached[0] != mark:
-                from core.coverage_ledger import extracted_outputs, offered_open
-                outs = offered_open(extracted_outputs(self.case_dir, readers=True)) \
+                from core.coverage_ledger import offered_open
+                outs = offered_open(W.open_outputs(self.case_dir)) \
                     if getattr(self, "_finish_named_at", None) is not None else []
                 readers = list(dict.fromkeys(
                     str(name) for o in outs for pairs in (o.get("readers") or {}).values() for name, _m in pairs))
-                if classes:
+                if classes or (outs and self._leave_tool_on()):
                     # The leave tool and the readers the class block names
-                    # load together, so the call it asks for can arrive.
+                    # load together, so the call it asks for can arrive
+                    # (the extracted head names it too while the
+                    # disposition is on).
                     readers += ["coverage.set_evidence_disposition", "coverage.ledger_status"]
-                    readers += [r for g in classes for r in g.get("readers") or []]
+                    readers += [r for g in classes if g.get("installed", True) for r in g.get("readers") or []]
                 cached = self._xo_cache = (mark, "\n".join(W.open_work_lines({"parts": [], "derived": outs,
                                                                                "due": [], "classes": classes})),
                                            list(dict.fromkeys(readers)))
@@ -1850,17 +1996,67 @@ class Agent:
             self._log({"event": "extracted_open_turn_failed", "turn": turn, "error": str(e)[:200]})
             return "", []
 
+    @staticmethod
+    def _leave_tool_on() -> bool:
+        try:
+            from core.evidence_disposition import disposition_on
+            return disposition_on()
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _load_leave_tool(self) -> None:
+        """The leave tool's namespace, loaded wherever the extracted head
+        names the call (core.coverage_ledger.extracted_open_head), so the
+        call can arrive: a gateway drops a call to an unlisted name.
+        Fail-open."""
+        if not self._leave_tool_on():
+            return
+        try:
+            self._load_namespaces_for(["coverage.set_evidence_disposition", "coverage.ledger_status"])
+        except Exception:  # noqa: BLE001
+            pass
+
     def _extracted_open_turn(self, turn: int) -> None:
         """The class block (_extracted_open_block) shown each turn after the
         due items (the planned reads come first), superseding the standing
         copy; retired once none is left. A class named once at the deferral
         fades as the conversation grows, and only the last block of a turn
-        reliably steers a small model."""
+        reliably steers a small model. Being the turn's last block, it is
+        headed by the refused findings' line while one is open
+        (_refused_standing_line)."""
         text, _readers = self._extracted_open_block(turn)
         if text:
-            self._nudge("extracted_open", text)
+            line = self._refused_standing_line()
+            self._nudge("extracted_open", f"{line}\n{text}" if line else text)
         elif self._closing_stage():
             self._retire_nudge("extracted_open")
+
+    def _refused_standing_line(self) -> str:
+        """In the closing stage, while a refused finding is open: the one
+        line that names them as the step before any read
+        (core.work_order.refused_summary under REFUSED_STANDING), "" before
+        that stage and once none is open. It heads the turn's last block:
+        the class block when one stands (_extracted_open_turn), else the
+        work-order block (_work_order_headers). Those blocks list reads and
+        are the last word of every turn, while the refused findings' own
+        list stands in a finish deferral further up: without the line a
+        model reads on and the refused finding's supportable part is lost.
+        Read from the trace, again only when it grew (a record or a
+        withdrawal is an entry). Fail-open."""
+        if not (self.case_dir and self._closing_stage()):
+            return ""
+        try:
+            from core import work_order as W
+            from core.execution_log import log
+            mark = (len(log._entries), log._entries[-1].get("call_id") if log._entries else None)
+            cached = getattr(self, "_refused_line_cache", None)
+            if cached is None or cached[0] != mark:
+                refused = W.refused_findings(log, str(self.case_dir))[0]
+                cached = self._refused_line_cache = (
+                    mark, self.REFUSED_STANDING + W.refused_summary(refused) + "." if refused else "")
+            return cached[1]
+        except Exception:  # noqa: BLE001
+            return ""
 
     def _stall_work_order(self) -> tuple[bool, list[str]] | None:
         """(settled, due ready calls) for the stall ladder, None when the
@@ -1870,10 +2066,11 @@ class Agent:
             return None
         try:
             from core.execution_log import log
-            from core.work_order import counted_due, ready_call
+            from core.work_order import counted_due, ready_call, ready_tool
+            settled = self.work_order_settled()      # settles the series items first
             due = counted_due(log, self.case_dir)
-            return (self.work_order_settled(),
-                    [ready_call(i, self._tool_params(i.get("tool") or "")) for i in due[:6]])
+            return (settled,
+                    [ready_call(i, self._tool_params(ready_tool(i))) for i in due[:6]])
         except Exception:  # noqa: BLE001
             return None
 
@@ -1957,6 +2154,19 @@ class Agent:
             if not inventory_satisfied(case):
                 return
             done = Q.planned_task_ids(log)
+            from core import incident_map
+            if done and incident_map.views_on():
+                # A resume plans no question its trace planned; a map that lost
+                # those plans' views (deleted, rebuilt) gets them back from the
+                # plan replies. A failure here never stops the plan.
+                try:
+                    back = Q.replay_plan_views(case, log._entries, tasks, keep_declared=True)
+                    if back["replayed"] or back["refused"]:
+                        self._log({"event": "work_order_plan_views_replayed", "turn": turn,
+                                   "replayed": back["replayed"], "refused": back["refused"],
+                                   "notes": back["notes"][:10]})
+                except Exception as e:  # noqa: BLE001
+                    self._log({"event": "work_order_plan_views_replay_failed", "turn": turn, "error": str(e)[:200]})
             todo = [t for t in tasks if str(t.get("status") or "") in ACTIONABLE_STATUSES
                     and str(t["id"]) not in done]
             tools = Q.reading_tools()
@@ -2043,9 +2253,14 @@ class Agent:
                        "dropped": loc.get("dropped"), "error": loc.get("error", "")})
 
     def _work_order_headers(self, turn: int) -> list[str]:
-        """Lines at the head of the work-order block: the director's last
+        """Lines at the head of the work-order block: the refused findings'
+        line while one is open in the closing stage and no class block
+        follows to carry it (_refused_standing_line), the director's last
         loop-made review, the progress line and the estate counts."""
         lines: list[str] = []
+        refused = self._refused_standing_line()
+        if refused and not self._extracted_open_block(turn)[0]:
+            lines.append(refused)
         note = getattr(self, "_wo_director_line", "")
         if note:
             lines.append(note)
@@ -2059,6 +2274,16 @@ class Agent:
         if counts:
             lines += counts
             self._wo_count_lines = []
+        if self.case_dir:
+            # An address a claim cites, bound to no host, whose rows name a
+            # case host without a baseline profile: standing until a binding,
+            # or a disposition that names it and cites a call that showed or
+            # searched it (core.ioc_pivots.address_host_lines).
+            try:
+                from core.ioc_pivots import address_host_lines
+                lines += address_host_lines(str(self.case_dir))
+            except Exception:  # noqa: BLE001 - the block stands without it
+                pass
         pending = self._estate_pending()
         if pending:
             lines.append(pending)
@@ -2070,7 +2295,24 @@ class Agent:
                 count = ""
             if count:
                 lines.append(count)
+            # The review points no class line carries (a gap between two
+            # claims, a statement no claim settles), so the analyst sees
+            # them while it still reads; at the finish the list has them
+            # in full (core.work_order.open_work_lines).
+            lines += self._open_point_lines()
         return lines
+
+    def _open_point_lines(self) -> list[str]:
+        """core.work_order.point_header_lines, read each turn (a trace
+        scan; the ledger and the graph only while a point is open, the
+        statements only while a statement point is): every turn appends
+        entries, so a stamp over the trace would never hold."""
+        try:
+            from core import work_order as W
+            from core.execution_log import log
+            return W.point_header_lines(log, str(self.case_dir), getattr(self, "_wo_points", None))
+        except Exception:  # noqa: BLE001 - the block stands without the lines
+            return []
 
     def _at_progress_line(self, turn: int) -> None:
         """What runs with each progress line: the sources behind every
@@ -2208,7 +2450,7 @@ class Agent:
                     from core.execution_log import log
                     log.record_tool_call("<py>:coverage_count_indicators", False, False, 0, 1,
                                          stderr=f"estate count over {len(job['tables'])} tables failed: "
-                                                + job["error"])
+                                                + job["error"], source="count")
                 except Exception:  # noqa: BLE001 - the loop log holds it
                     pass
                 continue
@@ -2224,13 +2466,14 @@ class Agent:
         from core.execution_log import log
         from core.ioc_pivots import count_lines, record_counts
         case = str(self.case_dir)
-        record_counts(case, res["counts"])
+        record_counts(case, res["counts"], res.get("names"))
         summary = {i: {s: c.get("full") or c.get("name") for s, c in per.items()} for i, per in res["counts"].items()}
         cid = log.record_tool_call("<py>:coverage_count_indicators", True, False, 0, 0,
                                    stdout_excerpt=json.dumps({"why": why, "tables": len(tables),
-                                                              "counts": summary}, default=str)[:4000])
+                                                              "counts": summary}, default=str)[:4000],
+                                   source="count")
         log.annotate_tool_call(cid, kind="count")
-        lines = count_lines(case, res["counts"], sources=tables, new_tables=new_tables)
+        lines = count_lines(case, res["counts"], sources=tables, new_tables=new_tables, names=res.get("names"))
         self._log({"event": "estate_count", "turn": turn, "why": why, "indicators": len(indicators),
                    "tables": len(tables), "errors": len(res["errors"])})
         if not lines:
@@ -2249,9 +2492,9 @@ class Agent:
         try:
             from core.execution_log import log
             from core.middleware import DAIR_WINDOW
-            acts = [e for e in log._entries if e.get("type") in log.ACTION_TYPES]
+            acts = log.recent_actions(0)
             mark = int(getattr(self, "_progress_mark", 0) or 0)
-            from core.execution_log import action_key
+            from core.execution_log import action_key, is_result_record
             window = [e for e in acts if int(e.get("call_id") or 0) > mark]
             if len({action_key(e) for e in window}) < DAIR_WINDOW:
                 return ""
@@ -2264,8 +2507,9 @@ class Agent:
             # Each call as the read rule sees it: a background job's start by
             # the job's outcome (nothing while it runs), no analyst tool no read.
             jobs: dict = {}
+            # A call's result record is its second entry: one read, not two.
             reads = [r for r in (resolved_entry(self.case_dir, e, jobs) for e in window
-                                 if e.get("type") == "tool_call")
+                                 if e.get("type") == "tool_call" and not is_result_record(e))
                      if r is not None and reads_content(_entry_tool(r))
                      and str(r.get("args") or r.get("cmd") or "") not in earlier]
             failed = sum(1 for e in reads if _failed_attempt(e))
@@ -2308,10 +2552,18 @@ class Agent:
             from core.execution_log import log
             from core import work_order as W
             due = len(W.counted_due(log, str(self.case_dir)))
+            # A review point is no read and takes no ruling: counted apart,
+            # never among the read or the proposed items the director rules.
+            def count(status: str, point: bool = False) -> int:
+                return sum(1 for i in log.work_items(statuses=(status,)) if W.is_point(i) == point)
+            # Open by the one rule of a point's state: a withdrawn wording
+            # point's item stays proposed, a reopened one is resolved.
+            points = len(W.open_point_items(log, str(self.case_dir)))
             summary = (f"[loop review: {event.replace('_', ' ')}] The work order has {due} due reads; "
-                       f"{len(log.work_items(statuses=('resolved',)))} read, "
+                       f"{count('resolved')} read, "
                        f"{len(log.work_items(statuses=('failed',)))} failed, "
-                       f"{len(log.work_items(statuses=('proposed',)))} proposed.")
+                       f"{count('proposed')} proposed"
+                       + (f", {points} review points (no ruling applies)" if points else "") + ".")
             from core.deferred_intents import director_review_on
             if director_review_on():
                 # The analyst's own stated next reads reach the review, so a
@@ -2334,7 +2586,7 @@ class Agent:
             if added:
                 qs = sorted({t for i in added for t in i.get("task_ids") or []})
                 line += f"; added {len(added)} items" + (f" ({', '.join(qs[:6])})" if qs else "")
-            proposed = len(log.work_items(statuses=("proposed",)))
+            proposed = count("proposed")
             if proposed:
                 line += f"; {proposed} proposed kept"
             untracked = int(getattr(self, "_wo_not_tracked", 0) or 0)
@@ -2397,7 +2649,10 @@ class Agent:
         same arguments, marked as the repeat it is. The memo remembers a
         refusal as it remembers a success (core/call_memo.py); without that
         the identical call passed through each time and met the first
-        refusal word for word. Any other result passes through unchanged."""
+        refusal word for word. Any other result passes through unchanged,
+        and so does a refusal that waits for running background jobs
+        (core.call_memo.WAITS_FOR_JOBS): the same call is the right one once
+        they have ended, so it is neither counted nor marked."""
         memo = getattr(self, "_call_memo", None)
         if memo is None or not ('"success": false' in result[:300]
                                 and '"gate"' in result[:600]):
@@ -2407,7 +2662,8 @@ class Agent:
         except ValueError:
             return result
         gate = str(data.get("gate") or "") if isinstance(data, dict) else ""
-        if not gate:
+        from core.call_memo import WAITS_FOR_JOBS
+        if not gate or data.get(WAITS_FOR_JOBS):
             return result
         seen = memo.refused(memo.key(tc.name or "", tc.arguments or {}),
                             gate, turn=turn)
@@ -2428,7 +2684,7 @@ class Agent:
                      f"({seen.hits}x)")
         self._log({"event": "identical_refusal", "turn": turn, "tool": tc.name,
                    "gate": gate, "previous_turn": seen.turn, "times": seen.hits})
-        return json.dumps(data, indent=2)
+        return json.dumps(data, indent=2, ensure_ascii=False)
 
     def _result_still_in_context(self, tool_call_id: str) -> bool:
         """Is the tool result with this id still in the conversation with
@@ -2453,7 +2709,9 @@ class Agent:
                 entry = (log.index().by_call_id or {}).get(int(hit.trace_call_id))
             except Exception:  # noqa: BLE001
                 entry = None
-        cmd = str(entry.get("cmd") or "") if isinstance(entry, dict) else ""
+        if not isinstance(entry, dict):
+            entry = self._memo_entry(hit) or {}
+        cmd = str(entry.get("cmd") or "")
         if not cmd:
             # No trace entry to read (the result carried no call id): the
             # memo's own tool name decides, so a capped table result still
@@ -2461,17 +2719,27 @@ class Agent:
             from core.coverage_ledger import listed_tool_name
             name = listed_tool_name(str(getattr(hit, "tool", "") or ""))
             if name.startswith("table_"):
-                entry = {"cmd": f"<py>:table_{name}"}
-                cmd = entry["cmd"]
+                entry["cmd"] = cmd = f"<py>:table_{name}"
         if cmd.startswith("<py>:table_") or (cmd.startswith("<py>:") and "view_rows_shown" in entry):
             return rest_of_result_hint(entry, "", None)
+        # A search whose validity window is fixed in the past has no rest
+        # past the window, on disk or behind a narrower call: the hint says
+        # so. When the view of its output was cut as well, the part up to
+        # the window is still on disk, and the pointer to it comes first.
+        from tools._gates.universal_from_truncated import fixed_window_end, view_cut_reason
+        end = fixed_window_end(entry)
+        no_rest = rest_of_result_hint(entry, "", None) if end else ""
+        if end and not view_cut_reason(entry):
+            return no_rest
         if spill:
-            return (f"The complete output is on disk at {spill}: search it with "
+            rest = (f"The complete output is on disk at {spill}: search it with "
                     "strings.strings_grep or search.search_evidence for what you need, "
                     "or narrow the call so the whole answer fits.")
-        return ("Ask search.search_evidence for the detail you need, or narrow the call "
-                "(a subdirectory or inode, no recursion, a pattern or a column) so the "
-                "whole answer fits.")
+        else:
+            rest = ("Ask search.search_evidence for the detail you need, or narrow the call "
+                    "(a subdirectory or inode, no recursion, a pattern or a column) so the "
+                    "whole answer fits.")
+        return f"{rest} The call's output holds the entries up to {end} only. {no_rest}" if end else rest
 
     def _pointed_result_incomplete(self, hit) -> tuple[str, str]:
         """Why the result an identical call is pointed at was not a complete
@@ -2489,19 +2757,29 @@ class Agent:
             except Exception:  # noqa: BLE001
                 entry = None
         if not isinstance(entry, dict):
-            # The memoised result carries the tool's own flags.
-            try:
-                data = json.loads(hit.result or "")
-            except (TypeError, ValueError):
-                data = None
-            if not isinstance(data, dict):
+            entry = self._memo_entry(hit)
+            if entry is None:
                 return "", ""
-            entry = {"truncated": bool(data.get("truncated")),
-                     "view_truncated": bool(data.get("view_truncated")),
-                     "stdout": hit.result,
-                     "stdout_file": str(data.get("stdout_file") or "")}
         why = incomplete_reason(entry)
         return (why, str(entry.get("stdout_file") or "")) if why else ("", "")
+
+    @staticmethod
+    def _memo_entry(hit) -> dict | None:
+        """A trace-shaped entry from the memoised result's own flags, for a
+        hit whose trace entry cannot be read; None when the result is no
+        JSON object."""
+        try:
+            data = json.loads(hit.result or "")
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        return {"truncated": bool(data.get("truncated")),
+                "view_truncated": bool(data.get("view_truncated")),
+                "stdout": hit.result,
+                "stdout_file": str(data.get("stdout_file") or ""),
+                "result_meta": {k: data[k] for k in ("slack_window_fixed", "slack_window_end")
+                                if k in data}}
 
     @contextlib.contextmanager
     def _status_heartbeat(self):
@@ -2838,6 +3116,7 @@ class Agent:
         for ev in getattr(self.client, "transport_events", None) or []:
             if isinstance(ev, dict):
                 self._log({"event": "model_attempt_failed", **ev})
+        self._log_keep_warm_events()
         self._answered_in_process = True
         if getattr(resp, "refusal", None) is not None:
             return resp
@@ -3275,17 +3554,25 @@ class Agent:
             else:
                 result, auto_loaded = self.toolbox.call(tc.name, tc.arguments)
         self._close_work_items(tc.name, tc.arguments, _trace_mark)
+        elapsed = time.monotonic() - start
+        # Classified as the toolbox returned it, read past the notes before
+        # it (agent.toolbox.result_head: a copy note would hide the head).
+        head = result_head(result)
+        is_info = head.startswith("TOOL INFO")
+        is_error = (head.startswith(("TOOL ERROR", "ERROR"))
+                    and not is_info)
+        # A refusal is still an error to the model, which has to change the
+        # call, but nothing ran and nothing broke, so a reader reporting the
+        # run's health must not show it as damage: a gate, a protocol block
+        # (TOOL INFO, also counted as info) or the toolbox on the call's
+        # shape declined it (agent.toolbox.declined_by, the one reader).
+        is_refusal = bool(declined_by(result))
+        error_text = (_refusal_line(tc.name, result) if is_refusal
+                      else result[:200] if is_error else "")
+        if is_refusal:
+            self._refusals.append(error_text)
         if auto_loaded:
             result = "[namespace auto-loaded]\n" + result
-        elapsed = time.monotonic() - start
-        is_info = result.startswith("TOOL INFO")
-        is_error = (result.startswith(("TOOL ERROR", "ERROR"))
-                    and not is_info)
-        # A refusal of the call's own shape is still an error to the model —
-        # it has to correct the call — but the tool never ran and nothing
-        # broke, so a reader reporting the run's health must not show it as
-        # damage. See agent/toolbox.is_call_shape_refusal.
-        is_refusal = is_error and is_call_shape_refusal(result)
         self._tool_stats.append({"name": tc.name,
                                  "seconds": round(elapsed, 2),
                                  "error": is_error,
@@ -3299,7 +3586,7 @@ class Agent:
                                  # (kept separate from the "error" bool above,
                                  # which existing count-based consumers rely
                                  # on staying a bool).
-                                 "error_text": result[:200] if is_error else "",
+                                 "error_text": error_text,
                                  "info": is_info})
         # refresh the live counters per call, not per turn, so the dashboard
         # doesn't freeze during tool-heavy turns
@@ -3329,9 +3616,12 @@ class Agent:
         marking of a repeated identical refusal. ``in_context(tool_call_id)``
         says whether an earlier result is still in the caller's messages (an
         item starts fresh: nothing is). {"result", "kind": ran | replayed |
-        pointer | refused, "issue", "ran_clean"} and, for a call that ran,
-        "shown_rows" (the identities of the rows it showed the model, empty
-        unless it ran clean); the caller appends the result to its
+        pointer | refused, "issue", "ran_clean"}; for a memo answer, "read"
+        (the stored result raised no issue class, the ran path's rule for a
+        clean read of its inputs: the memo also holds results with an issue
+        whose success is not false, a time-cut scan); and, for a call that
+        ran, "shown_rows" (the identities of the rows it showed the model,
+        empty unless it ran clean); the caller appends the result to its
         messages."""
         from types import SimpleNamespace
         from core.call_memo import memoable
@@ -3345,6 +3635,8 @@ class Agent:
                 and not _STATEFUL_TOOL_RE.search(tc.name or "")
                 and memoable(tc.name or "")):
             _hit.hits += 1
+            from agent.tool_investigate import classify_tool_result
+            _read = classify_tool_result(tc.name, result_head(_hit.result)) is None
             if not (in_context or self._result_still_in_context)(_hit.tool_call_id):
                 # The earlier result has been compacted out of
                 # the conversation: hand it back rather than
@@ -3369,7 +3661,8 @@ class Agent:
                 if str(_hit.trace_call_id or "").isdigit():
                     self._close_work_items(tc.name, tc.arguments, 0,
                                            replay_of=int(_hit.trace_call_id))
-                return {"result": result, "kind": "replayed", "issue": None, "ran_clean": False}
+                return {"result": result, "kind": "replayed", "issue": None, "ran_clean": False,
+                        "read": _read}
             memo.pointers += 1
             _where = (f" (trace call id {_hit.trace_call_id})"
                       if _hit.trace_call_id else "")
@@ -3404,25 +3697,42 @@ class Agent:
             self._log({"event": "tool_result", "turn": turn,
                        "tool": tc.name, "result": result[:4000],
                        "gate": "identical_call"})
-            return {"result": result, "kind": "pointer", "issue": None, "ran_clean": False}
+            # The loop's own refusals run no tool, so they have no stat;
+            # the run log still lists them (the next persist carries them).
+            self._refusals.append(_refusal_line(tc.name, result))
+            return {"result": result, "kind": "pointer", "issue": None, "ran_clean": False,
+                    "read": _read}
         if before_run is not None:
             refusal = before_run(tc.name, tc.arguments)
             if refusal is not None:
+                self._refusals.append(_refusal_line(tc.name, refusal))
                 return {"result": refusal, "kind": "refused", "issue": None, "ran_clean": False}
-        from agent.toolbox import take_shown_rows, take_shown_source
+        from agent.toolbox import take_shown_records, take_shown_rows, take_shown_source
         take_shown_rows()                       # nothing an earlier call on this thread left
         take_shown_source()
+        take_shown_records()
         result = self._run_tool(tc)
         _shown = take_shown_rows()
         _shown_source = take_shown_source()
+        # The records the call showed and returned, whole (the pivot ledger).
+        _shown_records = take_shown_records()
+        # What the pivot ledger says of a pair the call left owed and why
+        # (observe_search's notes), appended to the result the model reads.
+        _pivot_notes: list[str] = []
+        # The toolbox's own text, past the notes put before it (the copy
+        # note, the loop's auto-load line; agent.toolbox.result_head): every
+        # test below of how the call ended reads it, or a note would hide a
+        # failure's or a block's head. The model, the memo and the caller
+        # get the noted text.
+        own = result_head(result)
         _ran_clean = (
-            not result.startswith(("TOOL ERROR", "ERROR", "TOOL INFO"))
-            and '"success": false' not in result[:200]
-            and not (_PROTOCOL_MARKER and _PROTOCOL_MARKER in result[:300])
+            not own.startswith(("TOOL ERROR", "ERROR", "TOOL INFO"))
+            and '"success": false' not in own[:200]
+            and not (_PROTOCOL_MARKER and _PROTOCOL_MARKER in own[:300])
             # An answer deferred to the memory batch ran nothing: never
             # memoised, so the same call reaches the wrapper again and
             # gets the batch's answer (tools/volatility._in_batch).
-            and not _DEFERRED_RE.search(result[:400]))
+            and not _DEFERRED_RE.search(own[:400]))
         if _ran_clean:
             if (not _STATEFUL_TOOL_RE.search(tc.name or "")
                     and memoable(tc.name or "")):
@@ -3430,9 +3740,9 @@ class Agent:
                          result=result, tool=tc.name or "",
                          args=tc.arguments or {})
         from agent.tool_investigate import classify_tool_result, input_paths
-        issue = classify_tool_result(tc.name, result)
+        issue = classify_tool_result(tc.name, own)
         if issue:
-            issue["inputs"] = input_paths(tc.arguments)
+            issue["inputs"] = input_paths(tc.name or "", tc.arguments)
         # Coverage ledger: successful probes move unseen→probed.
         # A middleware protocol refusal (the DAIR window, the
         # deferred backlog, input scale, context budget,
@@ -3440,8 +3750,12 @@ class Agent:
         # ran no tool: it credits no probe, no search, no derived
         # output and no image open. A tool error or a failed
         # read still records its failure below.
-        _blocked = (result.startswith("TOOL INFO")
-                    or bool(_PROTOCOL_MARKER and _PROTOCOL_MARKER in result[:300]))
+        # The handle door's absence refusal did not run the called tool
+        # either: it opens or fails no image (core.contents_index).
+        from core.contents_index import is_absence_refusal
+        _blocked = (own.startswith("TOOL INFO")
+                    or bool(_PROTOCOL_MARKER and _PROTOCOL_MARKER in own[:300])
+                    or is_absence_refusal(own))
         if self.case_dir and issue is None and not _blocked:
             try:
                 from core.coverage_ledger import (
@@ -3466,18 +3780,18 @@ class Agent:
                         parse_tool_result_success,
                     )
                     _ok, _err = parse_tool_result_success(
-                        result)
+                        own)
                 except Exception:
-                    _ok = not result.startswith((
+                    _ok = not own.startswith((
                         "TOOL ERROR", "ERROR",
                     ))
-                    _err = "" if _ok else result[:300]
+                    _err = "" if _ok else own[:300]
                 observe_tool_paths(
                     self.case_dir,
                     tool_name=tc.name,
                     cmd_or_args=_args_blob,
                     success=_ok,
-                    result_text=result,
+                    result_text=own,
                 )
                 if _ok:
                     try:
@@ -3487,7 +3801,7 @@ class Agent:
                         _derived = register_derived_outputs(
                             self.case_dir, tool_name=tc.name,
                             arguments=tc.arguments or {},
-                            result_text=result)
+                            result_text=own)
                         if _derived:
                             self._log({
                                 "event": "derived_outputs_registered",
@@ -3508,7 +3822,8 @@ class Agent:
                         _closed = observe_search(
                             self.case_dir,
                             blob=f"{tc.name} {_args_blob}",
-                            result=result)
+                            result=result, shown=_shown_records,
+                            notes=_pivot_notes)
                         if _closed:
                             self._log({
                                 "event": "ioc_pivot_searched",
@@ -3539,6 +3854,27 @@ class Agent:
                         "tool": tc.name,
                         "error": str(_acc_err)[:300],
                     })
+                # A memory tool's reading settles an image both
+                # tool families could have read as memory
+                # (core.evidence_profile; the disk side is
+                # settled with the open above).
+                try:
+                    from core.evidence_profile import (
+                        settle_kind_from_tool,
+                    )
+                    if settle_kind_from_tool(
+                            self.case_dir, tc.name, _args_blob, result):
+                        self._log({
+                            "event": "evidence_kind_settled",
+                            "turn": turn, "tool": tc.name,
+                            "class": "memory",
+                        })
+                except Exception as _kind_err:  # noqa: BLE001
+                    self._log({
+                        "event": "evidence_kind_settle_failed",
+                        "turn": turn, "tool": tc.name,
+                        "error": str(_kind_err)[:300],
+                    })
             except Exception as _cov_err:
                 # A ledger that silently stops moving is how
                 # "coverage floor not met" ambushes the
@@ -3548,6 +3884,8 @@ class Agent:
                     "turn": turn, "tool": tc.name,
                     "error": str(_cov_err)[:300]})
         result = self._note_repeated_refusal(tc, result, turn)
+        if _pivot_notes:
+            result = result + "\n" + "\n".join(dict.fromkeys(_pivot_notes))
         # The rows the call showed the model (core.shown_rows), for an item's
         # progress; none for a call that did not run clean.
         return {"result": result, "kind": "ran", "issue": issue, "ran_clean": _ran_clean,
@@ -3651,7 +3989,8 @@ class Agent:
         evidence-compat refusal of an item's own ready call closes it as
         failed (read from the call_abandoned entry, before any protocol
         skip). A replayed call closes by the original call's entry. Every
-        id closed is movement for the neglect streak. Fail-open."""
+        id closed, and every item whose read in part a next page took
+        farther, is movement for the neglect streak. Fail-open."""
         try:
             from core.deferred_intents import work_order_on
             if not work_order_on():
@@ -3666,13 +4005,17 @@ class Agent:
                 abandoned = [e for e in new if e.get("type") == "call_abandoned"]
             if not calls and not abandoned:
                 return
+            paged: set = set()
             closed = log.close_items_for_call(tool, args or {}, calls, abandoned,
-                                              closing_call_id=replay_of)
-            if closed:
+                                              closing_call_id=replay_of, paged=paged)
+            if closed or paged:
+                # A next page of an item read in part is movement too; the
+                # same page again is none (core.coverage_ledger.extent_key).
                 moved = getattr(self, "_wo_moved", None)
                 if moved is None:
                     moved = self._wo_moved = set()
                 moved.update(closed)
+                moved.update(paged)
         except Exception as e:  # noqa: BLE001
             self._log({"event": "work_order_close_failed", "tool": tool, "error": str(e)[:200]})
 
@@ -4015,13 +4358,14 @@ class Agent:
             lines.append("Open investigation tasks:")
             lines += [f"  - {t}" for t in open_tasks]
         try:
-            from core.coverage_ledger import EXTRACTED_OPEN_HEAD, extracted_lines, extracted_outputs
-            _extracted = extracted_lines([o for o in extracted_outputs(self.case_dir, readers=True) if o["open"]],
-                                         only_open=True)
+            from core import work_order as W
+            from core.coverage_ledger import extracted_lines, extracted_open_head
+            _extracted = extracted_lines(W.open_outputs(self.case_dir), only_open=True)
         except Exception:  # noqa: BLE001
             _extracted = []
         if _extracted:
-            lines.append(EXTRACTED_OPEN_HEAD)
+            self._load_leave_tool()
+            lines.append(extracted_open_head())
             lines += [f"  - {x}" for x in _extracted]
         lines.append(
             "If you have genuinely exhausted what the evidence supports, "
@@ -4030,90 +4374,169 @@ class Agent:
         )
         return "\n".join(lines)
 
+    # The one finish deferral's head; the class clause joins it while content
+    # classes stand open (their ending is the stop label,
+    # core.investigation_exit: stopped_undecided).
+    FINISH_HEAD = ("atlas_finish deferred: work is still open. This is not a hard stop: act on the list below in "
+                   "its order; atlas_finish called again with nothing changed ends the run, and the report states "
+                   "what stays open.")
+    # The two parts of the deferral, numbered so the refused findings are
+    # handled before the reads: a refused finding left unhandled is lost.
+    FINISH_REFUSED_HEAD = ("1. Refused findings, not on the record: handle each now, before any read below: record "
+                           "it again as its line says, or withdraw it with the call its line gives. One left "
+                           "unhandled is reported as lost.")
+    FINISH_REST_HEAD = "2. The rest of the open work:"
+    # The rest in a deferral that lists the refused findings alone: every
+    # kind with its count (core.work_order.rest_counts), and atlas_finish
+    # named only as the step after the handling: offered before it, a small
+    # model calls it to see the list, and a finish right after a deferral
+    # ends the run.
+    FINISH_REST_COUNT = ("2. The rest of the open work, not listed here: {counts}. Once the refused findings above "
+                         "are handled, atlas_finish lists it.")
+    FINISH_CLASS_CLAUSE = (" Content classes with neither a read nor a reason stand open: read one file of each, or "
+                           "leave its label with a checked reason (one call per label across hosts); while one "
+                           "stands the run cannot end as finished, and it ends as stopped, with them listed for a "
+                           "person to decide.")
+    # The refused findings at the head of the closing stage's last block
+    # (_refused_standing_line), before core.work_order.refused_summary.
+    REFUSED_STANDING = "Before any read listed above or below, handle the refused findings: "
+
     def _finish_open_work_check(self) -> str:
-        """The finish is deferred while the run still owes work no deferral
-        has named yet (core.work_order.open_work: open question parts,
-        extracted file classes no call read, due reads). It passes when the
-        list is empty, when everything on it was named before, and when the
-        model made no call since the last deferral: atlas_finish called again
-        right away always ends the run, and the report states what stays open
-        (ATLAS_WORK_ORDER). Never a count: each further deferral needs model
-        work and an item no deferral named. Before the list, each open refused
-        finding defers the finish once on its own line
-        (core.work_order.refused_deferral, recorded on the refusal's trace
-        entry): a finding the run lost is acted on or let go one at a time,
-        not read as one line among due reads. Then the parsed outputs no row
-        of which was looked at defer it once together
-        (core.work_order.parsed_deferral, once per set of outputs, recorded
-        on the trace), so the outputs are not read as lines among due reads
-        either."""
+        """The finish is deferred once for everything the run still owes
+        that no earlier deferral named, in one message (core.work_order
+        .open_work): every open refused finding in full (refused_block, the
+        state on each refusal's trace entry, once per finding text), then the
+        open question parts, the extracted outputs no call read, the parsed
+        outputs no row of which was looked at (once per set, recorded on the
+        trace), the content classes with neither a read nor a reason, and the
+        due reads with the work-order block, which lists only the due items
+        no deferral showed yet while there are any (an item shown before
+        beside them is the one a model resumes), else the rank order, at
+        most BLOCK_ITEMS: a due item it did not show is not named, so a
+        later deferral, after model work, shows the rest; the turn's own
+        block lists the same items until the model makes a call. It passes when nothing on the list is new, or when
+        the model made no call since the last deferral: atlas_finish called
+        again right away always ends the run, and the report states what
+        stays open (ATLAS_WORK_ORDER). Never a count: each further deferral
+        needs model work and an item no deferral named.
+        One message, so a list of refused findings costs one turn instead of
+        two per finding; inside it the refused findings come first, the run's
+        own results lost unless recorded or withdrawn. With classes open and
+        the same set as last named, the run is let out (the ending carries
+        the stop label). A review the finish owes runs first
+        (_maybe_rereview), so the list is read after it.
+
+        While a refused finding is open, the deferral lists the refused
+        findings alone: the head, their block, and the rest as one line of
+        counts by kind (FINISH_REST_COUNT), with no ready read call beside
+        them; it names only the refused findings, so nothing of the rest is
+        marked as shown. A refused finding that shares its one deferral with
+        the due reads is passed over for them, and its supportable part
+        ends as a gap line. That form comes again at every finish before
+        which the open work moved: a key opened or closed (classes too), a
+        refused finding refused again (a new call) or covered in part (its
+        missing names shrank). Moved or not, a finish with no model call
+        since the last deferral ends the run. With nothing moved, the form
+        above follows once per item no deferral named, refused findings
+        first, and the finish after it passes. So every repeat needs a model
+        call that changed the open work: behaviour ends it, never a count.
+        Limit: a model that reads on and never handles a refused finding is
+        shown the rest by kind and count only, never line by line, at a
+        finish; each turn's own blocks list the reads and classes."""
+        self._maybe_rereview()
         try:
             from core.execution_log import log
             from core import work_order as W
             work = W.open_work(log, self.case_dir)
             keys = W.open_work_keys(work)
+            ckeys = W.open_class_keys(work)
         except Exception:  # noqa: BLE001
             return ""
+        refused = work.get("refused") or []
         try:
-            alone = W.refused_deferral(log, work.get("refused") or [])
+            refused_new = W.refused_pending(log, refused)
         except Exception:  # noqa: BLE001
-            alone = ""
-        if alone:
-            return alone
+            refused_new = []
         try:
-            parsed = W.parsed_deferral(log, work.get("parsed") or [])
+            parsed_new = W.parsed_pending(log, work.get("parsed") or [])
         except Exception:  # noqa: BLE001
-            parsed = ""
-        if parsed:
-            return parsed
-        classes = self._class_deferral(work)
-        if classes:
-            return classes
+            parsed_new = []
         named = getattr(self, "_finish_named", frozenset())
+        named_classes = getattr(self, "_finish_classes_named", frozenset())
         calls = getattr(self, "_model_calls", 0)
-        if not keys or keys <= named or calls == getattr(self, "_finish_named_at", None):
+        # What the refused findings' own deferral answers to: the open work
+        # by key and each refused finding by its call and missing names.
+        state = (keys | ckeys, frozenset((r["call_id"], tuple(r.get("missing") or ())) for r in refused))
+        led = bool(refused) and state != getattr(self, "_finish_refused_state", None)
+        fresh = led or bool(refused_new or parsed_new or (ckeys and ckeys != named_classes) or (keys - named))
+        if not fresh or calls == getattr(self, "_finish_named_at", None):
+            if ckeys and ckeys == named_classes:
+                self._log({"event": "finish_undecided_classes", "classes": len(ckeys)})
             return ""
-        self._finish_named = named | keys
-        self._finish_named_at = calls
-        lines = ["atlas_finish deferred: work is still open. This is not a hard stop: atlas_finish called again "
-                 "right away ends the run, and the report states what stays open.", *W.open_work_lines(work)]
+        self._finish_refused_state = state if refused else None
+        if refused:
+            try:
+                # Each refused line names its withdraw call, and the claim
+                # namespace is in neither the core set nor the control plane:
+                # it loads with the deferral, so the call can arrive.
+                self._load_namespaces_for(["claim.supersede"])
+            except Exception:  # noqa: BLE001
+                pass
+        if led:
+            try:
+                led_lines = W.refused_block(log, refused, refused_new, self.FINISH_REFUSED_HEAD)
+                counts = W.rest_counts(work)
+            except Exception:  # noqa: BLE001 - the form below lists them with the rest
+                led_lines, counts = [], ""
+            if led_lines:
+                self._finish_named = named | {k for k in keys if k[0] == "refused"}
+                self._finish_named_at = calls
+                self._finish_shown = []
+                return "\n".join([self.FINISH_HEAD + (self.FINISH_CLASS_CLAUSE if ckeys else ""), *led_lines,
+                                  *([self.FINISH_REST_COUNT.format(counts=counts)] if counts else [])])
+        block, shown = "", []
         if work["due"]:
             try:
-                text, _shown = W.work_order_block(log, self.case_dir, self._tool_params)
+                block, shown = W.work_order_block(
+                    log, self.case_dir, self._tool_params,
+                    only=[i.get("call_id") for i in work["due"] if ("item", i.get("call_id")) not in named])
             except Exception:  # noqa: BLE001
-                text = ""
-            if text:
-                lines.append(text)
-        return "\n".join(lines)
-
-    def _class_deferral(self, work: dict) -> str:
-        """The class guard, its own step before the generic list: the
-        content classes with neither a read nor a reason (open_class_keys)
-        defer the finish while their set differs from the set the last
-        class deferral named (a read or a leave changes it, a listing does
-        not); the identical set lets the model out, and the ending then
-        carries the stop label (core.investigation_exit: stopped_undecided),
-        never a finished run. No count, no clock. The leave tool's
-        namespace is loaded with the deferral, so the call it names can
-        arrive."""
-        from core import work_order as W
-        ckeys = W.open_class_keys(work)
-        if not ckeys:
-            return ""
-        named = getattr(self, "_finish_classes_named", frozenset())
-        if ckeys == named:
-            self._log({"event": "finish_undecided_classes", "classes": len(ckeys)})
-            return ""
-        self._finish_classes_named = ckeys
+                block, shown = "", []
+            try:
+                # The count's write stands apart: a built block is shown and
+                # its items named even when the trace could not be written.
+                W.mark_presented(log, shown, set(shown))
+            except Exception:  # noqa: BLE001
+                pass
+        # A due item the block did not show is not named (shown = named); with
+        # no block at all every key is, so the list cannot hold the run.
+        unshown = {("item", i.get("call_id")) for i in work["due"] if i.get("call_id") not in shown} if block else set()
+        self._finish_named = named | (keys - unshown)
+        self._finish_named_at = calls
+        self._finish_shown = list(shown)
+        if ckeys:
+            self._finish_classes_named = ckeys
+            try:
+                # The leave tool's namespace loads with the deferral, so the
+                # call it names can arrive.
+                self._load_namespaces_for(["coverage.set_evidence_disposition", "coverage.ledger_status"])
+            except Exception:  # noqa: BLE001
+                pass
+        elif work["derived"]:
+            self._load_leave_tool()
+        lines = [self.FINISH_HEAD + (self.FINISH_CLASS_CLAUSE if ckeys else "")]
+        refused_lines = []
         try:
-            self._load_namespaces_for(["coverage.set_evidence_disposition", "coverage.ledger_status"])
+            refused_lines = W.refused_block(log, work.get("refused") or [], refused_new, self.FINISH_REFUSED_HEAD)
+            if parsed_new:
+                W.mark_parsed_deferred(log, parsed_new)
         except Exception:  # noqa: BLE001
             pass
-        return "\n".join([
-            "atlas_finish deferred: content classes with neither a read nor a reason stand open. Read one file "
-            "of each, or leave its label with a checked reason (one call per label across hosts). The run cannot "
-            "end as finished while one stands; atlas_finish called again with the same classes open ends the run "
-            "as stopped, with them listed for a person to decide.", *W.class_lines(work)])
+        rest = W.open_work_lines({**work, "refused": []})
+        lines += refused_lines + ([self.FINISH_REST_HEAD] if refused_lines and rest else []) + rest
+        if block:
+            lines.append(block)
+        return "\n".join(lines)
 
     def _closing_stage(self) -> bool:
         """Whether the run is closing: a finish was deferred, the class guard
@@ -4154,11 +4577,19 @@ class Agent:
         appears; a listing reads no file and closes none). The first turn
         that closes nothing is closed out: progress decides, never a count.
         Each time it waits the model is shown the list as it stands, headed
-        by the one next read (core.work_order.close_out_head). Without the
-        work order, or once the clock ran out, the close-out never waits."""
+        by the one next step (core.work_order.close_out_head: the refused
+        findings while one is open, else the one next read). A reply the
+        loop asks again for (a cut-off, a malformed, empty or dropped call, a
+        call narrated in prose, a cut tool list) is no answer: the close-out
+        keeps waiting, and after the finish's own deferral it waits for the
+        next reply. Without the work order, or once the clock ran out, the
+        close-out never waits."""
         from core.deferred_intents import work_order_on
         if wall_expired or not self.case_dir or not work_order_on():
             return False
+        # Before the keys are read: a review that opens or closes a point
+        # this turn must be in the set the hold compares next turn.
+        self._maybe_rereview()
         try:
             from core import work_order as W
             from core.execution_log import log
@@ -4167,16 +4598,38 @@ class Agent:
         except Exception:  # noqa: BLE001
             return False
         calls = getattr(self, "_model_calls", 0)
+        replies = getattr(self, "_model_replies", 0)
         last = getattr(self, "_close_hold", None)
         text = self._finish_open_work_check()
         if text:
+            msg = W.close_out_head(work) + "\n" + text
             self._close_hold = (keys, calls)
-            self._nudge("close_out_deferred", W.close_out_head(work) + "\n" + text)
+            self._close_hold_shown = (replies, msg)
+            self._nudge("close_out_deferred", msg)
             self._log({"event": "close_out_deferred", "turn": turn, "open": len(keys)})
             return True
-        if last is not None and keys and calls != last[1] and keys < last[0]:
+        shown = getattr(self, "_close_hold_shown", None)
+        if shown is not None and keys and shown[0] == replies:
+            # No reply taken as the model's turn since the list was shown:
+            # each reply since was one the loop asked again for (cut off,
+            # malformed, empty or dropped, narrated, at a cut list). That is
+            # no answer, so the close-out waits. The deferral was marked as
+            # named when it was built and cannot be rebuilt, so the shown
+            # text is kept; it is shown again only when its standing copy is
+            # gone, which keeps the failure's own ask the last word. The
+            # finish's deferral (empty text) stands as its tool result.
             self._close_hold = (keys, calls)
-            self._nudge("close_out_deferred", "\n".join([W.close_out_head(work), *W.open_work_lines(work)]))
+            if shown[1] and not self._nudge_stands("close_out_deferred", shown[1]):
+                self._nudge("close_out_deferred", shown[1])
+            self._log({"event": "close_out_unanswered", "turn": turn, "open": len(keys)})
+            return True
+        if last is not None and keys and calls != last[1] and keys < last[0]:
+            msg = "\n".join([W.close_out_head(work), *W.open_work_lines(work)])
+            self._close_hold = (keys, calls)
+            self._close_hold_shown = (replies, msg)
+            if work.get("derived"):
+                self._load_leave_tool()
+            self._nudge("close_out_deferred", msg)
             self._log({"event": "close_out_held", "turn": turn, "open": len(keys)})
             return True
         return False
@@ -4282,6 +4735,59 @@ class Agent:
             self._log({"event": "pre_report_check_failed", "error": str(e)[:200]})
             return None
 
+    def _standing_findings_text(self, entries: list) -> tuple[str, list[int]]:
+        """The findings the run asserts, as the loop gives them to a review
+        it runs itself, and their trace ids: a finding another replaced is
+        left out, and each is read as the graph holds it (a claim
+        superseded or withdrawn is not standing, another tier is that
+        tier). The id in front is the finding's trace id, which a review
+        line may name for its claim (core.review_rulings.claim_ref)."""
+        from core.claim_graph import asserted_finding_entries
+        from core.execution_log import log
+        findings = [e for e in entries if e.get("type") == "finding"]
+        replaced = {int(e["replaces_call_id"]) for e in findings if e.get("replaces_call_id")}
+        standing = asserted_finding_entries(
+            [e for e in findings if int(e.get("call_id") or 0) not in replaced], log.case_dir())
+        text = "\n".join(
+            f"[{e.get('call_id')}] {str(e.get('confidence') or '').upper()}: "
+            f"{' '.join(str(e.get('description') or '').split())}" for e in standing)
+        return text, [int(e["call_id"]) for e in standing]
+
+    def _maybe_rereview(self) -> None:
+        """The review a finish owes, run in-process and traced with source
+        "loop", once per findings fingerprint (tools.reasoning
+        .rereview_due): review points are open, a statement of the
+        analyst has no ruling or a span between dated claims has none, and
+        the findings are other than the newest review read. A point closes
+        only by a review line, so without it a
+        finding recorded after a point prints beside a "not determined" it
+        settles. Called first by the finish check and the close-out hold;
+        a second call for the same findings does nothing. In a phase the
+        review refuses in, nothing is called and the skip is logged (a
+        refused call would count toward the refuse latch). Behaviour, not a
+        count: no new finding, no review."""
+        try:
+            from core.execution_log import log
+            from tools.reasoning import reason_synthesize, rereview_due
+            fp, skip = rereview_due(log)
+            if skip and skip != getattr(self, "_rereview_skip", None):
+                self._rereview_skip = skip
+                self._log({"event": "rereview_skipped", "reason": skip})
+            if not fp or fp == getattr(self, "_rereview_fp", None):
+                return
+            self._rereview_fp = fp
+            entries = list(log._entries)
+            text, ids = self._standing_findings_text(entries)
+            out = reason_synthesize(findings=text, investigation_summary=self._spine_summary(entries),
+                                    input_call_ids=ids)
+            cid = int((out or {}).get("_atlas_call_id") or 0)
+            if cid:
+                log.update_reason_call(cid, source="loop")
+            self._log({"event": "rereview", "synthesize_call_id": cid,
+                       "success": bool(isinstance(out, dict) and out.get("success"))})
+        except Exception as e:  # noqa: BLE001 - the finish goes on without the review
+            self._log({"event": "rereview_failed", "error": f"{type(e).__name__}: {e}"[:200]})
+
     def _close_out_spine(self, turn: int, checked: dict, *, need_dair: bool = True) -> dict:
         """At the report-stall close-out, supply the synthesis the verdict
         names as missing: the reviewer's read is Atlas's reason role's work,
@@ -4307,18 +4813,14 @@ class Agent:
             # The frontier has no director, so no dair_call to wait for.
             if need_dair and not any(e.get("type") == "dair_call" for e in entries):
                 return skipped("no dair_call in the trace")
-            findings = [e for e in entries if e.get("type") == "finding"]
-            replaced = {int(e["replaces_call_id"]) for e in findings if e.get("replaces_call_id")}
-            standing = [e for e in findings if int(e.get("call_id") or 0) not in replaced]
-            if not standing:
+            # As the run asserts them (_standing_findings_text).
+            text, standing_ids = self._standing_findings_text(entries)
+            if not standing_ids:
                 return skipped("no finding to synthesise")
-            text = "\n".join(
-                f"[{e.get('call_id')}] {str(e.get('confidence') or '').upper()}: "
-                f"{' '.join(str(e.get('description') or '').split())}" for e in standing)
             from tools.reasoning import reason_synthesize
             out = reason_synthesize(findings=text,
                                     investigation_summary=self._spine_summary(entries),
-                                    input_call_ids=[int(e["call_id"]) for e in standing])
+                                    input_call_ids=standing_ids)
             cid = int((out or {}).get("_atlas_call_id") or 0)
             if cid:
                 log.update_reason_call(cid, source="loop")
@@ -4333,7 +4835,9 @@ class Agent:
     def _spine_summary(self, entries: list) -> str:
         """What was read, in counts: tool calls, the coverage ledger and the
         disk media's access stage."""
-        bits = [f"{sum(1 for e in entries if e.get('type') == 'tool_call')} tool calls in the trace"]
+        from core.execution_log import is_result_record
+        bits = [f"{sum(1 for e in entries if e.get('type') == 'tool_call' and not is_result_record(e))}"
+                " tool calls in the trace"]
         try:
             from core.coverage_ledger import coverage_stats, load_ledger
             stats = coverage_stats(load_ledger(self.case_dir)) if self.case_dir else {}
@@ -4375,15 +4879,20 @@ class Agent:
         return bool(res.get("written"))
 
     def _finish_status(self, stopped_reason: str) -> str:
-        """Classify exit via the single Done owner in investigation_exit."""
-        from core.investigation_exit import classify_finish_status
-        return classify_finish_status(
+        """Classify exit via the single Done owner in investigation_exit.
+        Why the label is not ``complete`` is kept beside it
+        (``_finish_reasons``, the run's stats and run_end record)."""
+        from core.investigation_exit import finish_verdict
+        self._settle_series()
+        label, self._finish_reasons = finish_verdict(
             stopped_reason,
             case_dir=self.case_dir,
             report_written=self._report_written(),
             synthesize_ok=self._successful_synthesize_this_run(),
             pre_report_ready=self._pre_report_ready(),
+            since=getattr(self, "_started_at", "") or "",
         )
+        return label
 
     # ── main loop ────────────────────────────────────────────────────────
 
@@ -4396,10 +4905,31 @@ class Agent:
             return self._refuse_loop_mode(mode, refusal)    # before any run state is written
         self._loop_mode = mode
         self._run_setup(system_prompt, user_message, mode)
-        if mode == "frontier":
-            from agent.frontier import FrontierRun
-            return FrontierRun(self).run()
-        return self._run_turns()
+        try:
+            if mode == "frontier":
+                from agent.frontier import FrontierRun
+                return FrontierRun(self).run()
+            return self._run_turns()
+        finally:
+            self._end_keep_warm()
+
+    def _end_keep_warm(self) -> None:
+        """The analyst's keep-warm off: no later call opts in (a chat turn
+        on this Agent), no ping goes after this, and a cycle that ended early
+        reaches the trace."""
+        self._keep_warm_turns = False
+        stop = getattr(self.client, "stop_keep_warm", None)
+        if callable(stop):
+            stop()
+        self._log_keep_warm_events()
+
+    def _log_keep_warm_events(self) -> None:
+        """Each keep-warm cycle that ended on a failed ping or its stop count
+        (LLMHubClient.keep_warm_events) as one trace event."""
+        drain = getattr(self.client, "keep_warm_events", None)
+        for ev in (drain() if callable(drain) else None) or []:
+            if isinstance(ev, dict):
+                self._log({"event": "keep_warm_ended", **ev})
 
     def _loop_mode_refusal(self, mode: str) -> str:
         """Why this run cannot start in ``mode`` ("" when it can): the
@@ -4442,8 +4972,9 @@ class Agent:
     def _refuse_loop_mode(self, mode: str, msg: str) -> str:
         self.ui.warn(msg)
         self._log({"event": "loop_mode_refused", "mode": mode, "reason": msg})
+        # The record carries the refusal's text, so its reader says which one.
         self.stats = {"stopped_reason": "loop_mode_refused", "finish_status": "loop_mode_refused",
-                      "turns": 0, "duration_seconds": 0.0}
+                      "turns": 0, "duration_seconds": 0.0, "error": msg}
         return msg
 
     def _run_setup(self, system_prompt: str, user_message: str, mode: str = "conversation") -> None:
@@ -4481,6 +5012,7 @@ class Agent:
                 pass
         self._run_start = time.monotonic()      # the escape compares the wall clock between pauses
         self._tool_stats = []
+        self._refusals = []
         # The report ladder reads this run's own gate verdicts only.
         self._run_since = self._last_call_id()
         # Every successful read-only call of the run, keyed on the tool and
@@ -4502,6 +5034,7 @@ class Agent:
 
     def _run_turns(self) -> str:
         """The conversation loop."""
+        self._keep_warm_turns = True
         memo = self._call_memo
         run_start = self._run_start
         finish_summary = ""
@@ -4752,11 +5285,13 @@ class Agent:
                                "error": str(_e)[:200]})
                 # IOC pivots: indicators recorded in beliefs must be carried
                 # back across the evidence that could corroborate them —
-                # including other hosts' material. Re-derived every turn so
-                # an indicator found this turn is owed searches next turn,
-                # and nudged only while work is actually outstanding
-                # (core/ioc_pivots.py). Fail-open: a pivot ledger problem
-                # must never stop an investigation.
+                # including other hosts' material. Re-derived every turn.
+                # Under the estate count (the default) the ledger is counted
+                # and nothing is owed; with it off an indicator found this
+                # turn is owed searches next turn, and nudged only while
+                # work is actually outstanding (core/ioc_pivots.py).
+                # Fail-open: a pivot ledger problem must never stop an
+                # investigation.
                 if self.case_dir:
                     try:
                         from core.ioc_pivots import (
@@ -4867,7 +5402,10 @@ class Agent:
                         # unread artefacts proposals (_derive_work_items).
                         _clashes = [] if _wo else [c for c in contradicted_absence_claims(self.case_dir)
                                                    if not c.get("hostless")]
-                        _unread = (unexamined_high_value(self.case_dir)
+                        # The list whole: the nudge folds one host's
+                        # same-named rows and cuts its lines, not the rows
+                        # (format_value_nudge).
+                        _unread = (unexamined_high_value(self.case_dir, limit=10_000)
                                    if turn % IOC_PIVOT_NUDGE_EVERY == 0 and not _wo else [])
                         # The contents index's rows reach the analyst as the
                         # first host lines of the host-first view, not as a
@@ -4953,6 +5491,9 @@ class Agent:
                                    "error": str(_ss_err)[:200]})
                     # The work order, last: the due reads as ready calls.
                     self._work_order_turn(turn, wrapped_up)
+                    # Beside it, under no switch of its own: the system
+                    # block of a frame the evidence switched.
+                    self._frame_turn(turn)
                 # Belief-starvation latch: successful evidence contacts with
                 # zero record_finding — hard-stop further gathering.
                 belief_latched = False
@@ -5001,7 +5542,8 @@ class Agent:
                     _rp_text = self._record_pace.check(
                         _bs_entries, suppress=bool(
                             belief_latched or wrapped_up
-                            or getattr(self, "_dair_phase", "") == "Report"))
+                            or getattr(self, "_dair_phase", "") == "Report"),
+                        case_dir=self.case_dir)
                     if _rp_text:
                         self._nudge("record_nudge", _rp_text)
                         self._log({"event": "record_nudge", "turn": turn,
@@ -5126,6 +5668,12 @@ class Agent:
                 except (LLMDeadlineError, LLMTransportError) as e:
                     trigger = ("llm_deadline" if isinstance(e, LLMDeadlineError)
                                else "llm_transport")
+                    # A lost call does not keep the close-out waiting
+                    # (_close_out_held): this path ends the run (at once, or
+                    # after its wrap-up), and asking again sends the same
+                    # request, so a wait would only turn a gate-ready
+                    # close-out into a transport stop.
+                    self._close_hold_shown = None
                     from agent.llm import model_call_escape_on
                     if model_call_escape_on():
                         # The escape raises only before the run's first
@@ -5218,7 +5766,11 @@ class Agent:
                     # empty-reply rule. Not a dropped call, a cut or silence,
                     # so no tool-list cut, no counter of theirs and no label
                     # of theirs; the next request says what happened, once.
+                    # Nor does a decline keep the close-out waiting: asking
+                    # again sends the same request, and this path ends the
+                    # run (PROVIDER_DECLINES_MAX).
                     declines += 1
+                    self._close_hold_shown = None
                     if declines >= PROVIDER_DECLINES_MAX:
                         stopped_reason = "model_refusal"
                         self._log({"event": "model_refusal_stop", "turn": turn,
@@ -5431,6 +5983,11 @@ class Agent:
                            if still else "")
                         + ("" if unloaded else "asked for the call"))
                     continue
+                # A reply the loop takes as the model's turn (a batch or a
+                # quiet turn); every reply the branches above asked again
+                # for is none. The close-out hold waits for one
+                # (_close_out_held).
+                self._model_replies = getattr(self, "_model_replies", 0) + 1
                 if turn_tool_calls:
                     intent_rescues = 0
                     cut_offs = 0
@@ -5578,12 +6135,7 @@ class Agent:
                         break
                     self.messages.append({
                         "role": "user",
-                        "content": _DAIR_CONTINUE_MSG if stalled else (
-                            "Continue the investigation. If "
-                            "reason.pre_report_check is not yet "
-                            "READY_TO_REPORT:true, finish its "
-                            "blocking_issues first; only then write "
-                            "the final report and call atlas_finish."),
+                        "content": _DAIR_CONTINUE_MSG if stalled else QUIET_CONTINUE_MSG,
                     })
                     continue
                 quiet_turns = 0
@@ -5677,6 +6229,10 @@ class Agent:
                             self.ui.warn("atlas_finish deferred — high-value "
                                          "evidence still unexamined")
                             finish_requested = True
+                            # Shown as this reply's tool result: the
+                            # close-out waits for the next reply
+                            # (_close_out_held).
+                            self._close_hold_shown = (getattr(self, "_model_replies", 0), "")
                             self._log({
                                 "event": "atlas_finish_coverage_deferred",
                                 "turn": turn,
@@ -5768,7 +6324,16 @@ class Agent:
                         _out = self._call_once(tc.name, tc.arguments, turn=turn, tool_call_id=tc.id,
                                                before_run=_gates, in_context=self._result_still_in_context)
                         result = _out["result"]
+                        from agent.tool_investigate import input_paths
                         if _out["kind"] != "ran":
+                            if _out.get("read"):
+                                # A memo answer whose stored result raised no
+                                # issue (_call_once "read", the ran path's
+                                # rule) is a clean read of its inputs at this
+                                # place in the batch (settle_read_inputs),
+                                # never a tool's retry; a replayed time-cut
+                                # scan reads nothing whole.
+                                batch_reads.append((tc.name or "", input_paths(tc.name or "", tc.arguments)))
                             self.messages.append({"role": "tool", "tool_call_id": tc.id,
                                                   "content": result})
                             continue
@@ -5776,12 +6341,13 @@ class Agent:
                             wrapup_explore_calls = 0   # blockers may need probes
                         _ran_clean = _out["ran_clean"]
                         issue = _out["issue"]
-                        from agent.tool_investigate import input_paths
                         if issue:
+                            # The clean calls before it (settle_read_inputs).
+                            issue["reads_from"] = len(batch_reads)
                             batch_issues.append(issue)
                         elif _ran_clean:
                             batch_succeeded.add(tc.name or "")
-                            batch_reads.append((tc.name or "", input_paths(tc.arguments)))
+                            batch_reads.append((tc.name or "", input_paths(tc.name or "", tc.arguments)))
                         if tc.name.endswith("dair_assess"):
                             batch_cleared = True
                             self._note_dair_phase(result)
@@ -5819,10 +6385,12 @@ class Agent:
                     self._log({"event": "tool_result", "turn": turn,
                                "tool": tc.name, "result": result[:4000],
                                **self._last_tool_flags(tc.name)})
-                    _refused = (result.startswith(("TOOL INFO", "TOOL ERROR", "ERROR"))
-                                or bool(_PROTOCOL_MARKER and _PROTOCOL_MARKER in result[:300])
-                                or ('"success": false' in result[:300]
-                                    and '"gate"' in result[:600]))
+                    # A failed or declined call, read past the notes before
+                    # the result (the auto-load line, a copy note).
+                    _head = result_head(result)
+                    _refused = (_head.startswith(("TOOL INFO", "TOOL ERROR", "ERROR"))
+                                or bool(_PROTOCOL_MARKER and _PROTOCOL_MARKER in _head[:300])
+                                or bool(declined_by(result)))
                     refusal_streak = refusal_streak + 1 if _refused else 0
                     if (DEADLOCK_REFUSALS > 0 and refusal_streak >= DEADLOCK_REFUSALS
                             and not deadlock_warned):
@@ -5959,6 +6527,11 @@ class Agent:
                     # IDENTICAL_FAIL_LIMIT identical analyst-error retries.
                     from agent.tool_investigate import prune_exhausted_debt
                     investigate_debt = prune_exhausted_debt(investigate_debt)
+                # After the merge: a failure whose input a later clean
+                # content read of this batch named is no debt for the next
+                # turn (the reads before it settle nothing).
+                from agent.tool_investigate import settle_read_inputs
+                investigate_debt = settle_read_inputs(investigate_debt, batch_reads)
                 # Re-evaluate latch after the batch (a successful
                 # record_finding clears it for the next turn).
                 try:
@@ -6027,6 +6600,7 @@ class Agent:
         """The end every loop shares: the estate join, the unsupported
         answers reopened, the finish status and its disclosure, the stats
         and the run_end record."""
+        self._end_keep_warm()     # the analyst asks nothing more of this conversation
         memo = self._call_memo
         run_start = self._run_start
         # A count pass still reading its tables is waited for and applied:
@@ -6056,18 +6630,25 @@ class Agent:
         except Exception:  # noqa: BLE001 - never block the close-out
             pass
         finish_status = self._finish_status(stopped_reason)
+        finish_reasons = dict(getattr(self, "_finish_reasons", None) or {})
+        started_at = getattr(self, "_started_at", "") or ""
         coverage_disclosure: dict = {}
         try:
             from core.deferred_intents import work_order_on
             if work_order_on() and self.case_dir:
                 from core.investigation_exit import completion_disclosure
-                coverage_disclosure = completion_disclosure(self.case_dir)
+                coverage_disclosure = completion_disclosure(self.case_dir, since=started_at)
         except Exception:  # noqa: BLE001 - a disclosure never blocks the close-out
             coverage_disclosure = {}
         self.stats = {
             "summary": finish_summary,
             "stopped_reason": stopped_reason,
             "finish_status": finish_status,
+            # Why the label is not complete; the final assembly's part of
+            # it is read again after the exit report (settle_after_report,
+            # which needs the run's start to know its own record).
+            "finish_reasons": finish_reasons,
+            "started_at": started_at,
             "coverage_disclosure": coverage_disclosure,
             "turns": turn,
             "duration_seconds": round(time.monotonic() - run_start, 1),
@@ -6083,6 +6664,7 @@ class Agent:
         }
         self._log({"event": "run_end", "summary": finish_summary,
                    "finish_status": finish_status,
+                   "finish_reasons": finish_reasons,
                    "coverage_disclosure": coverage_disclosure,
                    "distinct_tool_calls": len(memo),
                    "identical_calls_replayed": memo.replays,
@@ -6161,9 +6743,8 @@ class Agent:
         # The usage ledger follows the switch: the new case, a run of its own.
         try:
             from core import usage_ledger
-            from core.paths import detect_case_id
             usage_ledger.configure(
-                case_id=detect_case_id(case) or case.name,
+                **usage_ledger.case_fields(case),
                 run_id=self.transcript_path.stem.rsplit("_", 1)[-1]
                 if self.transcript_path else "")
         except Exception:  # noqa: BLE001 - bookkeeping never stops a session

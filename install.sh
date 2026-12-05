@@ -253,6 +253,77 @@ forget_path() {
     MANIFEST_FORGET_PATHS+=("$1")
 }
 
+# A record says what Atlas added, so it is taken from what a step changed,
+# never from what is there afterwards: mkdir -p, ln -sf, a clone over an
+# existing folder and add-apt-repository on a configured PPA all succeed on a
+# path or source that predates the run.
+
+# entries_of <dir> — the names <dir> holds, one per line; "/" when nothing is
+# at <dir>, "//" when it cannot be listed (no file name can be either). -H
+# lists a folder reached through a symlink.
+entries_of() {
+    local names
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo /; return 0; fi
+    if ! names=$(find -H "$1" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null); then
+        echo //
+        return 0
+    fi
+    if [ -n "$names" ]; then printf '%s\n' "$names" | LC_ALL=C sort; fi
+    return 0
+}
+
+# record_created <dir> <entries_of <dir> taken before the step> — records what
+# the step created: <dir> itself when nothing was there, else each entry it
+# added to <dir>. What was there before is never recorded, so uninstall.sh
+# leaves a pre-seeded tool folder and what it held alone. A folder that could
+# not be listed before or after records nothing: the listings do not compare.
+record_created() {
+    local dir="$1" before="$2" after entry
+    if [ "$before" = / ]; then
+        if [ -d "$dir" ]; then record_path dir "$dir"; fi
+        return 0
+    fi
+    after=$(entries_of "$dir")
+    if [ "$before" = // ] || [ "$after" = // ] || [ "$after" = / ]; then return 0; fi
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        if [ -L "$dir/$entry" ]; then record_path symlink "$dir/$entry"
+        elif [ -d "$dir/$entry" ]; then record_path dir "$dir/$entry"
+        else record_path file "$dir/$entry"; fi
+    done < <(LC_ALL=C comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after"))
+    return 0
+}
+
+# place_link <target> <link> — links <link> to <target> and records it when
+# nothing is there or a link that leads nowhere; a link that already resolves
+# to <target> is left as it is. Anything else at <link> is not Atlas's: it
+# stays, an earlier record of it leaves the manifest, status 2. Status 1: the
+# link could not be written. It prints nothing: only the caller knows whether
+# what stays degrades anything, and says so once (a warn here would reach the
+# final summary also where the caller found the state fine). Call it as
+# `place_link … || rc=$?`.
+place_link() {
+    local target="$1" link="$2"
+    if [ -L "$link" ] && [ "$(readlink -f "$link")" = "$(readlink -f "$target")" ]; then return 0; fi
+    if [ -e "$link" ]; then
+        forget_path "$link"
+        return 2
+    fi
+    sudo ln -sfn "$target" "$link" 2>/dev/null || return 1
+    record_path symlink "$link"
+}
+
+# ppa_configured <owner/name> — an apt source of that Launchpad PPA exists, in
+# either source format, enabled or commented out. A step reads it before and
+# after its add: add-apt-repository succeeds on a configured PPA and can fail
+# after writing the source, so its status cannot say who added it. The two
+# host names are where a ppa: source points (public Launchpad convention); -R
+# reads a source file linked into sources.list.d, as apt does.
+ppa_configured() {
+    grep -RqsE --include='*.list' --include='*.sources' \
+        "ppa\.launchpad(content)?\.net/$1/" /etc/apt/sources.list /etc/apt/sources.list.d
+}
+
 # pkg_installed <pkg> — dpkg reports the package installed. `dpkg -s` also
 # succeeds for a package removed with its conffiles kept ("rc"); the status
 # abbreviation does not. A multi-arch package prints one "ii " per
@@ -486,6 +557,7 @@ else
     # What is already installed, so the manifest gets only what this adds.
     DOTNET_PKG_PRESENT=0; pkg_installed dotnet-runtime-9.0 && DOTNET_PKG_PRESENT=1
     MS_PROD_PRESENT=0; pkg_installed packages-microsoft-prod && MS_PROD_PRESENT=1
+    DOTNET_PPA_PRESENT=0; ppa_configured dotnet/backports && DOTNET_PPA_PRESENT=1
     DOTNET_INSTALL_LOG="$(mktemp)"
     _install_dotnet9_ubuntu24() {
         # Microsoft's own docs say the
@@ -500,13 +572,17 @@ else
         if _install_dotnet9_ubuntu24 &>"$DOTNET_INSTALL_LOG" \
             || _install_dotnet9_ubuntu24 &>"$DOTNET_INSTALL_LOG"; then
             DOTNET9_OK=1
-            MANIFEST_FLAG_DOTNET_PPA=1
             [ "$DOTNET_PKG_PRESENT" = 1 ] || record_pkgs dotnet-runtime-9.0
             ok "Installed .NET 9 runtime (Microsoft.NETCore.App $DOTNET_RUNTIME) via ppa:dotnet/backports"
         else
             warn "Could not auto-install .NET 9 via ppa:dotnet/backports after 2 attempts — the ez.* Windows artifact parsers (MFTECmd, RECmd, EvtxECmd, PECmd, ...) will be unavailable. This is core for Windows-image/KAPE analysis, don't skip it. Actual apt error (last 15 lines):"
             tail -15 "$DOTNET_INSTALL_LOG" | sed 's/^/    /'
             echo "  Manual retry: sudo add-apt-repository -y ppa:dotnet/backports && sudo apt-get update && sudo apt-get install -y dotnet-runtime-9.0"
+        fi
+        # The PPA is this run's when it was absent before and is there now,
+        # whatever the attempts returned: a failed runtime install keeps it.
+        if [ "$DOTNET_PPA_PRESENT" = 0 ] && ppa_configured dotnet/backports; then
+            MANIFEST_FLAG_DOTNET_PPA=1
         fi
     else
         # Ubuntu 22.04 / Debian: Microsoft's packages.microsoft.com repo,
@@ -625,7 +701,7 @@ APT_PACKAGES=(
     tcpdump            # tools/network.py's pcap-read/http-extract tools shell out to it directly
     ngrep              # net.ngrep_search — pattern search across packet payloads
     ntfs-3g            # tools/ewf.py's mounts rely on the OS resolving NTFS via ntfs-3g/fuseblk
-    p7zip-full         # 7z — tools/archives.py's archive_extract_7z
+    p7zip-full         # 7z — tools/archives.py's archive_extract_7z; the contents index lists and copies UDF volumes with it
     unrar              # tools/archives.py's archive_extract_rar (lives in Ubuntu's multiverse — see below)
 )
 
@@ -931,9 +1007,13 @@ else
             record_path file "$CHAINSAW_BIN"
             # mkdir must NOT sit inside the sigma guard: an archive with
             # mappings/ but no sigma/ would leave the parent absent and abort
-            # the whole install at the second cp under `set -e`.
+            # the whole install at the second cp under `set -e`. A folder
+            # this makes is recorded at once, so a copy that aborts the run
+            # leaves it recorded; what the copies add to a folder that was
+            # there before is recorded after the last of them.
+            CHAINSAW_SHARE_BEFORE=$(entries_of /usr/local/share/chainsaw)
             sudo mkdir -p /usr/local/share/chainsaw
-            record_path dir /usr/local/share/chainsaw
+            record_created /usr/local/share/chainsaw "$CHAINSAW_SHARE_BEFORE"
             if [ -d "$CHAINSAW_TMP/chainsaw/sigma" ]; then
                 sudo cp -r "$CHAINSAW_TMP/chainsaw/sigma" /usr/local/share/chainsaw/sigma
             fi
@@ -951,6 +1031,7 @@ else
                     warn "Could not fetch the Sigma rule set (offline?) — misc.chainsaw_hunt needs sigma_dir until it is installed"
                 fi
             fi
+            record_created /usr/local/share/chainsaw "$CHAINSAW_SHARE_BEFORE"
             ok "Installed chainsaw v${CHAINSAW_VERSION} → $CHAINSAW_BIN"
         else
             warn "chainsaw archive layout unexpected; skipping"
@@ -1011,8 +1092,14 @@ elif [ "$OS_ID" = "ubuntu" ]; then
     # GIFT PPA is what SIFT itself uses — prebuilt, most reliable on Ubuntu.
     PLASO_OK=0
     if command -v add-apt-repository &>/dev/null; then
-        if sudo add-apt-repository -y ppa:gift/stable 2>/dev/null; then
+        # The PPA is this run's when it was absent before the add and is
+        # there after it, whatever the add returned.
+        GIFT_PPA_PRESENT=0; ppa_configured gift/stable && GIFT_PPA_PRESENT=1
+        GIFT_PPA_ADDED=0; sudo add-apt-repository -y ppa:gift/stable 2>/dev/null && GIFT_PPA_ADDED=1
+        if [ "$GIFT_PPA_PRESENT" = 0 ] && ppa_configured gift/stable; then
             MANIFEST_FLAG_GIFT_PPA=1
+        fi
+        if [ "$GIFT_PPA_ADDED" = 1 ]; then
             sudo apt-get update -qq
             if sudo apt-get install -y plaso-tools 2>/dev/null; then
                 record_pkgs plaso-tools
@@ -1071,7 +1158,7 @@ if dpkg -s libewf &>/dev/null; then
     if apt_install_new xmount 2>/dev/null; then
         ok "xmount available"
     else
-        warn "xmount is not installable alongside GIFT PPA's Plaso (both ship incompatible libewf builds, and GIFT has no xmount-compatible equivalent). qemu-img and ewfmount (already installed) cover the same ground for Atlas's own tools. To build real xmount by hand instead, see docs/xmount-manual-install.md."
+        warn "xmount is not installable alongside GIFT PPA's Plaso (both ship incompatible libewf builds, and GIFT has no xmount-compatible equivalent). qemu-img and ewfmount (already installed) cover E01 and the virtual-disk formats for Atlas's own tools, but neither reads AFF; xmount does. To build real xmount by hand instead, see docs/xmount-manual-install.md."
     fi
 else
     if apt_install_new ewf-tools libbde-utils libvshadow-utils xmount; then
@@ -1115,23 +1202,32 @@ RIP_WRAPPER="/usr/local/bin/rip.pl"
 if [ -f "$REGRIPPER_DIR/rip.pl" ] && [ -x "$RIP_WRAPPER" ]; then
     ok "RegRipper already installed ($REGRIPPER_DIR)"
 else
-    if [ ! -f "$REGRIPPER_DIR/rip.pl" ]; then
+    if [ -e "$REGRIPPER_DIR" ] || [ -L "$REGRIPPER_DIR" ]; then
+        if [ ! -f "$REGRIPPER_DIR/rip.pl" ]; then
+            warn "$REGRIPPER_DIR is there without rip.pl — this run did not make it, so it stays as it is; move it aside and re-run to install RegRipper. Atlas falls back to ez.recmd_hive."
+        fi
+    else
         # RegRipper4.0 ships no tags/releases — pin to an exact commit SHA
         # (REGRIPPER_REF, install-versions.env) instead of cloning whatever
         # `main` happens to be at install time. A plain `git clone` can't
         # target an arbitrary SHA; this is the shallow-fetch-by-SHA
         # equivalent (GitHub supports fetching any reachable commit this way).
-        if sudo mkdir -p "$REGRIPPER_DIR" \
-           && sudo git -C "$REGRIPPER_DIR" init -q \
-           && sudo git -C "$REGRIPPER_DIR" remote add origin \
-                https://github.com/keydet89/RegRipper4.0.git \
-           && sudo git -C "$REGRIPPER_DIR" fetch --depth 1 origin "$REGRIPPER_REF" 2>/dev/null \
-           && sudo git -C "$REGRIPPER_DIR" checkout -q FETCH_HEAD; then
+        # The checkout is made in a scratch folder and moved into place
+        # whole, so a failed or interrupted fetch leaves nothing at
+        # $REGRIPPER_DIR and the next run starts clean.
+        REGRIPPER_TMP=$(mktemp -d)
+        if sudo git init -q "$REGRIPPER_TMP/checkout" \
+           && sudo git -C "$REGRIPPER_TMP/checkout" fetch --depth 1 \
+                https://github.com/keydet89/RegRipper4.0.git "$REGRIPPER_REF" 2>/dev/null \
+           && sudo git -C "$REGRIPPER_TMP/checkout" checkout -q FETCH_HEAD \
+           && [ -f "$REGRIPPER_TMP/checkout/rip.pl" ] \
+           && sudo mkdir -p "$(dirname "$REGRIPPER_DIR")" \
+           && sudo mv "$REGRIPPER_TMP/checkout" "$REGRIPPER_DIR"; then
             record_path dir "$REGRIPPER_DIR"
         else
             warn "Could not fetch RegRipper @ ${REGRIPPER_REF:0:12} (offline, or the pinned commit is gone — see install-versions.env). Skip — Atlas falls back to ez.recmd_hive."
-            sudo rm -rf "$REGRIPPER_DIR"
         fi
+        sudo rm -rf "$REGRIPPER_TMP"
     fi
     if [ -f "$REGRIPPER_DIR/rip.pl" ]; then
         # Wrapper runs rip.pl from its own dir so it finds plugins/ and -I libs.
@@ -1205,8 +1301,11 @@ if [ "${#EZ_MISSING[@]}" -eq 0 ]; then
 elif ! command -v unzip &>/dev/null; then
     warn "unzip not found — cannot install ${#EZ_MISSING[@]} missing EZ Tools. Install unzip and re-run; the ez.* tools stay unavailable until then."
 else
+    # SIFT, or the analyst's own ATLAS_EZ_TOOLS folder, may be there already:
+    # then only the tools this adds are Atlas's (record_created).
+    EZ_BEFORE=$(entries_of "$EZ_DIR")
     ez_run mkdir -p "$EZ_DIR"
-    record_path dir "$EZ_DIR"
+    record_created "$EZ_DIR" "$EZ_BEFORE"
     EZ_TMP=$(mktemp -d)
     EZ_FAILED=()
     for ez_tool in "${EZ_MISSING[@]}"; do
@@ -1220,6 +1319,7 @@ else
         rm -f "$EZ_TMP/$ez_tool.zip"
     done
     rm -rf "$EZ_TMP"
+    record_created "$EZ_DIR" "$EZ_BEFORE"
     if [ "${#EZ_FAILED[@]}" -eq 0 ]; then
         ok "Installed ${#EZ_MISSING[@]} EZ Tools → $EZ_DIR"
     else
@@ -1270,10 +1370,12 @@ else
         && git -C "$ODL_TMP/odl" checkout --quiet "$ODL_REF" &>/dev/null \
         && [ "$(git -C "$ODL_TMP/odl" rev-parse HEAD)" = "$ODL_REF" ] \
         && [ -f "$ODL_TMP/odl/odl.py" ]; then
+        ODL_BEFORE=$(entries_of "$ODL_DIR")
         sudo mkdir -p "$ODL_DIR"
+        record_created "$ODL_DIR" "$ODL_BEFORE"
         sudo install -m 0644 "$ODL_TMP/odl/odl.py" "$ODL_TMP/odl/LICENSE" "$ODL_DIR/"
         echo "$ODL_REF" | sudo tee "$ODL_DIR/.atlas-ref" >/dev/null
-        record_path dir "$ODL_DIR"
+        record_created "$ODL_DIR" "$ODL_BEFORE"
         ok "Installed odl.py @ ${ODL_REF:0:12} → $ODL_DIR"
     else
         warn "Could not fetch odl.py @ ${ODL_REF:0:12} (offline, or the pinned commit is gone — see install-versions.env). misc.onedrive_odl reports it missing."
@@ -1299,16 +1401,12 @@ fi
 if [ -f "$DASHBOARD_BIN_SRC" ]; then
     # Symlink (not copy) so the launcher resolves the repo via its own path
     # and picks up updates without reinstalling.
-    if [ "$(readlink -f "$DASHBOARD_BIN_DEST" 2>/dev/null)" = "$DASHBOARD_BIN_SRC" ]; then
-        ok "atlas-dashboard already installed at $DASHBOARD_BIN_DEST"
-    else
-        if sudo ln -sfn "$DASHBOARD_BIN_SRC" "$DASHBOARD_BIN_DEST" 2>/dev/null; then
-            record_path symlink "$DASHBOARD_BIN_DEST"
-            ok "Installed atlas-dashboard → $DASHBOARD_BIN_DEST"
-        else
-            warn "Could not install $DASHBOARD_BIN_DEST (sudo needed); use $DASHBOARD_BIN_SRC directly"
-        fi
-    fi
+    DASH_LINK_RC=0; place_link "$DASHBOARD_BIN_SRC" "$DASHBOARD_BIN_DEST" || DASH_LINK_RC=$?
+    case "$DASH_LINK_RC" in
+        0) ok "atlas-dashboard → $DASHBOARD_BIN_DEST" ;;
+        2) warn "$DASHBOARD_BIN_DEST is not Atlas's and stays as it is — use $DASHBOARD_BIN_SRC directly, or replace it yourself: sudo ln -sfn $DASHBOARD_BIN_SRC $DASHBOARD_BIN_DEST" ;;
+        *) warn "Could not install $DASHBOARD_BIN_DEST (sudo needed); use $DASHBOARD_BIN_SRC directly" ;;
+    esac
     echo "    Production:       atlas-dashboard              # ~/cases"
     echo "    Demo studies:     atlas-dashboard --demo       # Atlas/demo-cases"
     echo "    Benchmarks:       atlas-dashboard --benchmarks"
@@ -1575,12 +1673,14 @@ ok "Dependencies installed (fastmcp, httpx, yara-python, volatility3, flare-capa
 # core/paths.py:vol3_bin() checks PATH first now, so this is belt-and-suspenders
 # for anything (docs, muscle memory) expecting the exact SIFT path.
 if [ -x "$VENV_DIR/bin/vol" ]; then
-    if sudo ln -sfn "$VENV_DIR/bin/vol" /usr/local/bin/vol 2>/dev/null; then
-        record_path symlink /usr/local/bin/vol
-        ok "Volatility 3 → /usr/local/bin/vol (symlinked from venv)"
-    else
-        ok "Volatility 3 installed in venv; on PATH as 'vol' when the venv is active (symlink to /usr/local/bin/vol skipped — no sudo)"
-    fi
+    VOL_LINK_RC=0; place_link "$VENV_DIR/bin/vol" /usr/local/bin/vol || VOL_LINK_RC=$?
+    case "$VOL_LINK_RC" in
+        0) ok "Volatility 3 → /usr/local/bin/vol (symlinked from venv)" ;;
+        # bin/atlas, bin/atlas-dashboard and the dashboard unit put the venv's
+        # bin first on PATH, so Atlas runs the venv's vol either way.
+        2) ok "Volatility 3 installed in venv; Atlas runs it from there (the program at /usr/local/bin/vol stays)" ;;
+        *) ok "Volatility 3 installed in venv; on PATH as 'vol' when the venv is active (symlink to /usr/local/bin/vol skipped — no sudo)" ;;
+    esac
 else
     warn "volatility3's 'vol' console-script not found in venv after install — vol.* tools will report unavailable"
 fi
@@ -1659,6 +1759,53 @@ step "Installing INDXParse (NTFS \$I30 slack parsing, optional)"
 if install_indxparse; then
     remove_unrunnable_indxparse
 fi
+
+# ── 3a1. Vinetto (thumbnail caches) ─────────────────────────────────────────
+
+# install_vinetto — Vinetto at the pinned commit in the venv, proven to
+# start: the thumbcache_*.db / Thumbs.db reader behind thumbcache.extract,
+# run as a separate program (GPLv3). Its console script `vinetto` gets the
+# venv's interpreter line and core.paths.tool_program finds it; pip records
+# the commit in direct_url.json, which the pin check reads. Optional: every
+# failure is a warning.
+install_vinetto() {
+    local spec="vinetto @ git+https://github.com/AtesComp/Vinetto@${VINETTO_REF}"
+    local script="$VENV_DIR/bin/vinetto" at log effect
+    at=$("$VENV_DIR/bin/python" -c 'import json, importlib.metadata as m; print(json.loads(m.distribution("vinetto").read_text("direct_url.json") or "{}").get("vcs_info", {}).get("commit_id", ""))' 2>/dev/null) || at=""
+    if [ "$at" = "$VINETTO_REF" ] && [ -x "$script" ]; then
+        ok "Vinetto already installed @ ${VINETTO_REF:0:12}"
+    else
+        log="$(mktemp)"
+        # pip calls an installed vinetto of the same version satisfied
+        # whichever commit it came from, so the pinned commit is forced in
+        # first; the second call then resolves its dependencies (Pillow).
+        if ! "$VENV_DIR/bin/pip" install --force-reinstall --no-deps "$spec" &>"$log"; then
+            if [ -x "$script" ]; then
+                effect="the vinetto already in the venv stays in use"
+            else
+                effect="thumbcache.extract reports it missing"
+            fi
+            warn "Could not install Vinetto @ ${VINETTO_REF:0:12} (offline, git missing, or the pinned commit is gone — see install-versions.env) — $effect. pip said:"
+            tail -5 "$log" | sed 's/^/    /'
+            rm -f "$log"
+            return 1
+        fi
+        if "$VENV_DIR/bin/pip" install "$spec" &>>"$log"; then
+            ok "Installed Vinetto @ ${VINETTO_REF:0:12} → $script"
+        else
+            warn "Installed Vinetto @ ${VINETTO_REF:0:12}, but pip could not add its dependencies (Pillow). pip said:"
+            tail -5 "$log" | sed 's/^/    /'
+        fi
+        rm -f "$log"
+    fi
+    if ! "$script" --version >/dev/null 2>&1; then
+        warn "vinetto does not start — check: $script --version"
+        return 1
+    fi
+}
+
+step "Installing Vinetto (thumbnail caches, optional)"
+install_vinetto || true
 
 # ── 3a2. ccl_chromium_reader (the library pyhindsight imports at start) ─────
 
@@ -1842,9 +1989,16 @@ else:
         DIE_URL="https://github.com/horsicq/DIE-engine/releases/download/${DIE_VERSION}/${DIE_ASSET}"
         DIE_TMP=$(mktemp -d)
         if curl -fsSL "$DIE_URL" -o "$DIE_TMP/$DIE_ASSET" 2>/dev/null; then
+            # Recorded as the package it is: dpkg owns its files, and
+            # --purge-system-packages removes it like any other package. Only
+            # when it was not installed before and is now (apt -f may remove).
+            DIE_PKG=$(dpkg-deb -f "$DIE_TMP/$DIE_ASSET" Package 2>/dev/null) || DIE_PKG=""
+            DIE_PKG_PRESENT=0; [ -n "$DIE_PKG" ] && pkg_installed "$DIE_PKG" && DIE_PKG_PRESENT=1
             if sudo apt-get install -y "$DIE_TMP/$DIE_ASSET" &>/dev/null \
                     || { sudo dpkg -i "$DIE_TMP/$DIE_ASSET" &>/dev/null; sudo apt-get -f install -y &>/dev/null; }; then
-                record_path file "/usr/bin/diec"
+                if [ "$DIE_PKG_PRESENT" = 0 ] && [ -n "$DIE_PKG" ] && pkg_installed "$DIE_PKG"; then
+                    record_pkgs "$DIE_PKG"
+                fi
                 ok "Installed Detect It Easy ${DIE_VERSION} ($(command -v diec || command -v die || echo 'see /usr/bin'))"
             else
                 warn "Detect It Easy package downloaded but would not install — bin.diec_scan stays optional"
@@ -1865,19 +2019,24 @@ if command -v pdfid.py &>/dev/null && command -v pdf-parser.py &>/dev/null; then
     ok "pdfid.py and pdf-parser.py already installed"
 else
     DS_SUITE_DIR="/opt/didierstevens"
+    DS_SUITE_BEFORE=$(entries_of "$DS_SUITE_DIR")
     if sudo git clone --depth 1 https://github.com/DidierStevens/DidierStevensSuite.git \
             "$DS_SUITE_DIR" &>/dev/null || [ -d "$DS_SUITE_DIR" ]; then
+        # A clone that failed over a folder already there added nothing.
+        record_created "$DS_SUITE_DIR" "$DS_SUITE_BEFORE"
         for _tool in pdfid.py pdf-parser.py; do
             if [ -f "$DS_SUITE_DIR/$_tool" ]; then
                 sudo chmod +x "$DS_SUITE_DIR/$_tool"
-                sudo ln -sf "$DS_SUITE_DIR/$_tool" "/usr/local/bin/$_tool"
-                record_path file "/usr/local/bin/$_tool"
-                ok "Installed $_tool → /usr/local/bin/$_tool"
+                DS_LINK_RC=0; place_link "$DS_SUITE_DIR/$_tool" "/usr/local/bin/$_tool" || DS_LINK_RC=$?
+                case "$DS_LINK_RC" in
+                    0) ok "Installed $_tool → /usr/local/bin/$_tool" ;;
+                    2) warn "/usr/local/bin/$_tool is not Atlas's and stays as it is — $DS_SUITE_DIR/$_tool is not linked there" ;;
+                    *) warn "Could not link /usr/local/bin/$_tool → $DS_SUITE_DIR/$_tool (sudo needed)" ;;
+                esac
             else
                 warn "$_tool missing from the Didier Stevens suite checkout"
             fi
         done
-        record_path dir "$DS_SUITE_DIR"
     else
         warn "Could not fetch the Didier Stevens suite (offline?) — misc.pdfid_scan and misc.pdf_parser_analyze will report themselves as not installed"
     fi
@@ -1915,13 +2074,18 @@ else
             if [ -z "$HAYABUSA_SRC_BIN" ] || [ ! -d "$HAYABUSA_TMP/rules" ]; then
                 warn "Hayabusa archive layout unexpected; skipping"
             else
+                # Recorded at once when this makes the folder (a copy that
+                # aborts the run leaves it recorded); into a folder already
+                # there, what the copies added, after the last of them.
+                HAYABUSA_BEFORE=$(entries_of "$HAYABUSA_HOME")
                 mkdir -p "$HAYABUSA_HOME"
-                record_path dir "$HAYABUSA_HOME"
+                record_created "$HAYABUSA_HOME" "$HAYABUSA_BEFORE"
                 install -m 0755 "$HAYABUSA_SRC_BIN" "$HAYABUSA_HOME/$(basename "$HAYABUSA_SRC_BIN")"
                 cp -r "$HAYABUSA_TMP/rules" "$HAYABUSA_HOME/rules"
                 if [ -d "$HAYABUSA_TMP/config" ]; then
                     cp -r "$HAYABUSA_TMP/config" "$HAYABUSA_HOME/config"
                 fi
+                record_created "$HAYABUSA_HOME" "$HAYABUSA_BEFORE"
                 RULE_COUNT=$(find "$HAYABUSA_HOME/rules" -name '*.yml' | wc -l)
                 ok "Installed Hayabusa v${HAYABUSA_VERSION} → $HAYABUSA_HOME ($RULE_COUNT sigma rules)"
             fi

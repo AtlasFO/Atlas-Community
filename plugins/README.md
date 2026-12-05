@@ -103,8 +103,9 @@ Readers → Mapper → Builder → Collapse → Aggregate storms → Narrative c
 - **Mapper** converts records into `NormalizedTimelineEvent` objects.
 - **Builder** merges, sorts, deduplicates — no tool-specific knowledge.
 - **Collapse** compresses repetitive chains (first / samples / summary / last).
-- **Curate** keeps findings + Claim Graph principals (users/IPs/MACs/serials);
-  drops unmatched farm noise once claims exist.
+- **Curate** keeps what holds a typed value the findings name (accounts,
+  addresses, files, paths, hashes) and what a host recorded from the start of
+  the incident on it; repeated rows are folded into summary rows with counts.
 - **LLM** rewrites title/description only; never invents facts.
 
 The **Source** column always names the original forensic artifact (for example
@@ -112,8 +113,10 @@ The **Source** column always names the original forensic artifact (for example
 
 ### Per-case configuration
 
-Copy filter rules to `<case>/timeline_config.yaml` to override defaults in
-`plugins/timeline_builder/config.yaml`.
+Settings in `<case>/timeline_config.yaml` override the defaults in
+`plugins/timeline_builder/config.yaml`. No event id, event type or file
+extension is filtered by default; a case file may name `include_event_types`,
+`include_eids` and `mft_extensions`.
 
 ### Output
 

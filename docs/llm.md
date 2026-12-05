@@ -410,6 +410,23 @@ adaptation, the token ledger). What the translation does:
   `system`; a later one is sent as user text, so the cached part never moves.
   The usage page counts cache writes and reads into a call's input; the cached
   share is what was read.
+- **Keep-warm.** A cache entry lives 5 minutes from its last use
+  (`[request] cache_lifetime_seconds = 300` in the profile). When the
+  analyst's next turn comes later than that (a long reply, slow tool calls),
+  its whole prompt would be written to the cache again at the write price. So
+  during an analysis run, 30 seconds before the entry ends, Atlas sends the
+  last turn's request once more with a one-token answer, which reads the
+  cache at the read price and keeps it alive; at most 11 such pings per gap,
+  about what one rewrite costs. They show on the usage page as role
+  `agent_keep_warm`. A ping whose reply shows no cache read or write ends
+  the pings of that gap. Chat, the other roles and the frontier queue
+  (`ATLAS_LOOP=frontier`) never ping, and a profile that states no lifetime
+  never does. `ATLAS_LLM_KEEP_WARM=0` turns it off everywhere,
+  `ATLAS_PROVIDER_<NAME>_KEEP_WARM=0` for one provider and `=1` back on.
+  Atlas cannot tell a subscription route from an API-key instance on the
+  same profile; give a subscription instance `_KEEP_WARM=0` when its limit
+  counts cache reads, and a gateway on `_PRESET=anthropic` that caches
+  differently the same.
 - **Thinking.** A level goes out as `output_config.effort` (`low`, `medium`,
   `high`, `xhigh`, `max`); `minimal` and `none` are sent as `low`, and no
   `thinking` field is sent, so current models think adaptively. Claude Haiku

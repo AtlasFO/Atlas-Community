@@ -224,6 +224,45 @@ def test_logon_attributes_and_quoted_titles_are_not_accounts(statement):
     assert values(statement, "account") == []
 
 
+def test_a_quoted_account_is_read_by_its_own_quote_pair():
+    """A quoted principal closes only on its opener's closer: an apostrophe
+    inside it stays, an unclosed quote gives no fragment."""
+    from core.answer_values import values
+    assert "O'Neil" in [v for v, _ in values('the account named "O\'Neil" logged on', "account")]
+    assert "O'Neil" in [v for v, _ in values('the user of the notebook is "O\'Neil"', "account")]
+    assert "Jane didn" not in [v for v, _ in values('user "Jane didn\'t log on to CORP-WS01', "account")]
+    text = "the account \u201cJane O\u2019Roe\u201d logged on"
+    assert values(text, "account") == [("Jane O\u2019Roe", text.index("Jane"))]
+
+
+@pytest.mark.parametrize("text", [
+    'A new local account named "  " was created on CORP-WS01.',
+    "the account '  ' was used",
+    'the user of the notebook is "  "',
+    'the user of the notebook is ",;"',
+    'the account "..." was used',
+])
+def test_a_quoted_value_without_a_letter_or_digit_is_no_account(text):
+    from core.answer_values import values
+    assert values(text, "account") == []
+
+
+@pytest.mark.parametrize("text, name", [
+    ("the account 'svc-backup's hash was dumped", "svc-backup"),
+    ("the account 'jdoe's password was reset", "jdoe"),
+    ("the user \u2018jdoe\u2019s profile was copied", "jdoe"),
+    ("the user 'O'Neil's laptop", "O'Neil"),
+])
+def test_a_quoted_account_before_a_possessive_is_read(text, name):
+    from core.answer_values import values
+    assert (name, text.index(name)) in values(text, "account")
+
+
+def test_an_unclosed_quote_does_not_close_on_a_later_possessive():
+    from core.answer_values import values
+    assert values("user 'Jane logged on to the host's share", "account") == []
+
+
 def test_a_bare_principal_at_a_sentence_end_keeps_no_stop():
     from core.answer_values import values
     assert ("SQLSvc", 21) in values("The job ran for user SQLSvc.", "account")
@@ -231,8 +270,8 @@ def test_a_bare_principal_at_a_sentence_end_keeps_no_stop():
 
 @pytest.mark.parametrize("part, kind, text, want", [
     # a plan file, never the notes beside it
-    ("the plan documents", "path", "The folder holds Plans.docx, notes.txt and plan_final.pdf.", {"Plans.docx", "plan_final.pdf"}),
-    ("the plan documents", "path", "The folder holds Plans.docx, meeting_notes_final_version.txt and plan_final.pdf.", {"Plans.docx", "plan_final.pdf"}),
+    ("the plan document", "path", "The folder holds Plans.docx, notes.txt and plan_final.pdf.", {"Plans.docx", "plan_final.pdf"}),
+    ("the plan document", "path", "The folder holds Plans.docx, meeting_notes_final_version.txt and plan_final.pdf.", {"Plans.docx", "plan_final.pdf"}),
     ("registered owner", "name", "The registered owner in the SOFTWARE hive is Jane Roe (RegisteredOrganization N/A).", {"Jane Roe"}),
 ])
 def test_a_stem_of_the_qualifier_inside_a_value_ranks_behind_a_whole_word_and_ahead_of_neighbours(part, kind, text, want):
@@ -314,13 +353,6 @@ class TestRecogniserPrecision:
     ])
     def test_a_part_is_typed_by_its_head(self, part, kind):
         assert av.type_for(part) == kind
-
-    def test_a_where_part_wants_a_location(self):
-        part = "where web-mail copies are stored"
-        assert av.bind(part, "path", "Web-mail copies are stored at C:\\Documents and Settings\\J Doe\\ "
-                                     "as files.")[0] == "C:\\Documents and Settings\\J Doe\\"
-        assert av.bind(part, "path", "Web-mail copies are stored in the profile as jdoe@site[1].txt, "
-                                     "jdoe@other[2].txt.")[0] is None
 
 
 def test_specific_date_phrases_are_dates_before_the_operating_system():
@@ -510,3 +542,256 @@ class TestANameAndItsSidAreOnePrincipal:
     ])
     def test_a_generic_word_beside_the_sid_is_no_name(self, text):
         assert [v for v, _ in av.values(text, "account")] == [self.SID]
+
+
+class TestAPartIsTypedByTheHeadOfWhatItAsksFor:
+    """The kind word that heads the asked phrase types the part. A kind word
+    that modifies another noun, or stands in the object or the tail, names
+    no kind: the part asks for one thing (name) or several (list)."""
+
+    @pytest.mark.parametrize("part, kind", [
+        # the subject of the question, whatever the object or the tail names
+        ("which file did the clerk open", "path"),
+        ("which hosts reached the staging domain", "host"),
+        ("which mail server forwarded the message", "host"),
+        ("which email accounts were locked", "account"),
+        # a singular subject before its verb: a present form, an irregular
+        # past, a past form before a bare object, a verb before a preposition,
+        # a kind word used as the verb
+        ("which workstation runs the backup agent", "host"),
+        ("which account holds the signing key", "account"),
+        ("which user ran the installer", "account"),
+        ("which account took ownership", "account"),
+        ("which user deleted files", "account"),
+        ("which IP address listens on the port", "ip"),
+        ("which Windows build runs on the laptop", "os"),
+        ("which server hosts the portal", "host"),
+        ("welcher Rechner enthält das Konto", "host"),
+        # "of" joins two nouns: no verb stands before it
+        ("the time zone of the workstation", "zone"),
+        ("the time zones of the workstations", "zone"),
+        ("the serial number of the medium", "identifier"),
+        ("the total number of accounts", "count"),
+        # a generic head takes the kind word before it; "name of" and "list of" read on
+        ("the file name of the dropper", "path"),
+        ("the user name of the intruder", "account"),
+        ("the build number", "os"),
+        ("the names of the tools", "name"),
+        ("a list of hosts", "host"),
+        # one head under two modifiers
+        ("the first and last logon times", "datetime"),
+        ("local and domain accounts", "account"),
+        # a kind word that modifies another noun names nothing: one thing ...
+        ("which domain controller was rebuilt", "name"),
+        ("which hash algorithm was chosen", "name"),
+        ("which mail client was installed", "name"),
+        ("the status of the account", "name"),
+        ("the Windows firewall of the host", "name"),
+        # ... or several, by the number of the phrase's last word
+        ("which account lockouts left traces", "list"),
+        ("which hash algorithms were chosen", "list"),
+        ("which IP ranges were probed", "list"),
+        # a how or why part asks for no phrase: its kind words type nothing
+        ("how did the intruder reach the domain controller", None),
+        ("why was the account disabled", None),
+        ("how does the key relate to the account", "relation"),
+    ])
+    def test_the_head_names_the_kind(self, part, kind):
+        assert av.type_for(part) == kind
+
+    @pytest.mark.parametrize("part, kind", [
+        # an attribute noun after the kind word takes its kind; its plural names a set of things
+        ("what is the time zone setting", "zone"),
+        ("the time zone configuration of the laptop", "zone"),
+        ("the time zone offset of the laptop", "zone"),
+        ("the computer name setting", "host"),
+        ("the time zone settings of the laptop", "list"),
+        # an instruction verb, also with its particle, is no part of what is asked
+        ("Search for the clerk's web-based email address", "email"),
+        ("Look at the IP addresses used for the transfer", "ip"),
+        ("Report on the hosts the intruder reached", "host"),
+        ("Find out which account was used", "account"),
+        ("Determine which hosts were reached", "host"),
+        ("Establish how many accounts were created", "count"),
+        # "document" is the verb before a determiner or a question word, else the noun
+        ("Document the hosts the intruder reached", "host"),
+        ("Document metadata of the plan", "name"),
+        # a verb no list holds, before the phrase it asks for; a noun before a clause about it
+        ("Decide which hosts are in scope", "host"),
+        ("Traffic which reached the server", "name"),
+        # a bare noun before a preposition is the head, not an instruction
+        ("Malware on the host", "name"),
+        ("Logons from the server", "list"),
+        # a "-s" verb after a singular head, before a written value, a name or a closing kind word
+        ("which host contacts files.example.net", "host"),
+        ("which user runs dumper.exe", "account"),
+        ("which account reaches CORP-DC01", "account"),
+        ("which user uses svc_sql", "account"),
+        ("which host runs services", "host"),
+        ("which user deletes files", "account"),
+        ("one file proves Roe is the owner", "path"),
+        # a "-s" noun inside a compound, a product name and a bare number are no verb and no object
+        ("which user settings file was changed", "path"),
+        ("the user downloads folder", "path"),
+        ("the host's Windows Firewall log", "name"),
+        ("the account logons 4624 and 4625", "name"),
+        # a clause without "that" describes the plural before it
+        ("the service accounts the intruder created", "account"),
+        ("the email accounts the intruder created", "account"),
+        ("the USB devices the user connected", "list"),
+        ("the logons the intruder made from the server", "list"),
+        ("which host runs the service installed on the DC", "host"),
+        # a base verb after a plural subject, in a question only
+        ("which task types run on the file server", "list"),
+        ("the Kerberos ticket for the account", "name"),
+        # a statement is no question about its subject; a question and a relative clause are
+        ("The same file reports the IP address of the laptop", "ip"),
+        ("which file reports the IP address", "path"),
+        ("the file that reports the IP address", "path"),
+        # the last word of a kind's phrase is its head, not a verb before the preposition or the clause
+        ("the time zones on the hosts", "zone"),
+        ("which time zone the laptop used", "zone"),
+        # a partitive that selects one names one thing, also of a kind no word names
+        ("Which of the task types run on the file server", "list"),
+        ("Which one of the task types ran on the file server", "name"),
+        # a preposition ends the phrase before a written value as before a determiner
+        ("Which file below /home/jane was opened", "path"),
+        ("Which of the files under C:\\Users\\jane.doe was deleted", "path"),
+        ("Which IP address outside 10.0.0.0/8 was contacted", "ip"),
+        # "that" after a kind's phrase opens a relative clause: the phrase's last word is no verb
+        ("the time zones that the hosts use", "zone"),
+        ("the USB devices that the user connected", "list"),
+        ("which server hosts that site", "host"),
+        # after a named head the word before "that" is its verb and "that" opens its complement
+        ("Which host shows that the malware ran", "host"),
+        ("Which IP address suggests that the attacker used a VPN", "ip"),
+        ("Verify the timestamp shows that the file was modified", "datetime"),
+    ])
+    def test_verbs_modifiers_and_instructions_around_the_head(self, part, kind):
+        assert av.type_for(part) == kind
+
+    @pytest.mark.parametrize("part, many", [
+        ("which IP addresses did the intruder use", True),
+        ("the plan documents", True),
+        ("which accounts show logons", True),
+        ("welche Konten wurden genutzt", True),
+        ("the plan document", False),
+        ("the C2 IP", False),
+        ("which server hosts the portal", False),
+        ("which mail server the intruder used", False),
+        ("the IP addresses the intruder used", True),
+        ("the email accounts the intruder created", True),
+        ("Look at the IP addresses used for the transfer", True),
+        ("which host runs services", False),
+        ("how many accounts", False),
+        ("the status of the hosts", False),
+        # a partitive asks for as many as its selecting word says, not as the set holds
+        ("Which one of the hosts was breached first", False),
+        ("Name one of the files the intruder deleted", False),
+        ("the name of one of the accounts the intruder created", False),
+        ("List each one of the accounts", True),
+        ("all of the accounts the intruder created", True),
+        # "which of" has no number: the verb says it, or the set's number stands
+        ("Which of the hosts was breached first", False),
+        ("Which of the accounts was used to log on to the DC", False),
+        ("Which of the user accounts on the DC was disabled", False),
+        ("Which of the hosts runs the service", False),
+        ("Which of the hosts were breached", True),
+        ("Which of the hosts ran the tool", True),
+        ("Which of the hosts does the account log on to", True),
+        # the verb is the first auxiliary after the phrase, whatever describes the set in between:
+        # a preposition (listed or not), a participle, a clause; a relative clause's own
+        # auxiliaries are passed over
+        ("Which of the hosts within the DMZ was breached first", False),
+        ("Which of the accounts behind the VPN was used first", False),
+        ("Which of the files under the share was deleted", False),
+        ("Which of the hosts within the DMZ were breached", True),
+        ("Which of the hosts next to the DC was breached first", False),
+        ("Which of the files deleted by the intruder was recovered first", False),
+        ("Which of the files deleted by the intruder were recovered", True),
+        ("Which of the hosts the intruder reached was breached first", False),
+        ("Which of the hosts that were breached was wiped", False),
+        ("Which of the hosts that were breached were wiped", True),
+        ("Welche der Dateien innerhalb der Freigabe wurde gelöscht", False),
+        # behind a prepositional tail a "-s" form before a determiner is the verb with its
+        # object; before any other word it is as often a plural noun and is not read
+        ("Which of the hosts in the DMZ runs the service", False),
+        ("Which of the hosts that were breached runs the service", False),
+        ("Which of the IP addresses in the firewall logs were used by the attacker", True),
+        ("Which of the hosts in the DMZ ran scripts on the server", True),
+        ("Which of the hosts in the DMZ accept connections from the internet", True),
+        # a past form before its object is the verb: an auxiliary after it is another clause's
+        ("Which of the hosts ran the tool the admin was using", True),
+        ("Which of the accounts on the DC accessed the share when the server was offline", True),
+        # ceilings that read several where one is asked
+        pytest.param("Which of the IP addresses in the firewall log belongs to the attacker", False,
+                     marks=pytest.mark.xfail(strict=True, reason="a '-s' verb before a preposition or a bare "
+                                             "object reads like a plural noun there and is not read")),
+        pytest.param("Which of the files deleted by the intruder contains the password", False,
+                     marks=pytest.mark.xfail(strict=True, reason="a '-s' verb behind a participle clause is not read")),
+        pytest.param("Which of the hosts the intruder had reached was wiped", False, marks=pytest.mark.xfail(
+            strict=True, reason="a describing clause's auxiliary without number is read as the verb")),
+        pytest.param("Which of the hosts in the DMZ ran the tool and was wiped", False, marks=pytest.mark.xfail(
+            strict=True, reason="a past form before its object ends the scan before a second predicate")),
+        ("Welcher der Hosts wurde zuerst kompromittiert", False),
+        ("Welche der Dateien wurde gelöscht", False),
+        ("Welche der Dateien wurden gelöscht", True),
+        ("Welche der Hosts hatte Zugriff auf die Freigabe", False),
+        ("Welche der Hosts hatten Zugriff auf die Freigabe", True),
+        ("Which of the hosts shows that the malware ran", False),
+        # the last word of a kind's phrase is its head before a preposition or a clause
+        ("the IP addresses in the firewall log", True),
+        ("which IP addresses the intruder used", True),
+        ("the IP address in the firewall log", False),
+        # "that" after the head opens a relative clause; before a lone noun it is the object's determiner
+        ("the IP addresses that the intruder used", True),
+        ("which user accounts that logged on were disabled", True),
+        ("the time zones that the hosts use", True),
+        ("which server hosts that site", False),
+    ])
+    def test_a_plural_head_asks_for_several(self, part, many):
+        assert av.asks_many(part) is many
+
+    def test_an_us_or_is_ending_is_singular(self):
+        assert not any(av._plural(w) for w in ("status", "analysis", "address", "virus"))
+        assert all(av._plural(w) for w in ("accounts", "hashes", "Konten"))
+
+    def test_asking_for_several_is_read_once_per_text(self):
+        av.asks_many.cache_clear()
+        av.asks_many("the plan documents")
+        av.asks_many("the plan documents")
+        assert av.asks_many.cache_info().hits == 1
+
+
+class TestAPartThatAsksForSeveralTakesTheListedValues:
+    def test_values_listed_together_are_joined(self):
+        st = "The intruder used 203.0.113.5 and 203.0.113.9 for RDP."
+        assert av.bind("which IP addresses did the intruder use", "ip", st,
+                       explicit=True)[0] == "203.0.113.5, 203.0.113.9"
+
+    @pytest.mark.parametrize("notes", ["notes.txt", "meeting_notes_final_version.txt"])
+    def test_only_the_listed_values_that_carry_the_qualifier_count(self, notes):
+        st = f"The folder holds Plans.docx, {notes} and plan_final.pdf."
+        assert av.bind("the plan documents", "path", st)[0] == "Plans.docx, plan_final.pdf"
+
+    def test_a_value_in_a_negated_clause_or_after_but_not_is_never_joined(self):
+        part = "which C2 domains were contacted"
+        assert av.bind(part, "domain", "The implant contacted the C2 domains a.example.com and b.example.net; "
+                                       "no connection to c.example.org was found.",
+                       explicit=True)[0] == "a.example.com, b.example.net"
+        assert av.bind(part, "domain", "The implant contacted the C2 domain a.example.com, but not b.example.net.",
+                       explicit=True)[0] == "a.example.com"
+
+    def test_a_value_with_a_role_of_its_own_is_not_listed_with_it(self):
+        st = "Beacons to the C2 at 203.0.113.5 and the update server 203.0.113.9 were seen."
+        assert av.bind("the C2 IP addresses", "ip", st, explicit=True)[0] == "203.0.113.5"
+
+    def test_a_part_that_asks_for_one_still_binds_none_of_two(self):
+        st = "Beacons went to 203.0.113.5 and 203.0.113.9."
+        assert av.bind("the C2 IP", "ip", st, explicit=True)[0] is None
+        assert av.explicit_candidates("the C2 IP", "ip", st) == ["203.0.113.5", "203.0.113.9"]
+
+    def test_several_values_no_clause_names_the_part_beside_bind_none_and_are_named(self):
+        st = "The intruder took a.docx, b.xlsx and c.pdf."
+        assert av.bind("which files were taken", "path", st, explicit=True)[0] is None
+        assert av.explicit_candidates("which files were taken", "path", st) == ["a.docx", "b.xlsx", "c.pdf"]

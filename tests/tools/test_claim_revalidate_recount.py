@@ -102,7 +102,7 @@ def test_a_failed_read_names_the_way_to_keep_the_limitation(case, log):
     c = _under_review(case, "The CORP-WS01 disk image could not be read")
     r = _revalidate(case, log, c, [_failed_read(log)])
     assert not r["success"]
-    for step in ("coverage.mark_blocked", f"misc.record_finding(supersedes={c})"):
+    for step in ("coverage.mark_blocked", f"misc.record_finding(supersedes={c}, host=CORP-WS01)"):
         assert step in r["error"]
 
 
@@ -110,7 +110,9 @@ def test_a_read_contradicting_an_unreadable_image_asks_for_a_supersede(case, log
     c = _under_review(case, "CORP-WS01 disk image probed/blocked; no event log available")
     r = _revalidate(case, log, c, [_listing(log)])
     assert not r["success"] and "no longer holds" in r["error"]
-    assert f"misc.record_finding(supersedes={c})" in r["error"]
+    # Both ways, the host named, the withdrawal naming the read.
+    assert f"misc.record_finding(supersedes={c}, host=CORP-WS01)" in r["error"]
+    assert f'claim.supersede(old_id="{c}", reason="shown wrong by call ' in r["error"]
 
 
 def test_a_read_of_the_image_passes_the_coverage_check(case, log):

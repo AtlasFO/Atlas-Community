@@ -175,24 +175,36 @@ def _detect_case_id(case_dir: str) -> str | None:
 
 
 def case_token_totals(case_dir: str) -> dict:
-    """LLM tokens for one case from the usage ledger: every run and every
-    role (the analyst, the reasoning and director calls, the report, the
-    reviewer and the answer calls), earlier runs imported from their case
-    folders included. The traces and transcripts are no source: nudge events
-    log a reply twice, the report and reviewer calls are in neither, and a
-    fresh start moves the trace."""
+    """LLM tokens recorded in one case folder, from the usage ledger: every
+    command and every role (the analyst, the reasoning and director calls,
+    the report, the reviewer, the answer calls, autofill and the learner),
+    earlier runs imported from the folder included, as input/output/total.
+    Copies of one brief share its Case ID; only the rows recorded in this
+    folder count. ``run`` is the run .atlas/run_status.json names, {} while
+    the status names none: every ``atlas run``, a resume included, replaces
+    the status with the intake record (agent/cli.py _IntakeStatus, no run
+    id) before its session starts. The previous run's id shows only between
+    the process start and that write, and again when the intake settles
+    with no session following (it puts the prior record back). ``ledger``
+    is False when the ledger cannot be read. The
+    traces and transcripts are no source: nudge events log a reply twice,
+    the report and reviewer calls are in neither, and a fresh start moves
+    the trace."""
+    def figure(t: dict) -> dict:
+        tin, tout = int(t.get("input_tokens") or 0), int(t.get("output_tokens") or 0)
+        return {"input_tokens": tin, "output_tokens": tout, "total_tokens": tin + tout}
+
+    status = _read_json(os.path.join(case_dir, ".atlas", "run_status.json"))
+    run_id = str(status.get("run_id") or "") if isinstance(status, dict) else ""
     try:
         from core import usage_ledger
-        from core.paths import detect_case_id
-        case_id = detect_case_id(case_dir) or os.path.basename(os.path.normpath(case_dir))
-        t = usage_ledger.totals(case_id)
+        fields = usage_ledger.case_fields(case_dir)
+        folder = figure(usage_ledger.totals(fields["case_id"], case_dir=fields["case_dir"]))
+        run = ({"run_id": run_id, **figure(usage_ledger.totals(
+            fields["case_id"], run_id, fields["case_dir"]))} if run_id else {})
     except Exception:  # noqa: BLE001 - an unreadable ledger shows no figure
-        t = {"input_tokens": 0, "output_tokens": 0}
-    return {
-        "input_tokens": t["input_tokens"],
-        "output_tokens": t["output_tokens"],
-        "total_tokens": t["input_tokens"] + t["output_tokens"],
-    }
+        return {**figure({}), "run": {}, "ledger": False}
+    return {**folder, "run": run, "ledger": True}
 
 
 def list_cases(cases_root: str) -> list[dict]:
@@ -229,12 +241,10 @@ def list_cases(cases_root: str) -> list[dict]:
             except OSError:
                 pass
         traces.sort(key=lambda t: t["mtime"], reverse=True)
-        tokens = case_token_totals(case_dir)
         out.append({
             "case_id": _detect_case_id(case_dir) or name,
             "case_dir": name,
             "traces": traces,
-            "tokens": tokens,
         })
     return out
 
@@ -1860,16 +1870,27 @@ def _post_case_create(ctx, request, body):
     requests = body.get("requests") or []
     if not isinstance(requests, list):
         requests = []
+    environment = body.get("environment") or []
+    if not isinstance(environment, list):
+        return _json({"error": "environment must be a list of {kind, value} rows"}, 400)
     try:
         case_dir = case_admin.create_case(
             ctx.cases_root, str(body.get("case_id") or "").strip(),
             requests=[str(r) for r in requests],
-            language=str(body.get("language") or ""))
+            language=str(body.get("language") or ""),
+            environment=environment,
+            system_owner=str(body.get("system_owner") or ""),
+            engagement=str(body.get("engagement") or ""))
     except case_admin.CaseAdminError as exc:
         return _json({"error": str(exc)}, 400)
     # The case's folder name: the key every other route and the case list
     # use (list_cases, _safe_case_dir). Its path on the server is no key.
-    return _json({"success": True, "case_dir": case_dir.name})
+    # The Environment rows as the brief now holds them (a range as its
+    # canonical CIDR), for the page to show back.
+    from core.evidence_links import read_case_md
+    from core.own_assets import environment_rows
+    rows = [{"kind": r["kind"], "value": r["value"]} for r in environment_rows(read_case_md(case_dir))]
+    return _json({"success": True, "case_dir": case_dir.name, "environment": rows})
 
 
 def _post_case_recommendation_state(ctx, request, body):
@@ -1945,10 +1966,8 @@ def _post_case_md_autofill_propose(ctx, request, body):
         from core import usage_ledger
         actor = str(getattr(_current_user(request), "username", "") or "")
         try:
-            from pathlib import Path as _Path
-            from core.paths import detect_case_id
             with usage_ledger.context(
-                    case_id=detect_case_id(_Path(case_dir)) or _Path(case_dir).name,
+                    **usage_ledger.case_fields(case_dir),
                     command="autofill", started_by=actor,
                     run_id="autofill-" + _time.strftime("%Y%m%dT%H%M%SZ",
                                                         _time.gmtime())):
@@ -1967,9 +1986,17 @@ def _post_case_md_autofill_propose(ctx, request, body):
         "investigation_requests_empty":
             proposal["investigation_requests_empty"],
         "standard_request": case_autofill.STANDARD_REQUEST,
+        # A code block that never closes hides the rows and requests after
+        # it from every parser: the review panel says so above its list.
+        "unclosed_fence": proposal["unclosed_fence"],
         # The section as written and, when the model shaped it, the bullets
         # to put there, the requests to move out, and any indicator lost.
         "prior_knowledge": {"original": prior, "rewrite": rewrite},
+        # Environment candidates from the system baseline (no model call),
+        # each proposed unchecked; the rows the brief has that bind nothing.
+        "environment": proposal["environment"],
+        "environment_note": proposal["environment_note"],
+        "environment_unread": proposal["environment_unread"],
     })
 
 
@@ -1989,6 +2016,10 @@ def _post_case_md_autofill_preview(ctx, request, body):
     if not isinstance(rows, list):
         return _json({"error": "rows must be a list"}, 400)
     rows = [r for r in rows if isinstance(r, dict)]
+    environment = body.get("environment") or []
+    if not isinstance(environment, list):
+        return _json({"error": "environment must be a list of {kind, value} rows"}, 400)
+    environment = [r for r in environment if isinstance(r, dict)]
     prior = body.get("prior_knowledge")
     prior = prior if isinstance(prior, dict) else {}
     bullets = [str(b) for b in prior.get("bullets") or [] if str(b).strip()]
@@ -2003,9 +2034,12 @@ def _post_case_md_autofill_preview(ctx, request, body):
         return _json({"error": "the brief changed since Autofill read it; run Autofill again",
                       "conflict": True, "content": current_md, "version": version}, 409)
     try:
-        content = case_autofill.splice_case_md(
-            current_md, rows,
-            add_standard_request=bool(body.get("add_standard_request")))
+        content = current_md
+        if rows or body.get("add_standard_request"):
+            content = case_autofill.splice_case_md(
+                current_md, rows,
+                add_standard_request=bool(body.get("add_standard_request")))
+        content = case_autofill.splice_environment(content, environment)
         if bullets:
             content = case_autofill.splice_prior_knowledge(
                 content, bullets, requests=moved)

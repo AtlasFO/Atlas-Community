@@ -48,6 +48,24 @@ WINDOWS_LEGACY_AUTH_FAILURE_EIDS = (
 WINDOWS_LEGACY_SESSION_EIDS = ("682", "683")
 
 
+# A machine (computer) account's name ends in "$" (Windows platform
+# convention: the directory's sAMAccountName of a computer object). Group
+# managed service accounts and trust accounts share the form, so a match is
+# "an account of computer-account form", never proof of a computer. Taken
+# whole, with an optional domain prefix, and printed as written.
+_COMPUTER_ACCOUNT_RE = re.compile(r"(?<![\w$.-])((?:[\w.-]+\\)?[\w.-]*[\w-]\$)(?![\w$])")
+
+
+def computer_accounts(text: str) -> list[str]:
+    """The account names of computer-account form in ``text``, verbatim
+    with their ``$`` (and a domain prefix when written), in order, once each."""
+    out: list[str] = []
+    for m in _COMPUTER_ACCOUNT_RE.finditer(str(text or "")):
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
 def eid_alt(eids: tuple[str, ...]) -> str:
     return "|".join(re.escape(e) for e in eids)
 

@@ -9,11 +9,12 @@ import os
 import glob
 import json
 from typing import Optional, Any
-from fastmcp import FastMCP, Context
+from fastmcp import Context
+from core.tool_server import ToolServer
 from core import run, run_with_progress, output_safe, vol3_bin, vol3_symbols, DEFAULT_TIMEOUT, VOL_TIMEOUT
 from core.paths import MIN_THROUGHPUT_MB_S, scale_timeout
 
-mcp = FastMCP("volatility")
+mcp = ToolServer("volatility")
 VOL = vol3_bin()
 
 # A memory plugin walks the whole image: a scanner touches every page and a
@@ -53,9 +54,9 @@ def _from_store(case: str, key: str, cmd: list[str]) -> dict | None:
     if hit is None:
         return None
     import shutil
-    from core.executor import _log_tool, _spill_target_dir, capped_output, spill_file_path
+    from core.executor import _log_tool, _spill_target_dir, capped_output, command_line, spill_file_path
     from core.execution_log import log
-    result = {**(hit.get("result") or {}), "cmd": " ".join(cmd), "success": True, "truncated": False,
+    result = {**(hit.get("result") or {}), "cmd": command_line(cmd), "success": True, "truncated": False,
               "retries": 0, "stderr": "", "exit_code": 0, "elapsed_seconds": 0.0, "timed_out": False}
     try:
         # The same cut a run gives (the model's context), the full output in

@@ -155,26 +155,9 @@ function render(caseDir, data) {
     rows: g.recommendations.filter(r => isVisible(r) && !nowIds.has(r.id)),
   })).filter(g => g.rows.length);
 
-  const owner = data.system_owner || 'unknown';
-  const notes = [];
-  if (owner === 'suspect') {
-    notes.push('The device or image belongs to the person under investigation: no remediation '
-      + 'is recommended to its owner. Where a measure is warranted, it is an investigative '
-      + 'next step, a preservation or legal-process request, notification of an identified '
-      + 'third party, or an escalation of ongoing harm.');
-  } else {
-    if (data.engagement === 'examination') {
-      notes.push('This case is an examination after the fact. The owner\'s duties remain: each '
-        + 'measure applies to systems still in service, and only if the owner has not already '
-        + 'taken it. A measure derived from the ATT&CK mitigation table is a lesson for the '
-        + 'owner, not a first-hour step.');
-    }
-    if (owner === 'unknown') {
-      notes.push('The brief does not say whose system this is; the recommendations assume the '
-        + 'owner is the victim.');
-    }
-  }
-  const noteHtml = notes.map(n => `<div class="hint">${n}</div>`).join('');
+  // The frame note is the report's own, picked by the read model
+  // (core.recommendations.response_note_key): the page words no frame.
+  const noteHtml = data.note ? `<div class="hint">${esc(data.note)}</div>` : '';
   if (!all.length) {
     $app().innerHTML = `${HEAD}
       <div class="state-empty">No recommendations yet.

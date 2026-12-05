@@ -70,3 +70,34 @@ def test_a_hybrid_parts_entry_is_refused_not_half_applied(tmp_path):
     r = upd(tid, case_dir=str(case), parts={"p2": {"limitation_basis": "out_of_scope",
                                                     "limitation_reason": "the brief excludes it"}})
     assert not r["success"] and r["gate"] == "task_part_args" and "limitation_basis" in r["error"]
+
+
+def test_a_call_refused_before_the_task_is_read_saves_nothing_and_says_so(tmp_path, monkeypatch):
+    """A label that is no status, and parts in a shape the tool cannot read,
+    refuse the call before the task is read. The reply says that nothing of
+    it was saved when the call carried parts or links, because a refusal
+    after the parts are read keeps what held."""
+    from core.investigation_tasks import tasks_path
+
+    case, tid = _case(tmp_path)
+    before = tasks_path(case).read_bytes()
+    limit = {"limitation": {"basis": "out_of_scope", "reason": "the brief puts the accounts out of scope"}}
+    whole = "Nothing of this call was saved, its parts included."
+    r = upd(tid, case_dir=str(case), status="closed", parts={"p2": limit})
+    assert not r["success"] and "invalid status 'closed'; expected one of" in r["error"] and r["error"].endswith(whole)
+    r = upd(tid, case_dir=str(case), status="done", part="p2", limitation_basis="out_of_scope",
+            limitation_reason="the brief puts the accounts out of scope")
+    assert "invalid status 'done'" in r["error"] and r["error"].endswith(whole)
+    r = upd(tid, case_dir=str(case), status="closed", related_claim_ids=["C0001"])
+    assert r["error"].endswith("'reopened']. Nothing of this call was saved.")
+    r = upd(tid, case_dir=str(case), status="closed")
+    assert "invalid status 'closed'" in r["error"] and "Nothing of this call" not in r["error"]
+    for kwargs in ({"parts": '{"p2": '}, {"parts": '["p2"]'},
+                   {"part": "p2", "limitation_basis": "out_of_scope", "parts": {"p2": limit}},
+                   {"limitation_basis": "out_of_scope", "limitation_reason": "the brief excludes it"}):
+        r = upd(tid, case_dir=str(case), status="partial", **kwargs)
+        assert not r["success"] and r["error"].endswith(whole), kwargs
+    monkeypatch.setenv("ATLAS_PARTS_FLAT_ARGS", "0")
+    r = upd(tid, case_dir=str(case), part="p2", limitation_basis="out_of_scope", limitation_reason="r")
+    assert r["gate"] == "task_part_args" and r["error"].endswith(whole)
+    assert tasks_path(case).read_bytes() == before

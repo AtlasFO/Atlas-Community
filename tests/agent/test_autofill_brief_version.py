@@ -53,3 +53,50 @@ def test_with_no_change_meanwhile_the_rows_are_written(case):
     md = read_case_markdown(case)
     assert "evidence/CORP-WS01.E01" in md and "- What ran on CORP-WS01?" in md
     assert not [p.name for p in case.iterdir() if p.name.endswith(".tmp")]
+
+
+_CANDIDATES = [{"kind": "range", "value": "10.0.0.0/24", "basis": "CORP-WS01 adapter 10.0.0.7, static (system baseline)"},
+               {"kind": "domain", "value": "corp.example.com", "basis": "CORP-WS01, DNS suffix (system baseline)"}]
+
+
+def _env_case(case, monkeypatch, **more):
+    monkeypatch.setattr(case_autofill, "build_proposal", lambda c: {
+        "case_id": "CASE-A", "rows": [], "unsure": [], "investigation_requests_empty": False,
+        "unclosed_fence": None, "prior_knowledge": "", "environment": [dict(r) for r in _CANDIDATES],
+        "environment_unread": [{"row": "range | 10.0.0.0/2", "reason": "broader than /8"}],
+        "environment_note": "", "version": case_markdown_version(read_case_markdown(c)), **more})
+
+
+def test_yes_adds_no_environment_candidate(case, monkeypatch, capsys):
+    from core.own_assets import environment_rows
+    _env_case(case, monkeypatch)
+    _run(case)
+    out = capsys.readouterr().out
+    assert "Environment row not read: range | 10.0.0.0/2 (broader than /8)" in out
+    assert "10.0.0.0/24" in out and "--yes adds none" in out
+    assert environment_rows(read_case_markdown(case)) == []
+
+
+def test_each_candidate_is_asked_for_with_no_as_the_default(case, monkeypatch):
+    from core.own_assets import environment_rows
+    _env_case(case, monkeypatch)
+    asked = []
+
+    def answer(prompt, default):
+        asked.append((prompt, default))
+        return "10.0.0.0/24" in prompt or prompt.startswith("Apply")
+    monkeypatch.setattr(cli, "_ask_yn", answer)
+    cli.cmd_case_autofill(argparse.Namespace(case=str(case), yes=False))
+    assert [d for p, d in asked if "Environment table" in p] == [False, False]
+    rows = environment_rows(read_case_markdown(case))
+    assert [(r["kind"], r["value"], r["notes"]) for r in rows] == [
+        ("range", "10.0.0.0/24", "CORP-WS01 adapter 10.0.0.7, static (system baseline)")]
+    # candidates alone are something to do, an empty proposal is not
+    monkeypatch.setattr(case_autofill, "build_proposal", lambda c: {
+        "case_id": "CASE-A", "rows": [], "unsure": [], "investigation_requests_empty": False,
+        "unclosed_fence": None, "prior_knowledge": "", "environment": [], "environment_unread": [],
+        "environment_note": "No system baseline yet: candidates appear after the first run's evidence scan.",
+        "version": case_markdown_version(read_case_markdown(c))})
+    asked.clear()
+    cli.cmd_case_autofill(argparse.Namespace(case=str(case), yes=False))
+    assert asked == []

@@ -21,7 +21,7 @@ import re
 from collections import Counter
 from typing import Optional
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core import DEFAULT_TIMEOUT, output_safe, run
 from core.paths import assert_output_safe
 from core.timeout import with_tool_timeout
@@ -36,7 +36,7 @@ try:
 except ImportError:  # pragma: no cover - depends on cryptography version
     from cryptography.hazmat.primitives.ciphers.algorithms import ARC4
 
-mcp = FastMCP("crypto")
+mcp = ToolServer("crypto")
 
 # Cap on returned preview text so decrypting a large blob can't blow the context.
 _PREVIEW_CAP = 8000

@@ -277,6 +277,31 @@ def test_a_stale_profile_carries_a_german_note_in_the_german_report(tmp_path):
     assert any("may be stale" in l for l in B.report_lines(case, "en"))
 
 
+def test_the_report_says_what_the_baseline_states_of_the_time_zone(tmp_path):
+    none = "**Time zone:** no system baseline states it (none was taken); times stand as each source recorded them."
+    (tmp_path / "bare").mkdir()
+    assert B.report_lines(tmp_path / "bare", "en") == [none]
+    assert B.report_lines(tmp_path / "bare", "de") == [(
+        "**Zeitzone:** keine System-Baseline nennt sie (es wurde keine erhoben); "
+        "Zeiten stehen so, wie jede Quelle sie aufgezeichnet hat.")]
+    case = _tree(tmp_path)
+    fake, _calls = _stub_recmd()
+    with patch.object(B, "_run_recmd", fake), patch.object(B, "_rip", lambda hive, plugin: ""), \
+            patch("core.execution_log.log", _log(case)):
+        B.run_baseline(case)
+    lines = B.report_lines(case, "en")
+    assert any("time zone " in ln for ln in lines) and not any("Time zone:" in ln for ln in lines)
+    # A profile that holds no zone: the line stands, and claims no missing pass.
+    for prof in B.profiles(case):
+        path = Path(prof.pop("_path"))
+        prof["time"]["zone"] = ""
+        path.write_text(json.dumps(prof), encoding="utf-8")
+    lines = B.report_lines(case, "en")
+    assert lines[0].startswith("**System identification**") and lines[-2:] == [
+        "", "**Time zone:** no system baseline states it; times stand as each source recorded them."]
+    assert B.report_lines(case, "de")[-1].startswith("**Zeitzone:** keine System-Baseline nennt sie; ")
+
+
 def test_the_utc_offset_reads_the_windows_bias():
     assert B._utc_offset(240) == "UTC-04:00" and B._utc_offset("-60") == "UTC+01:00"
     assert B._utc_offset(0) == "UTC+00:00" and B._utc_offset("") == "" and B._utc_offset(None) == ""

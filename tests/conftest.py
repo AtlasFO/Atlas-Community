@@ -28,6 +28,51 @@ def _drop_operator_env() -> None:
 _drop_operator_env()
 
 
+# The MITRE refresh state (dashboard.config_mitre, ATLAS_MITRE_REFRESH_STATE)
+# is one file under the user's cache directory. Its path is read when
+# dashboard.config_mitre is imported, and status() and the refresh watcher
+# thread write it. The session's own file is named here, before any test
+# module imports it, so a watcher that outlives its test's patched path
+# never writes the developer's file. The imports are local, so the block
+# depends on nothing else in this file.
+def _mitre_refresh_state_path() -> str:
+    import atexit
+    import shutil
+    import tempfile
+    directory = tempfile.mkdtemp(prefix="atlas-mitre-refresh-")
+    atexit.register(shutil.rmtree, directory, True)
+    return os.path.join(directory, "mitre_refresh.json")
+
+
+os.environ["ATLAS_MITRE_REFRESH_STATE"] = _mitre_refresh_state_path()
+
+# The hash cache (tools.hashing, ATLAS_HASH_CACHE) is one file every Atlas
+# process on the host shares, and its path is read when tools.hashing is
+# imported: the session's own file is named here, before any test module
+# imports it, so a test that hashes or scans evidence never writes the
+# developer's cache.
+import atexit as _atexit  # noqa: E402
+import shutil as _shutil  # noqa: E402
+import sys as _sys  # noqa: E402
+import tempfile as _tempfile  # noqa: E402
+
+_HASH_CACHE_DIR = _tempfile.mkdtemp(prefix="atlas-hash-cache-")
+_atexit.register(_shutil.rmtree, _HASH_CACHE_DIR, True)
+os.environ["ATLAS_HASH_CACHE"] = os.path.join(_HASH_CACHE_DIR, "hash_cache.json")
+
+# The suite starts no host program to ask whether it is installed.
+# Availability asks each resolving Python program to start once
+# (core.paths.program_fault), and the manifests built at import
+# (tools/dair.py, tools/reasoning.py, reached through server.py) ask during
+# collection, before any fixture runs; with the real probe every session
+# would spawn the host's own programs and the marks would differ per host.
+# Replaced here, before any test module is imported; the probe's own tests
+# put core.paths._program_fault back.
+import core.paths as _paths  # noqa: E402
+
+_paths.program_fault = lambda path: ""
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _operator_env_stays_out():
     """Once more after collection: an import during collection (the GNOME
@@ -48,6 +93,65 @@ def _environment_is_restored_after_every_test():
     if dict(os.environ) != saved:
         os.environ.clear()
         os.environ.update(saved)
+
+
+@pytest.fixture(autouse=True)
+def _hash_cache_memory_is_reloaded_per_test():
+    """A test that pointed tools.hashing at a file of its own leaves the
+    loaded cache behind; every test reloads from the file. Never imports
+    tools.hashing (it pulls the tool server into every test)."""
+    hashing = _sys.modules.get("tools.hashing")
+    if hashing is not None:
+        hashing._HASH_CACHE = None
+    yield
+
+
+# The stop signals' handlers as the test process had them when this file was
+# loaded, before any test ran.
+import signal as _signal
+
+_BASE_STOP_HANDLERS = {sig: _signal.getsignal(sig) for sig in (_signal.SIGTERM, _signal.SIGINT)}
+
+
+@pytest.fixture(autouse=True)
+def _run_stop_state_is_reset_after_every_test():
+    """A run's stop state is one-way for the life of its process, which
+    runs one case: the tool stop flag (core.executor._STOP_EVENT), the
+    hurried-report flag and the provider cooldown (core.report_projection
+    HURRY and _PROVIDER_DOWN_UNTIL), the requested-stop mark and the
+    report reference of the first stop routing (agent.cli._STOP_REQUESTED
+    and _STOP_REFERENCE) and the SIGTERM and SIGINT handlers a
+    session ending or a runner's main installs. A test that ends a session
+    or calls such a main in the test process would leave it to every later
+    test: a parse lane that reads the stop flag parses nothing, a narrative
+    section takes its stub, and a left handler turns the suite's time bound
+    into a failure of whatever test is running, or swallows it. After every
+    test the flags are cleared and the handlers put back to the ones the
+    process had before any test. Warn-once flags and cache counters are not
+    run state and stay. Holds in any fixture order: no fixture of this file
+    sets the state, a test module's fixtures are torn down before this one,
+    and a monkeypatch undone after it puts back the object its test found,
+    which was clear. Never imports the modules (agent.cli pulls the agent
+    into every test). A thread a test left polling the stop flag runs on
+    once the flag is cleared: a test that starts one joins it."""
+    yield
+    for sig, handler in _BASE_STOP_HANDLERS.items():
+        if _signal.getsignal(sig) is not handler:
+            # ValueError outside the main thread; TypeError for a handler
+            # that was not installed from Python (getsignal gave None).
+            with contextlib.suppress(ValueError, TypeError):
+                _signal.signal(sig, handler)
+    executor = _sys.modules.get("core.executor")
+    if executor is not None:
+        executor._STOP_EVENT.clear()
+    projection = _sys.modules.get("core.report_projection")
+    if projection is not None:
+        projection.HURRY.clear()
+        projection._PROVIDER_DOWN_UNTIL[0] = 0.0
+    cli = _sys.modules.get("agent.cli")
+    if cli is not None:
+        cli._STOP_REQUESTED = False
+        cli._STOP_REFERENCE = None
 
 
 @pytest.fixture(autouse=True)
@@ -97,6 +201,13 @@ def _usage_ledger_stays_out_of_the_users_file(monkeypatch, tmp_path):
     usage_ledger.reset()
     yield
     usage_ledger.reset()
+
+
+@pytest.fixture(autouse=True)
+def _no_keep_warm_pings(monkeypatch):
+    """An opted Messages request arms a timer thread that posts a ping
+    minutes later; the keep-warm tests turn it on and fire it by hand."""
+    monkeypatch.setenv("ATLAS_LLM_KEEP_WARM", "0")
 
 
 @pytest.fixture(autouse=True)
@@ -195,6 +306,11 @@ def isolate_session_file(tmp_path):
         # untouched. A configure() outside any fixture that overwrites
         # ~/.cache/atlas/session.json silently reroutes the active
         # investigation's writes.
+        # A probe pins the process-wide log to its scratch case by an
+        # instance attribute over the method (log.case_dir = lambda: ...),
+        # which outlives its test and a later configure(): dropped here, so
+        # each test's log reads its case from its own trace again.
+        vars(elog.log).pop("case_dir", None)
         elog.log.configure("PYTEST", fake_trace, save_session=False)
         yield
 

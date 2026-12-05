@@ -80,6 +80,129 @@ def test_the_report_view_and_atlas_report_pick_the_same_file(tmp_path):
     assert status["name"] == default_report(case).name == "estate_report.md"
 
 
+# ── a render or an export is never written into a frozen report pack ─────────
+
+def _pack_only_case(tmp_path: Path, pack: str) -> Path:
+    """A case whose report sits only in one frozen pack, a frozen html of the
+    same stem beside it. A rerun pack is the one ``latest`` points at; the
+    initial pack is found with no link."""
+    case = _case(tmp_path)
+    _write(case / "reports" / pack / "CASE-A_report.md", "# frozen\n", 100)
+    _write(case / "reports" / pack / "CASE-A_report.html", "<p>frozen render</p>\n", 100)
+    if pack != "initial_report":
+        (case / "reports" / "latest").symlink_to(pack)
+    return case
+
+
+def _reports_tree(case: Path) -> dict:
+    """Every folder, link and file under reports/, a file with its bytes."""
+    return {str(p.relative_to(case)): p.read_bytes() if p.is_file() else None
+            for p in sorted((case / "reports").rglob("*"))}
+
+
+@pytest.fixture
+def renders(monkeypatch):
+    """Both renderers stubbed and counted: no arm needs the PDF library, and
+    a refusal is shown to come before any render."""
+    calls: list[str] = []
+    monkeypatch.setattr("core.report_pdf.render_pdf",
+                        lambda text, **kw: calls.append("pdf") or b"%PDF-stub\n")
+    monkeypatch.setattr("agent.report.render_html",
+                        lambda text, **kw: calls.append("html") or "<p>rendered</p>\n")
+    return calls
+
+
+@pytest.mark.parametrize("fmt", ["html", "pdf"])
+@pytest.mark.parametrize("pack", ["rerun_0001", "initial_report"])
+def test_the_place_beside_a_pack_only_report_is_refused_before_the_render(tmp_path, renders, fmt, pack):
+    from agent import cli
+    case = _pack_only_case(tmp_path, pack)
+    before = _reports_tree(case)
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["report", "--case", str(case), "--format", fmt])
+    msg = str(stop.value)
+    assert f"reports/{pack}" in msg and "CASE-A_report.md" in msg
+    # The remedy names a place outside reports/: a render dropped into the
+    # reports/ root would be frozen into the next pack as a deliverable.
+    assert f"--output /tmp/CASE-A_report.{fmt}" in msg
+    assert renders == [] and _reports_tree(case) == before
+
+
+@pytest.mark.parametrize("fmt", ["md", "html", "pdf"])
+@pytest.mark.parametrize("via", ["latest", "rerun_0001"])
+def test_an_output_that_resolves_into_a_pack_is_refused(tmp_path, renders, fmt, via):
+    from agent import cli
+    case = _pack_only_case(tmp_path, "rerun_0001")
+    before = _reports_tree(case)
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["report", "--case", str(case), "--format", fmt,
+                  "--output", str(case / "reports" / via / f"x.{fmt}")])
+    assert "reports/rerun_0001" in str(stop.value) and "--output" in str(stop.value)
+    assert renders == [] and _reports_tree(case) == before
+
+
+@pytest.mark.parametrize("fmt", ["html", "pdf"])
+def test_an_output_outside_the_pack_takes_the_render(tmp_path, renders, fmt):
+    from agent import cli
+    case = _pack_only_case(tmp_path, "rerun_0001")
+    before = _reports_tree(case)
+    out = tmp_path / f"r.{fmt}"
+    cli.main(["report", "--case", str(case), "--format", fmt, "--output", str(out)])
+    assert out.read_bytes() == (b"%PDF-stub\n" if fmt == "pdf" else b"<p>rendered</p>\n")
+    assert renders == [fmt] and _reports_tree(case) == before
+
+
+def test_markdown_of_a_pack_only_report_goes_to_stdout(tmp_path, capsys):
+    from agent import cli
+    case = _pack_only_case(tmp_path, "rerun_0001")
+    before = _reports_tree(case)
+    cli.main(["report", "--case", str(case), "--format", "md"])
+    assert capsys.readouterr().out == "# frozen\n" and _reports_tree(case) == before
+
+
+@pytest.mark.parametrize("fmt", ["html", "pdf"])
+@pytest.mark.parametrize("folder", ["reports", "analysis"])
+def test_a_report_outside_a_pack_still_gets_its_render_beside_it(tmp_path, renders, fmt, folder):
+    from agent import cli
+    # reports: a working copy beside a pack; analysis: a case from before reports/.
+    case = _pack_only_case(tmp_path, "rerun_0001") if folder == "reports" else _case(tmp_path)
+    _write(case / folder / "CASE-A_report.md", "# working copy\n", 10)
+    before = _reports_tree(case)
+    cli.main(["report", "--case", str(case), "--format", fmt])
+    out = case / folder / f"CASE-A_report.{fmt}"
+    assert out.is_file() and renders == [fmt]
+    after = _reports_tree(case)
+    after.pop(str(out.relative_to(case)), None)
+    assert after == before
+
+
+def _empty_trace(case: Path) -> None:
+    _write(case / "analysis" / "CASE-A_trace.json", '{"case_id": "CASE-A", "entries": []}', 10)
+
+
+@pytest.mark.parametrize("fmt", ["stix", "navigator"])
+@pytest.mark.parametrize("sub", ["", "nested"])
+def test_a_trace_export_into_a_pack_is_refused(tmp_path, fmt, sub):
+    from agent import cli
+    case = _pack_only_case(tmp_path, "rerun_0001")
+    _empty_trace(case)
+    before = _reports_tree(case)
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["report", "--case", str(case), "--format", fmt,
+                  "--output", str(case / "reports" / "latest" / sub)])
+    assert "reports/rerun_0001" in str(stop.value) and "--output" in str(stop.value)
+    assert _reports_tree(case) == before
+
+
+def test_a_trace_export_still_lands_in_exports_by_default(tmp_path, capsys):
+    from agent import cli
+    case = _pack_only_case(tmp_path, "rerun_0001")
+    _empty_trace(case)
+    before = _reports_tree(case)
+    cli.main(["report", "--case", str(case), "--format", "stix"])
+    assert (case / "exports" / "CASE-A.iocs.csv").is_file() and _reports_tree(case) == before
+
+
 # ── the master timeline ──────────────────────────────────────────────────────
 
 def _row(i: int) -> str:

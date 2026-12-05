@@ -13,14 +13,15 @@ import os
 import re
 import sys
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core import (run, run_with_output_file, output_safe, DEFAULT_TIMEOUT,
                   VOL_TIMEOUT, PLASO_TIMEOUT, scale_timeout)
 from core.paths import (assert_output_safe, MIN_THROUGHPUT_MB_S,
                         missing_program_result, program_argv, tool_program)
 
-mcp = FastMCP("sleuthkit")
+mcp = ToolServer("sleuthkit")
 
 # Metadata-walking TSK ops (fsstat/fls/icat) read only a fraction of the
 # image (MFT, bitmaps, one file's runs), so their budget scales with image
@@ -125,7 +126,27 @@ def _metadata_timeout(image: str) -> int:
 
 _MMLS_ROW_RE = re.compile(r"^\s*(\d+):\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(.*)$")
 _NOT_A_VOLUME_RE = re.compile(r"(?i)\bmeta\b|unallocated|primary table|safety table|gpt header|extended|table")
-_NO_FS_RE = re.compile(r"(?i)cannot determine file system type")
+# The Sleuth Kit's wordings for "no filesystem I read here", the three
+# names its error table (tsk_error.c) gives the failures of opening a
+# filesystem with none found: "Cannot determine file system type";
+# "Encryption detected (<scheme>)" when a volume signature names the scheme
+# (BitLocker, LUKS, FileVault); "Possible encryption detected (High entropy
+# (<n>))" when its fallback finds high-entropy data instead (a compressed
+# container, an encrypted volume, or a filesystem it lacks).
+_NO_FS_RE = re.compile(r"(?i)cannot determine file system type|encryption detected")
+_ENTROPY_RE = re.compile(r"(?i)possible encryption detected")
+# The signature wording alone: its line names the scheme.
+_ENCRYPTED_RE = re.compile(r"(?i)(?<!possible )encryption detected")
+# Every wording of a filesystem that did not open at an offset: the three
+# above and "Multiple file system types detected (<A> or <B>)", printed
+# when more than one type's signature answers there. A filesystem is there
+# then and auto-detection opened none, so no reader that says "no
+# filesystem" uses this one: only the one that names a volume no call
+# opened (core.coverage_ledger.unopened_volumes).
+_FS_NOT_OPENED_RE = re.compile(_NO_FS_RE.pattern + "|multiple file system types detected")
+# The first words of tsk_mmls's answer for an image with no volume system
+# (below): a filesystem opens at its first sector, so a read needs no offset.
+NO_VOLUME_SYSTEM = "no partition table: the image holds no volume system"
 
 
 @functools.lru_cache(maxsize=1)
@@ -167,18 +188,29 @@ def _tsk_readable(image: str) -> tuple[str, Optional[dict]]:
         if view:
             return view, None
         if why:
-            from core.raw_views import NO_HOST_VIEWS, START_FAILED, read_refusal
-            refusal = {"success": False, "error": read_refusal(image, why), "image": image}
-            if why.startswith((NO_HOST_VIEWS, START_FAILED)):
-                refusal["gate"] = "image_format"          # this host, or now: no word on the image
-            else:
-                # The container itself is refused for good (its chain, its
-                # type): this read failed on the image and counts as the
-                # failed read the image can be blocked on.
-                refusal["failure_class"] = "unsupported_format"
-            return image, refusal
+            from core.raw_views import read_refusal, refusal_stamp
+            # A gate for a view this host does not serve or did not start;
+            # a failed read, the one the image can be blocked on, for a
+            # container refused for good and for a CD copy that cannot be
+            # written (core.raw_views.refusal_stamp).
+            return image, {"success": False, "error": read_refusal(image, why), "image": image,
+                           **refusal_stamp(why)}
     if not image or not os.path.exists(image):
         return image, None
+    mounted_in = _mounted_filesystem_of(image)
+    if mounted_in and os.path.isfile(image) and not _image_like(image):
+        # A file of a mounted filesystem is not an image: TSK would read the
+        # file itself as a disk (an installer or an archive then reads as
+        # "possible encryption").
+        return image, {
+            "success": False,
+            "gate": "image_format",
+            "error": (
+                f"{image} is a file inside the mounted filesystem {mounted_in}, not a disk image. Read it in "
+                "place (strings.*, table.*, the artifact parsers), or run this tool on the image with the "
+                "file's inode (tsk.index_find gives it)."),
+            "image": image,
+        }
     if os.path.isdir(image):
         # A mounted filesystem directory is not an image: TSK reads the
         # device under it. The files themselves are readable in place.
@@ -217,10 +249,95 @@ def _tsk_readable(image: str) -> tuple[str, Optional[dict]]:
     }
 
 
-def _single_volume_offset(image: str, timeout: int) -> tuple[Optional[int], list[str]]:
+def _image_like(path: str) -> bool:
+    """Whether a file's own bytes say it is an image TSK reads (a disk
+    image by its head, a filesystem or optical volume at its start): a
+    nested image inside a mounted filesystem is read like any image."""
+    try:
+        from core.artifact_kind import optical_volume_at, volume_type_at
+        from core.evidence_profile import classify_path
+        return (classify_path(Path(path)) == "disk" or bool(volume_type_at(path, 0))
+                or bool(optical_volume_at(path, 0)))
+    except Exception:  # noqa: BLE001 - unreadable: not shown to be an image
+        return False
+
+
+def _mounted_filesystem_of(path: str) -> str:
+    """The mounted filesystem directory of the case a path lies below (the
+    mount plan's, core.mount_plan.device_for_mount_point), "" for none."""
+    try:
+        from core.mount_plan import device_for_mount_point
+        from core.paths import active_case_dir
+        case = active_case_dir()
+        if not case or not path:
+            return ""
+        p = Path(path if os.path.isabs(path) else os.path.join(case, path))
+        for parent in p.parents:
+            if device_for_mount_point(case, str(parent)):
+                return os.path.relpath(str(parent), case)
+            if os.path.realpath(str(parent)) == os.path.realpath(case):
+                break
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+def _no_fs_line(image: str, resolved: str, entropy: bool = True) -> str:
+    """What TSK's high-entropy message means for this image: no filesystem
+    it reads; for optical media (core.artifact_kind.optical_volume_at) its
+    filesystem by name (for UDF, where its files are listed), and where it
+    is mounted when the plan mounted it. With ``entropy`` False (its plain
+    "cannot determine file system type", which a UDF volume draws when the
+    data the Sleuth Kit samples is not high-entropy) the same for a UDF
+    volume alone, "" otherwise."""
+    line = "The Sleuth Kit found no filesystem it reads here (it reports possible encryption then)."
+    try:
+        from core.artifact_kind import optical_volume_at
+        fs = optical_volume_at(resolved, 0)
+    except Exception:  # noqa: BLE001
+        fs = None
+    if not entropy:
+        if fs != "udf":
+            return ""
+        line = ""
+    if fs == "udf":
+        line += " The volume is UDF, which The Sleuth Kit does not read"
+        try:
+            from core.contents_index import image_handles_on, index_on
+            listed = index_on()
+            handles = listed and image_handles_on()
+        except Exception:  # noqa: BLE001
+            listed = handles = False
+        line += ("; the contents index lists it with 7-Zip: tsk_index_find gives each file's handle, "
+                 "which a parser reads." if handles else
+                 "; the contents index lists its files with 7-Zip (tsk_index_find)." if listed else ".")
+    elif fs == "iso9660":
+        line += " The volume is ISO 9660."
+    mp = ""
+    try:
+        from core.mount_plan import load_mount_plan
+        from core.paths import active_case_dir
+        case = active_case_dir()
+        want = os.path.realpath(image if os.path.isabs(image) else os.path.join(case or "", image))
+        for img in load_mount_plan(case).get("images") or [] if case else []:
+            mr = img.get("mount_result") or {}
+            if mr.get("success") and mr.get("mount_point") and os.path.realpath(str(img.get("path") or "")) == want:
+                mp = os.path.relpath(str(mr["mount_point"]), case)
+    except Exception:  # noqa: BLE001
+        mp = ""
+    if mp:
+        line += f" Its filesystem is mounted read-only at {mp}: read its files there."
+    return line.strip()
+
+
+def _single_volume_offset(image: str, timeout: int) -> tuple[Optional[int], list[str]] | dict:
     """The start sector of the one filesystem volume a partition table
-    names, or None with the volumes listed when there are several or none."""
+    names, or None with the volumes listed when there are several or none.
+    The refusal itself when the raw view changed under mmls: rows it did
+    not serve name no volume and rule none out."""
     res = run(["mmls", image], needs_sudo=False, timeout=timeout)
+    if res.get("failure_class") == "view_lost":
+        return res
     volumes: list[tuple[int, str]] = []
     for line in (res.get("stdout") or "").splitlines():
         m = _MMLS_ROW_RE.match(line)
@@ -230,10 +347,26 @@ def _single_volume_offset(image: str, timeout: int) -> tuple[Optional[int], list
     return (volumes[0][0], listed) if len(volumes) == 1 else (None, listed)
 
 
+def _repair_pending(image: str, sectors: Optional[int]) -> Optional[dict]:
+    """The refusal of a read at a volume whose boot-sector repair is on
+    record while running background jobs still read the view without it
+    (core.raw_views.pending_refusal), None otherwise. The read is not run:
+    a state that ends with those jobs leaves no failed read of the volume
+    in the trace (the gate class: no word on the image, as for a view that
+    did not start)."""
+    try:
+        from core.paths import active_case_dir
+        from core.raw_views import pending_refusal
+        return pending_refusal(active_case_dir(), image, int(sectors or 0) * 512)
+    except Exception:  # noqa: BLE001 - the read then runs and explains itself
+        return None
+
+
 def _reads_image(fn):
     """For a tool whose first argument is an image: read an EWF image through
     its raw device, and find the volume when the image has exactly one and
-    the call named no offset."""
+    the call named no offset. A read at a volume whose repaired view is
+    still to start is refused before it runs (_repair_pending)."""
     names = list(inspect.signature(fn).parameters)
     # position of offset_sectors among the arguments after the image
     offset_at = names.index("offset_sectors") - 1 if "offset_sectors" in names else None
@@ -246,27 +379,102 @@ def _reads_image(fn):
     @functools.wraps(fn)
     def wrapper(image: str, *args, **kwargs):
         resolved, refusal = _tsk_readable(image)
+        if not refusal and offset_at is not None:
+            refusal = _repair_pending(image, _offset_given(args, kwargs))
         if refusal:
             return refusal
-        res = fn(resolved, *args, **kwargs)
+
+        def _read(call):
+            """``(call(view), final)`` for each read of the view this
+            wrapper makes (the tool, the volume search, the tool at the
+            volume). A result refused because the raw view changed under
+            the read (core.evidence_guard: its daemon stopped or restarted)
+            is no word on the image: the view is started again and the read
+            made once more. The second result stands, so a view that fails
+            on every read still ends as a failed read; ``final`` then says
+            to return it as it is, and nothing below explains a filesystem
+            or a partition table from bytes the view did not serve."""
+            nonlocal resolved
+            res = call(resolved)
+            if not (isinstance(res, dict) and res.get("failure_class") == "view_lost"):
+                return res, False
+            resolved, refusal = _tsk_readable(image)
+            if refusal:
+                return refusal, True
+            res = call(resolved)
+            return res, isinstance(res, dict) and res.get("failure_class") == "view_lost"
+
+        res, final = _read(lambda view: fn(view, *args, **kwargs))
+        if final:
+            return res
         # A tool may fold the program's stderr into its own "error".
         if (offset_at is not None and isinstance(res, dict) and not res.get("success")
                 and _NO_FS_RE.search(str(res.get("stderr") or res.get("error") or ""))
                 and not _offset_given(args, kwargs)):
-            start, listed = _single_volume_offset(resolved, _metadata_timeout(resolved))
+            found, final = _read(lambda view: _single_volume_offset(view, _metadata_timeout(view)))
+            if final:
+                return found
+            start, listed = found
+            pending = _repair_pending(image, start) if start is not None else None
+            if pending:
+                return pending
             if start is not None:
                 args_l = list(args)
                 if len(args_l) > offset_at:
                     args_l[offset_at] = start
                 else:
                     kwargs["offset_sectors"] = start
-                retry = fn(resolved, *args_l, **kwargs)
+                retry, final = _read(lambda view: fn(view, *args_l, **kwargs))
+                if final:
+                    return retry
                 if isinstance(retry, dict):
                     retry["offset_sectors_used"] = start
                 res = retry
             elif listed:
                 res["hint"] = ("the image has a partition table; name the volume: "
                                + "; ".join(listed))
+        # An error that is the program's stderr folded in says nothing of
+        # its own: the explanation takes its place, the stderr stays.
+        if isinstance(res, dict) and not res.get("success") and not res.get("hint") \
+                and (not res.get("error") or res.get("error") == res.get("stderr")) \
+                and _NO_FS_RE.search(str(res.get("stderr") or "")):
+            # What the boot sector at the offset read shows when the Sleuth
+            # Kit opens nothing there (core.raw_views.repair_hint): the
+            # failure's explanation, in the error field a refusal uses.
+            try:
+                from core.paths import active_case_dir
+                from core.raw_views import repair_hint
+                used = res.get("offset_sectors_used") or _offset_given(args, kwargs) or 0
+                why = repair_hint(active_case_dir(), image, resolved, int(used) * 512)
+            except Exception:  # noqa: BLE001 - an explanation is never worth the read
+                why = ""
+            if why:
+                res["error"] = why
+        said = str(res.get("stderr") or res.get("error") or "") if isinstance(res, dict) else ""
+        if isinstance(res, dict) and not res.get("success") and not res.get("hint"):
+            if _ENTROPY_RE.search(said):
+                res["hint"] = _no_fs_line(image, resolved)
+            elif _NO_FS_RE.search(said):
+                udf = _no_fs_line(image, resolved, entropy=False)
+                if udf:
+                    res["hint"] = udf
+        if isinstance(res, dict) and res.get("success") is False:
+            # After a verb that calls the image unreadable was turned back
+            # to its volumes, the failure that leaves every listed volume
+            # failed says so (core.coverage_ledger.every_volume_failed),
+            # first: a hint is quoted cut, and the verdict is what the next
+            # call needs. With no such refusal on record nothing is added:
+            # the explanation above stands alone. A
+            # program's record is in the trace by now; a Python tool's own
+            # record is written after this returns.
+            try:
+                from core.coverage_ledger import every_volume_failed
+                from core.paths import active_case_dir
+                line = every_volume_failed(active_case_dir(), image)
+            except Exception:  # noqa: BLE001 - a note is never worth the read
+                line = ""
+            if line:
+                res["hint"] = f"{line} {res['hint']}" if res.get("hint") else line
         if resolved != image and isinstance(res, dict):
             res["image_resolved"] = {"from": image, "to": resolved}
         return res
@@ -359,7 +567,7 @@ def tsk_mmls(image: str) -> dict:
         m = re.search(r"File System Type:\s*(\S+)", str(fs.get("stdout") or ""))
         kind = f"a {m.group(1)} filesystem" if m else "a filesystem"
         return {**fs, "volume_system": "none", "stdout": (
-            f"no partition table: the image holds no volume system, and {kind} opens at sector 0 "
+            f"{NO_VOLUME_SYSTEM}, and {kind} opens at sector 0 "
             f"(fsstat, call {fs.get('_atlas_call_id')}). Read it with tsk.fls / tsk.fsstat / tsk.resolve_path "
             "on the image without offset_sectors.")}
     why = " ".join(str(fs.get("stderr") or fs.get("error") or "").split())[:200] or f"exit {fs.get('exit_code')}"
@@ -527,6 +735,8 @@ def tsk_resolve_path(
         if entries is None:
             res = run(cmd, needs_sudo=False, timeout=_metadata_timeout(image))
             if not res.get("success"):
+                if res.get("failure_class") == "view_lost":
+                    return res      # the guard's refusal with its class (_reads_image reads again on it)
                 return _note_volume(image, offset_sectors, {
                     "success": False, "error": res.get("stderr") or "fls failed",
                     "stderr": res.get("stderr") or "", "walked": walked,
@@ -574,20 +784,31 @@ def tsk_index_find(
     limit: int = 40,
     offset: int = 0,
     summary: Optional[bool] = None,
+    changed_from: str = "",
+    changed_to: str = "",
 ) -> dict:
     """
     Find files inside the case's disk images in the contents index built
     at intake (every image listed once with fls), without running fls.
     pattern: case-insensitive substring or glob over the path inside the
         image, e.g. "sysmon" or "*.evtx".
-    host: a host label.
+    host: a host label, or an image's file name or computer name; a name the
+        case does not know is refused with the hosts and images it knows.
     image: an image path (for an image no host is linked to, or one image of
         a host).
     under: a directory prefix inside the image.
     state: unread, partial (timeline rows shown), read or skipped (no
         export covers it).
-    Each row gives the image, the path inside it, size, times, the inode
-    and the export rows that cover it; total is exact, offset pages.
+    changed_from, changed_to: only files created or modified inside this
+        window, bounds included; an ISO time (YYYY-MM-DDTHH:MM:SSZ) or a
+        date (YYYY-MM-DD, its whole day), either one alone for an open
+        side. Times are compared as the index stores them (UTC from the
+        filesystem listing; a time without a zone is read as UTC). With
+        host= and state="unread" it lists what changed on a host between
+        two moments and no call has read yet.
+    Each row gives the image, the path inside it, size, the modified and
+    created times, the inode and the export rows that cover it; total is
+    exact, offset pages.
     summary: when more files match than limit, the result is one line per
         directory (file count, extensions, oldest and newest time, examples,
         a handle) instead of a cut row list; true always, false never.
@@ -609,8 +830,18 @@ def tsk_index_find(
     case = active_case_dir()
     if not case:
         return {"success": False, "error": "no active case"}
+    try:
+        from core.contents_index import window_bound
+        window = {"changed_from": window_bound(changed_from), "changed_to": window_bound(changed_to, end=True)}
+    except ValueError as e:
+        return {"success": False, "gate": "window_form", "error": str(e)}
     limit = max(1, min(int(limit or 40), 200))
     offset = max(0, int(offset or 0))
+    if image or host:
+        from core.contents_index import find_target
+        _target, unknown = find_target(case, image or host)
+        if unknown:
+            return {"success": False, "gate": "unknown_host", "error": unknown}
     from core.contents_index import directory_summary, find_summary, listing_shape_on, summary_lines
     # A first page over the limit gets the summary; a later page (offset)
     # is rows, as asked.
@@ -620,19 +851,19 @@ def tsk_index_find(
         # filter reads every candidate row once: one pass serves the count,
         # the page and the summary.
         every = find(case, pattern=pattern, host=image or host, under=under, state=state,
-                     limit=1 << 62, offset=0)
+                     limit=1 << 62, offset=0, **window)
         res = {"total": every["total"], "rows": every["rows"][offset:offset + limit]}
     else:
         every = None
         res = find(case, pattern=pattern, host=image or host, under=under, state=state, limit=limit,
-                   offset=offset)
+                   offset=offset, **window)
     if shape_wanted and (summary or res["total"] > limit) and res["total"]:
         # The shape of the matches instead of a cut row list: a directory
         # per line, drilled into with under=.
         if every is not None:
             shape = directory_summary(every["rows"])
         else:
-            shape = find_summary(case, pattern=pattern, host=image or host, under=under)
+            shape = find_summary(case, pattern=pattern, host=image or host, under=under, **window)
         return {"success": True, "host": image or host, "pattern": pattern, "total": res["total"],
                 "summary": summary_lines(shape), "total_dirs": shape["total_dirs"],
                 "note": ("One line per directory. List one directory's files with under=<directory> "
@@ -1132,11 +1363,17 @@ def tsk_indxparse(index_path: str, output_path: Optional[str] = None) -> dict:
     if local and importlib.util.find_spec("indxparse") is not None:
         window = (_INDX_STOCK_WINDOW[0], (date.today() + timedelta(days=365)).isoformat())
         cmd = [sys.executable, _INDX_RUNNER, window[1], "-d", index_path]
+        fixed = False
     else:
         window = _INDX_STOCK_WINDOW
         cmd = [*program_argv(prog), "-d", index_path]
+        fixed = True
     result = run(cmd, timeout=600)
     if result.get("success"):
+        # Flat, so the trace stamps them (core.middleware._result_meta) and
+        # the completeness gates read that the window closed in the past.
+        result["slack_window_fixed"] = fixed
+        result["slack_window_end"] = window[1]
         result["slack_window"] = {"from": window[0], "to": window[1]}
         result["coverage_note"] = (
             f"Slack entries are listed only when all four of their timestamps fall between "

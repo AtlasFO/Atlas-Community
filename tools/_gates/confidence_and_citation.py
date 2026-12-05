@@ -70,11 +70,24 @@ def _printed_by_no_call(ctx, values: list[str]) -> list[str]:
     if not entries:
         return []
     from ._citation import held_form
-    from .citation_support import call_rows, evidence_calls
+    from .citation_support import _read_paths, call_rows, evidence_calls
+    from .negative_completeness import _case_dir
     cited = {int(c) for c in list(getattr(ctx, "input_call_ids", None) or [])
              + [getattr(ctx, "linked_call_id", 0) or 0] if c}
     calls = [e for e in evidence_calls(entries) if e.get("success") is not False]
     calls.sort(key=lambda e: (e.get("call_id") not in cited, -int(e.get("call_id") or 0)))
+    # A value naming a file a cited call read is that call's source, not a
+    # value its rows print: neither shown nor owed, as in
+    # citation_support.shown_values. It matches a read path whole or as its
+    # tail at a "/" (a Windows drive prefix dropped).
+    case = _case_dir(ctx)
+    read = [p[5:] for e in calls if e.get("call_id") in cited
+            for p in _read_paths(e, case)[0] if p.startswith("path:")]
+
+    def source(v: str) -> bool:
+        v = re.sub(r"^[a-z]:", "", v.replace("\\", "/").strip().rstrip("/").lower())
+        return len(v.strip("/")) > 0 and any(p == v or p.endswith("/" + v.lstrip("/")) for p in read)
+    values = [v for v in values if not source(v)]
     texts: dict[int, str] = {}
 
     def text(e: dict) -> str:
@@ -109,6 +122,18 @@ def check(ctx) -> Optional[dict]:
         from ._citation import deterministic_cite_check
         cite = deterministic_cite_check(ctx.description, ctx.supporting_evidence)
         unshown = _printed_by_no_call(ctx, cite["cited_claims"]) if cite["verdict"] == "ALL_CITED" else []
+        if unshown:
+            # A value the record's sentences deny over cited searches that
+            # read it absent can have no row; it is let through, marked, and
+            # record_finding has the record's meaning evaluated.
+            from ._denied_values import lifted_values
+            try:
+                lifted = lifted_values(ctx, unshown)
+            except Exception:  # noqa: BLE001 - an unread denial lifts nothing
+                lifted = []
+            if lifted:
+                ctx.lifted_absent_values = lifted
+                unshown = [v for v in unshown if v not in lifted]
         if unshown:
             return {
                 "success": False,

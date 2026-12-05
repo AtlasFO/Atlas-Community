@@ -204,3 +204,22 @@ def test_a_qualified_account_may_hold_spaces(monkeypatch):
         assert I.normalize_row({"type": "account", "value": value, "side": "victim"})[0] is None, value
     monkeypatch.setenv("ATLAS_ACCOUNT_SHAPE", "0")
     assert I.normalize_row({"type": "account", "value": "NT AUTHORITY\\SYSTEM", "side": "victim"})[0] is None
+
+
+def test_a_listed_value_is_exempt_and_a_value_a_row_only_covers_is_asked(tmp_path, monkeypatch):
+    from core.claim_graph import _unsighted_values
+    monkeypatch.setenv("ATLAS_REC_VALUE_SIGHTING", "1")
+    step = "Block update.corp.example.com, corp.example.com, 198.51.100.77 and 198.51.100.9 at the proxy"
+    rows = "| range | 198.51.100.0/24 | |\n| range | 198.51.100.9 | |\n| domain | corp.example.com | |\n"
+    out = {}
+    for name, table in (("with", rows), ("without", "")):
+        d = tmp_path / name
+        (d / "evidence").mkdir(parents=True)
+        (d / "CASE.md").write_text("# Case: X\n\n**System owner:** victim\n\n## Environment\n\n"
+                                   "| Kind | Value | Notes |\n|---|---|---|\n" + table, encoding="utf-8")
+        with patch("core.indicators.sightings", _sighted(set())):
+            out[name] = set(_unsighted_values(d, step, []))
+    # The owner's word grounds the listed value; a name or an address a row
+    # only covers is shown by no evidence and is asked as without the row.
+    assert out["with"] == {"update.corp.example.com", "198.51.100.77"}
+    assert out["without"] == out["with"] | {"corp.example.com", "198.51.100.9"}

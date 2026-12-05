@@ -27,9 +27,26 @@ from tests.core.test_evidence_leave import T_NEW, T_OLD, _attacker, _b, _case, _
 OBS = "no interactive logons on this host in the window per its Security.evtx"
 
 
+def _depth(**tiers) -> dict:
+    """One host's depth counts (core.evidence_depth.depth_by_host): the
+    counts given per tier, ``held`` the ones that carry no depth."""
+    out = {}
+    for t in D.TIERS:
+        n = {**dict.fromkeys(D.HOW, 0), **(tiers.get(t) or {})}
+        out[t] = {**n, "held": sum(v for k, v in n.items() if k not in ("read", "fact"))}
+    return out
+
+
 def _class(led, image: str, word: str):
     item = next(i for i in led["items"].values() if i["path"].endswith(image))
     return next(c for c in led["classes"].values() if c["item"] == item["id"] and word in c["label"].lower())
+
+
+def _evt(led, image: str):
+    """The class the host's Security.evtx belongs to: the class a read of
+    that log reads (a leave's proof is a read of the class it leaves)."""
+    word = "event" if any("event" in c["label"].lower() for c in led["classes"].values()) else "auth"
+    return _class(led, image, word)
 
 
 def _read(case, host_image: str, text: str = "rows", ok: bool = True, tool: str = "misc_evtx_filter",
@@ -63,13 +80,13 @@ def test_the_same_observation_text_on_two_hosts_is_accepted_when_each_has_its_re
     led = _case(case, monkeypatch)
     c1 = _read(case, "corp-ws01.raw", text="no interactive logons in the window")
     c2 = _read(case, "corp-ws02.raw", text="no interactive logons in the window")
-    a = L.check_leave(case, led, _class(led, "corp-ws01.raw", "text")["id"], "unlikely_to_help", OBS, [c1])
+    a = L.check_leave(case, led, _evt(led, "corp-ws01.raw")["id"], "unlikely_to_help", OBS, [c1])
     assert a["ok"], a
-    L.set_disposition(case, _class(led, "corp-ws01.raw", "text")["id"], "left", "unlikely_to_help", OBS, [c1])
+    L.set_disposition(case, _evt(led, "corp-ws01.raw")["id"], "left", "unlikely_to_help", OBS, [c1])
     led = load_ledger(case)
-    b = L.check_leave(case, led, _class(led, "corp-ws02.raw", "text")["id"], "unlikely_to_help", OBS, [c2])
+    b = L.check_leave(case, led, _evt(led, "corp-ws02.raw")["id"], "unlikely_to_help", OBS, [c2])
     assert b["ok"], b                                           # its own read on its own host
-    c = L.check_leave(case, led, _class(led, "corp-ws03.raw", "text")["id"], "unlikely_to_help", OBS, [c1])
+    c = L.check_leave(case, led, _evt(led, "corp-ws03.raw")["id"], "unlikely_to_help", OBS, [c1])
     assert not c["ok"] and "another host" in c["error"]
 
 
@@ -95,7 +112,7 @@ def test_a_question_being_answered_is_never_the_reason(case, monkeypatch):
 
 def test_an_observation_from_a_read_on_the_same_host_leaves_the_class(case, monkeypatch):
     led = _case(case, monkeypatch)
-    cls = _class(led, "corp-ws01.raw", "text")
+    cls = _evt(led, "corp-ws01.raw")
     cid = _read(case, "corp-ws01.raw", text="4624 logon events: 0 interactive logons for jane.doe in the window")
     r = L.check_leave(case, led, cls["id"], "unlikely_to_help", OBS, [cid])
     assert r["ok"], r
@@ -111,7 +128,7 @@ def test_an_observation_from_a_read_on_the_same_host_leaves_the_class(case, monk
 
 def test_a_value_the_reason_names_must_show_in_the_reads_rows(case, monkeypatch):
     led = _case(case, monkeypatch)
-    cls = _class(led, "corp-ws01.raw", "text")
+    cls = _evt(led, "corp-ws01.raw")
     cid = _read(case, "corp-ws01.raw", text="4624 logon events for jane.doe only, none for john.roe")
     r = L.check_leave(case, led, cls["id"], "unlikely_to_help",
                       "the security log shows no logons for svc_backup in the window", [cid])
@@ -124,7 +141,7 @@ def test_a_value_the_reason_names_must_show_in_the_reads_rows(case, monkeypatch)
 
 def test_a_label_handle_leaves_the_class_on_every_host_whose_read_it_cites(case, monkeypatch):
     led = _case(case, monkeypatch)
-    label = _class(led, "corp-ws01.raw", "text")["label"]
+    label = _evt(led, "corp-ws01.raw")["label"]
     assert L.label_handle("recent files and jump lists \u2014 what was opened") == "recent files and jump lists"
     assert L.label_handle("Recent files - and  more") == "recent files"      # an ASCII dash opens the gloss too
     assert L.label_handle("event log channel") == "event log channel"
@@ -164,7 +181,12 @@ def test_the_sweep_refuses_the_class_whose_exports_hold_the_value_not_its_neighb
     why = "Security.evtx holds rows of the log only, nothing else"
     hit = L.check_leave(case, led, sec["id"], "unlikely_to_help", why, [cid])
     assert not hit["ok"] and "svc_kit.exe in exports/corp-ws01-security.csv" in hit["error"]
-    assert L.check_leave(case, led, txt["id"], "unlikely_to_help", why, [cid])["ok"]
+    # The neighbour class is left on a read of its own file; the sweep of
+    # the other class's exports does not refuse it.
+    note = elog.log.record_tool_call("<py>:strings_read_text evidence/disk/corp-ws01.raw::Users/jane.doe/a.txt",
+                                     True, False, 0, 0, stdout_excerpt="a shopping list")
+    elog.log.annotate_tool_call(note, mcp_tool="strings_read_text")
+    assert L.check_leave(case, led, txt["id"], "unlikely_to_help", "a.txt holds a shopping list only", [note])["ok"]
 
 
 # ── readers by member names; unknown is never "no reader" ──────────────
@@ -278,7 +300,7 @@ def test_tiers_come_from_cost_bands_and_depth_is_counted_per_host(case, monkeypa
     depth = D.depth_by_host(case, led)
     assert set(depth) >= {"CORP-WS01", "CORP-WS03"}
     line = D.depth_line(depth, ["CORP-WS01"])
-    assert line.startswith("CORP-WS01: ") and "/" in line
+    assert line.startswith("CORP-WS01: open ") and "/" not in line
     assert not D.depth_reached(depth, ["CORP-WS01"])
     for c in led["classes"].values():
         c["state"] = "read"
@@ -314,6 +336,21 @@ def test_a_host_wide_question_is_known_by_structure_not_wording(case, monkeypatc
     assert not reached and "CORP-WS01" in line
 
 
+@pytest.mark.parametrize("brief, wide", [
+    # no part bounds the question: an enumeration no kind names (list), a decision (yes_no)
+    ("Techniques — which account lockouts left traces.", True),
+    ("Response — should the operators rebuild every server.", True),
+    # one thing is asked (name), or several of an exact kind (account): the part bounds it
+    ("Access — which domain controller was rebuilt.", False),
+    ("Accounts — which accounts were locked.", False),
+])
+def test_the_depth_hold_follows_the_kind_the_split_gives_a_part(case, monkeypatch, brief, wide):
+    from core import request_parts as rp
+    _case(case, monkeypatch)
+    assert len(D.scope_hosts(case, {"parts": []})) >= 2
+    assert D.host_wide(case, {"text": brief, "parts": rp.split_request(brief)}) is wide
+
+
 def test_open_classes_are_grouped_by_label_in_yield_order_with_a_tier(case, monkeypatch):
     led = _case(case, monkeypatch)
     for c in led["classes"].values():
@@ -340,6 +377,10 @@ def test_a_triage_bundle_item_is_not_counted_while_its_classes_stand_in_the_ledg
     assert not W.counted(bundle, {"task-0001": "open"})
     plain = {"status": "due", "origin": "plan", "task_ids": ["task-0001"]}
     assert W.counted(plain, {"task-0001": "open"})
+    # A classless item's triage item carries no class: due, it is counted
+    # (its line is the item's one per-turn steer); proposed, never.
+    lone = {"status": "due", "origin": "triage", "task_ids": [], "source_ref": {"kind": "evidence", "item": "i2", "classes": []}}
+    assert W.counted(lone, {}) and not W.counted({**lone, "status": "proposed"}, {})
 
 
 # ── the finish guard and the stop label ─────────────────────────────────
@@ -349,21 +390,31 @@ def _work(groups):
 
 
 def test_the_finish_waits_on_the_undecided_set_and_the_same_set_lets_out(tmp_path, monkeypatch):
+    """The open classes come in the finish's one deferral with the class
+    clause; the same set again lets the run out (the ending says stopped);
+    a set a leave changed defers once more after a model call."""
     from agent.loop import Agent
+    from core import work_order as W
     a = Agent.__new__(Agent)
     a.case_dir = str(tmp_path)
     events = []
     a._log = events.append
     a._load_namespaces_for = lambda refs, turn=None: []
+    a._model_calls = 0
     g = [{"label": "event log channel", "handle": "event log channel", "score": 80, "readers": ["ez.evtxecmd"],
           "installed": True, "tier": "cheap", "hosts": [("CORP-WS01", 3, "i1#a", "cheap"), ("CORP-WS02", 2, "i2#a", "cheap")]}]
-    msg = a._class_deferral(_work(g))
+    monkeypatch.setattr(W, "open_work", lambda _log, _case: _work(g))
+    msg = a._finish_open_work_check()
     assert "atlas_finish deferred" in msg and "event log channel" in msg and "cannot end as finished" in msg
-    assert a._class_deferral(_work(g)) == ""                    # the same set: let out, the ending says stopped
+    a._model_calls += 1
+    assert a._finish_open_work_check() == ""                    # the same set: let out, the ending says stopped
     assert any(e.get("event") == "finish_undecided_classes" for e in events)
     g[0]["hosts"] = g[0]["hosts"][:1]                           # a leave shrank the set
-    assert "atlas_finish deferred" in a._class_deferral(_work(g))
-    assert a._class_deferral(_work([])) == ""
+    a._model_calls += 1
+    assert "atlas_finish deferred" in a._finish_open_work_check()
+    g.clear()
+    a._model_calls += 1
+    assert a._finish_open_work_check() == ""
 
 
 def test_a_run_with_undecided_classes_ends_stopped_never_finished(case, monkeypatch):
@@ -386,9 +437,10 @@ def test_the_report_push_waits_once_per_distinct_open_set(monkeypatch):
           "installed": True, "tier": "cheap", "hosts": [("CORP-WS01", 3, "i1#a", "cheap")]}]
     work = _work(g)
     monkeypatch.setattr(W, "open_work", lambda log, case: work)
-    monkeypatch.setattr("core.evidence_depth.depth_by_host", lambda case: {"CORP-WS01": {"cheap": (0, 1), "medium": (0, 0), "hard": (0, 0)}})
+    monkeypatch.setattr("core.evidence_depth.depth_by_host", lambda case: {"CORP-WS01": _depth(cheap={"open": 1})})
     note, tools = dair._report_entry_open_work_gate()
     assert note.startswith("report_entry_open_work") and "event log channel" in note and "Depth per host" in note
+    assert f"{D.DEPTH_LABEL}: CORP-WS01: open 1:" in note and "decided" not in note
     assert "cannot end as finished" in note and "will not pass" not in note   # the same set ends the run stopped
     assert "coverage.set_evidence_disposition" in tools
     assert dair._report_entry_open_work_gate() == ("", [])      # the same set passes
@@ -433,7 +485,7 @@ def test_a_leave_after_the_report_makes_its_evidence_section_stale(case, monkeyp
 
 # ── the question and the tab ────────────────────────────────────────────
 
-def test_a_host_wide_question_is_held_partial_live_and_answered_once_the_classes_are_decided(tmp_path, monkeypatch):
+def test_a_host_wide_question_is_held_partial_live_and_answered_once_the_classes_are_read(tmp_path, monkeypatch):
     from core import request_parts as rp
     from core.investigation_tasks import load_tasks, reconcile_case_md, save_tasks, update_task
     case = tmp_path / "case"
@@ -445,7 +497,7 @@ def test_a_host_wide_question_is_held_partial_live_and_answered_once_the_classes
     std = rp.standard_parts(t["text"], ["CORP-WS01", "CORP-WS02"])
     t["parts"] = [p for p in t.get("parts") or [] if p.get("kind") == "umbrella"] + std
     save_tasks(case, store)
-    depth = {"line": "CORP-WS01: cheap 2/6, medium 0/3; CORP-WS02: cheap 1/5", "reached": False}
+    depth = {"line": "CORP-WS01: read 2, open 7; CORP-WS02: read 1, left 4", "reached": False}
     monkeypatch.setattr("core.evidence_depth.task_depth", lambda c, task: (depth["reached"], depth["line"]))
     cid = add_claim(case, "No attacker activity was found on CORP-WS01: its event logs show no intrusion.",
                     confidence="LIKELY", host="CORP-WS01")["node_id"]
@@ -459,9 +511,19 @@ def test_a_host_wide_question_is_held_partial_live_and_answered_once_the_classes
     after = load_tasks(case)["tasks"][0]
     assert after["status"] == "partial" and "depth_note" not in after      # held live, nothing stored
     r = update_task(case, t["id"], status="answered", related_claim_ids=[cid, cid2])
-    assert not r.get("success") and r.get("gate") == "task_depth_hold" and "cheap 2/6" in r["error"]
-    assert "Decide the cheap and medium" in r["error"]
-    depth["reached"] = True                                                # the classes were decided, no task call
+    assert not r.get("success") and r.get("gate") == "task_depth_hold"
+    assert f"{D.DEPTH_LABEL}: CORP-WS01: read 2, open 7; CORP-WS02: read 1, left 4." in r["error"]
+    # The way out is a read; 'partial' is the close that stands meanwhile.
+    assert "Read the cheap and medium content classes of those hosts" in r["error"]
+    assert "status='partial' is its valid close" in r["error"] and "decided" not in r["error"]
+    # The held close keeps its links and the question stays partial; the
+    # text says it closes by itself and asks for no second close.
+    assert "The links this call names are stored and the question stays partial" in r["error"]
+    assert "closes by itself, no second close is needed" in r["error"] and "then close;" not in r["error"]
+    after = load_tasks(case)["tasks"][0]
+    assert after["status"] == "partial" and after["related_claim_ids"] == [cid, cid2]
+    assert f"saved by this call: links {cid}, {cid2}. " in r["error"] and "saved" not in r
+    depth["reached"] = True                                                # the classes were read, no task call
     assert load_tasks(case)["tasks"][0]["status"] == "answered"
 
 
@@ -478,11 +540,37 @@ def test_the_tab_carries_the_tier_and_the_strip_shows_the_undecided_stop(case, m
         "stopped_reason": "finished", "finish_status": "stopped_undecided", "pid": None,
         "coverage_disclosure": {"evidence_disposition": {"undecided_classes": 7, "undecided_by_host": {"CORP-WS01": 4, "CORP-WS02": 3}}}}),
         encoding="utf-8")
-    act = read_models.activity(str(case)) if hasattr(read_models, "activity") else None
-    if act is not None:
-        stop = act.get("last_stop") or {}
-        assert stop.get("reason") == "undecided_evidence" and "7 content class" in stop.get("error", "")
+    stop = read_models.activity_projection(str(case))["last_stop"]
+    assert stop["reason"] == "undecided_evidence" and "7 content class" in stop["error"]
 
+
+
+@pytest.mark.parametrize("status, sentence", [
+    # The disclosure (work order on) names the undecided classes.
+    ({"stopped_reason": "finished", "finish_status": "stopped_undecided",
+      "coverage_disclosure": {"evidence_disposition": {"undecided_classes": 7,
+                                                       "undecided_by_host": {"CORP-WS01": 4, "CORP-WS02": 3}}}},
+     "7 content class(es) with neither a read nor a reason: CORP-WS01 4, CORP-WS02 3."),
+    # With the work order off there is no disclosure: the label's own reason says it.
+    ({"stopped_reason": "closed_out", "finish_status": "stopped_undecided",
+      "finish_reasons": {"evidence_disposition": {"undecided_classes": 2, "undecided_by_host": {"CORP-WS01": 2}}}},
+     "2 content class(es) with neither a read nor a reason: CORP-WS01 2."),
+    # Every loop ending (core.investigation_exit.LOOP_ENDINGS) is said as the undecided stop.
+    *[({"stopped_reason": end, "finish_status": "stopped_undecided",
+        "finish_reasons": {"evidence_disposition": {"undecided_classes": 1, "undecided_by_host": {"CORP-WS01": 1}}}},
+       "1 content class(es) with neither a read nor a reason: CORP-WS01 1.") for end in ("stall", "report_stall")],
+    # A cut-off with nothing undecided states no class sentence.
+    ({"stopped_reason": "wall_clock", "finish_status": "wall_clock", "finish_reasons": {"run_stopped": "wall_clock"},
+      "coverage_disclosure": {"evidence_disposition": {"undecided_classes": 0, "undecided_by_host": {}}}}, ""),
+])
+def test_the_stop_line_states_undecided_classes_only_when_there_are_some(tmp_path, status, sentence):
+    from dashboard import read_models
+    (tmp_path / ".atlas").mkdir()
+    (tmp_path / ".atlas" / "run_status.json").write_text(json.dumps({**status, "pid": None}), encoding="utf-8")
+    stop = read_models.activity_projection(str(tmp_path))["last_stop"]
+    assert stop["finish_status"] == status["finish_status"]
+    assert stop["error"].startswith(sentence) if sentence else stop["error"] == ""
+    assert stop["reason"] == ("undecided_evidence" if status["finish_status"] == "stopped_undecided" else "wall_clock")
 
 
 def test_a_model_cannot_leave_a_known_format_as_unreadable_without_failed_reads(case, monkeypatch):
@@ -531,8 +619,11 @@ def test_the_class_route_resolves_by_name_before_extension_and_says_what_is_unde
     # A name a reader declares is resolved by that name alone: a Recycle
     # Bin record keeps its file's extension and is no Office document.
     assert resolve(["$iab12cd.docx"]) == (["ez.rbcmd"], True)
-    # A declared head (db) whose readers declare other names: known, no reader.
-    assert resolve(["thumbcache_256.db"]) == ([], True)
+    # A declared head (db) whose readers all declare other names: what the
+    # file is, is not known from its name, which is never "no reader".
+    assert resolve(["fts_42.db"]) == ([], False)
+    assert resolve(["thumbcache_256.db"]) == (["thumbcache.extract"], True)
+    assert resolve(["windows.db"]) == (["winsearch.index_export"], True)
     # An extension no channel names, or an extensionless name no reader
     # declares: unknown, never "no reader".
     assert resolve(["report.xyz"]) == ([], False)
@@ -572,11 +663,12 @@ def test_prefetch_user_hives_and_amcache_are_neither_left_by_code_nor_tiered_har
     notes = next(c for l, c in by.items() if "sticky" in l)
     assert hives["files"] == 1 and amcache["files"] == 1
     left = _code_no_reader(case, led)
-    assert left == [thumbs["id"]], left                 # a known format no reader takes: code's fact
-    assert all(c["state"] != "left" for c in (pf, users, amcache, hives, notes))
+    assert left == [], left                             # a .db no reader names is undeclared, never code's "no reader"
+    assert all(c["state"] != "left" for c in (pf, users, amcache, hives, notes, thumbs))
     tiers = D.class_tiers(case, led)
     assert all(tiers[c["id"]] == "cheap" for c in (pf, users, amcache, hives)), tiers
-    assert tiers[notes["id"]] == "medium"               # undeclared: never hard for want of a reader
+    assert tiers[notes["id"]] == "medium"                # undeclared: never hard for want of a reader
+    assert tiers[thumbs["id"]] == "cheap"                # its declared reader, thumbcache.extract
     work = W.open_classes(str(case))
     line = "\n".join(W.class_lines({"classes": work}))
     assert "sticky notes" in line and "reader: not declared" in line and "none installed" not in line
@@ -619,7 +711,7 @@ def test_a_read_whose_paths_name_no_host_proves_no_hosts_leave(case, monkeypatch
 
 def test_a_reason_with_no_checkable_value_must_name_the_reads_source(case, monkeypatch):
     led = _case(case, monkeypatch)
-    cls = _class(led, "corp-ws01.raw", "text")
+    cls = _evt(led, "corp-ws01.raw")
     cid = _read(case, "corp-ws01.raw", text="4624: none in the window")
     probe = "nothing seen on this machine suggests this kind of evidence matters at all here"
     r = L.check_leave(case, led, cls["id"], "unlikely_to_help", probe, [cid])
@@ -629,7 +721,7 @@ def test_a_reason_with_no_checkable_value_must_name_the_reads_source(case, monke
 
 def test_an_observation_carrying_not_required_is_no_forbidden_ground(case, monkeypatch):
     led = _case(case, monkeypatch)
-    cls = _class(led, "corp-ws01.raw", "text")
+    cls = _evt(led, "corp-ws01.raw")
     cid = _read(case, "corp-ws01.raw", text="Print.evtx 1201: write cache not required for svc_backup")
     for reason in ("Print.evtx shows write cache not required for svc_backup only",
                    "Print.evtx: write cache not required, no other 1201 in the window"):
@@ -705,7 +797,7 @@ def test_an_absence_observation_grounded_in_the_brief_and_bare_numbers_leaves_th
     (case / "CASE.md").write_text("# Case: CASE-A\n\nIncident window: 2031-03-10 to 2031-03-12 on CORP-WS01 and "
                                   "CORP-WS02.\n\n## Investigation Requests\n\n- What happened on the hosts?\n",
                                   encoding="utf-8")
-    cls = _class(led, "corp-ws01.raw", "text")
+    cls = _evt(led, "corp-ws01.raw")
     cid = _read(case, "corp-ws01.raw", text="4624 logon events: svc_backup service logons only")   # no 10, no date
     probe = ("Security.evtx lists no logon of type 2 or 10 from 2031-03-10 to 2031-03-12; the rows hold service "
              "logons of svc_backup only, so interactive user traces are not expected in the text logs")
@@ -730,7 +822,7 @@ def test_the_brief_grounds_dates_and_hosts_never_an_indicator(case, monkeypatch)
     (case / "CASE.md").write_text("# Case: CASE-A\n\nThe attacker's address is 203.0.113.9; the window is "
                                   "2031-03-10 to 2031-03-12.\n\n## Investigation Requests\n\n- What happened?\n",
                                   encoding="utf-8")
-    cls = _class(led, "corp-ws01.raw", "text")
+    cls = _evt(led, "corp-ws01.raw")
     plain = _read(case, "corp-ws01.raw", text="4624 logon events: svc_backup service logons only")
     r = L.check_leave(case, led, cls["id"], "unlikely_to_help",
                       "No logons from 203.0.113.9 in the window per Security.evtx", [plain])
@@ -754,7 +846,7 @@ def test_the_brief_grounds_dates_and_hosts_never_an_indicator(case, monkeypatch)
 
 def test_a_proof_id_is_read_in_the_forms_a_model_writes(case, monkeypatch):
     led = _case(case, monkeypatch)
-    cls = _class(led, "corp-ws01.raw", "text")
+    cls = _evt(led, "corp-ws01.raw")
     cid = _read(case, "corp-ws01.raw", text="4624 logon events: svc_backup service logons only")
     assert L.proof_call_ids(["5", "call 5", "call-5", "call_5", "#5", "c5", "call id 5", 7, "Call ID 9", "call 5,"]) == \
         ([5, 5, 5, 5, 5, 5, 5, 7, 9, 5], [])
@@ -791,17 +883,21 @@ def test_a_hostless_item_is_named_by_its_file_and_a_classless_item_counts_as_one
     save_ledger(case, led)
     depth = D.depth_by_host(case, load_ledger(case))
     assert set(depth) == {"usb-a.dd", "usb-b.dd"} and "" not in depth
-    assert depth["usb-b.dd"]["cheap"] == (0, 1)                        # the item itself, one cheap class
+    assert depth["usb-b.dd"]["cheap"] == _depth(cheap={"open": 1})["cheap"]     # the item itself, one cheap class
     line = D.depth_line(depth)
-    assert "usb-a.dd: " in line and "usb-b.dd: cheap 0/1" in line and "no host" not in line
+    assert "usb-a.dd: " in line and "usb-b.dd: open 1" in line and "no host" not in line
     assert undecided_by_host(load_ledger(case)) == {"usb-a.dd": 1, "usb-b.dd": 1}   # the classless image counts
     work = W.open_classes(str(case))
     block = "\n".join(W.class_lines({"classes": work}))
     assert "usb-a.dd (1)" in block and "no host" not in block
+    # The classless image (pending, no triage record) stands in the block
+    # and the count as the depth and the report count it: one cheap unit.
+    assert f'- "{b["path"]}": usb-b.dd (the item itself; no content classes known); cheap' in block.splitlines()
+    assert [g["hosts"] for g in work if g.get("item")] == [[("usb-b.dd", 0, b["id"], "cheap")]]
     count = W.class_count_line({"classes": work}, str(case))
-    assert "usb-a.dd: 1" in count and "no host" not in count
+    assert "usb-a.dd: 1" in count and "usb-b.dd: 1" in count and "no host" not in count
     report = "\n".join(report_lines(case))
-    assert "- usb-a.dd: " in report and "- usb-b.dd: cheap 0/1" in report and "no host" not in report
+    assert "- usb-a.dd: " in report and "- usb-b.dd: cheap: 1 open" in report and "no host" not in report
     de = "\n".join(report_lines(case, "de"))
     assert "kein Host" not in de and "- usb-b.dd: " in de
     from dashboard import read_models
@@ -811,11 +907,11 @@ def test_a_hostless_item_is_named_by_its_file_and_a_classless_item_counts_as_one
     lanes = {i["path"]: i for i in data["items"]}
     assert lanes[a["path"]]["lane"] == "usb-a.dd" and lanes[b["path"]]["lane"] == "usb-b.dd"
     assert lanes[b["path"]]["tier"] == "cheap" and lanes[a["path"]]["tier"] == ""
-    # Read, the class-less item is decided.
+    # Read, the class-less item carries depth.
     led = load_ledger(case)
     led["items"][b["id"]]["state"] = "read"
     save_ledger(case, led)
-    assert D.depth_by_host(case, load_ledger(case))["usb-b.dd"]["cheap"] == (1, 1)
+    assert D.depth_by_host(case, load_ledger(case))["usb-b.dd"]["cheap"] == _depth(cheap={"read": 1})["cheap"]
 
 
 # ── the proof parser's forms, continued ───────────────────────────────────
@@ -826,7 +922,7 @@ def test_a_proof_id_takes_the_hint_form_and_several_ids_but_no_belief_id(case, m
     assert L.proof_call_ids(["c5", "C12"]) == ([5, 12], [])
     assert L.proof_call_ids(["c05", "C0010", "c0"]) == ([], ["c05", "C0010", "c0"])   # the "c" form takes no leading zero
     led = _case(case, monkeypatch)
-    cls = _class(led, "corp-ws01.raw", "text")
+    cls = _evt(led, "corp-ws01.raw")
     cid = _read(case, "corp-ws01.raw", text="4624 logon events: svc_backup service logons only")
     assert L.check_leave(case, led, cls["id"], "unlikely_to_help", OBS, [f"call {cid} (misc_evtx_filter)"])["ok"]
     r = L.check_leave(case, led, cls["id"], "unlikely_to_help", OBS, ["C0010"])
@@ -898,6 +994,79 @@ def test_a_classless_item_still_to_be_read_keeps_the_run_from_finishing(case, mo
     assert undecided_items(load_ledger(case)) == [] and disposition_complete(case)[0]
 
 
+def test_a_classless_item_triaged_read_later_stands_in_the_class_block_and_holds_the_finish(case, monkeypatch):
+    """A classless item the triage marks read_later gets a proposed work
+    item, which the due list never counts; it stands in the class block,
+    the finish deferral, the count line and the Report push note as the
+    item itself, keyed by its id, until a content read of its file is
+    credited to it through the trace."""
+    from agent.loop import Agent
+    from core.coverage_ledger import build_coverage_ledger, observe_tool_paths
+    from core.evidence_disposition import credit_dispositions, undecided_items
+    from core.evidence_triage import apply_triage
+    from core.investigation_exit import STOPPED_UNDECIDED, classify_finish_status
+    import tools.dair as dair
+    _plan(case, [_image(case, "usb-a.dd"), _image(case, "usb-b.dd")])
+    _build(case, monkeypatch, {"usb-a.dd": [_b("notes/todo.txt", "5-128-1", T_NEW, 900)],
+                               "usb-b.dd": [_b("stuff/blob.xyz", "6-128-1", T_NEW, 900)]})
+    led = build_coverage_ledger(case)
+    a = next(i for i in led["items"].values() if i["path"].endswith("usb-a.dd"))
+    b = next(i for i in led["items"].values() if i["path"].endswith("usb-b.dd"))
+    for c in led["classes"].values():
+        c["state"] = "read"
+    a["state"] = "read"
+    save_ledger(case, led)
+    out = apply_triage(elog.log, case, led, b, {"item": {"decision": "read_later",
+                                                        "reason": "a stray image, after the hosts' own evidence"}})
+    assert out["items"] and not out["left"] and not out["refused"]
+    (wi,) = [e for e in elog.log.work_items() if e.get("origin") == "triage"]
+    assert wi["status"] == "proposed" and not W.counted(wi, {}) and wi["source_ref"]["classes"] == []
+    assert load_ledger(case)["items"][b["id"]]["state"] == "relevant"
+    work = W.open_work(elog.log, str(case))
+    assert work["due"] == []                                   # proposed: never on the due list
+    (g,) = work["classes"]
+    assert g["item"] is True and g["label"] == g["handle"] == b["path"] and g["tier"] == "cheap"
+    assert g["hosts"] == [("usb-b.dd", 0, b["id"], "cheap")]
+    assert W.open_class_keys(work) == {("class", b["id"])}
+    lines = W.class_lines(work)
+    item_line = f'- "{b["path"]}": usb-b.dd (the item itself; no content classes known); cheap'
+    assert lines == [W.CLASS_HEAD, item_line], lines        # an image: its own tools open it, no reader named
+    count = W.class_count_line(work, str(case))
+    assert "usb-b.dd: 1" in count and "no host" not in count
+    ag = Agent.__new__(Agent)
+    ag.case_dir = str(case)
+    events = []
+    ag._log = events.append
+    ag._load_namespaces_for = lambda refs, turn=None: []
+    ag._model_calls = 0
+    with patch.object(W, "open_work", lambda _log, _case: work):
+        msg = ag._finish_open_work_check()
+        assert "atlas_finish deferred" in msg and item_line in msg and "cannot end as finished" in msg
+        ag._model_calls += 1
+        assert ag._finish_open_work_check() == ""              # the same set lets out; the ending says stopped
+        assert any(e.get("event") == "finish_undecided_classes" for e in events)
+        monkeypatch.setattr(dair, "_report_open_work_named", frozenset())
+        monkeypatch.setattr(dair, "_case_root", lambda: str(case))
+        note, _tools = dair._report_entry_open_work_gate()
+    assert note.startswith("report_entry_open_work") and item_line in note
+    assert classify_finish_status("finished", case_dir=case, report_written=True, synthesize_ok=True,
+                                  pre_report_ready=True) == STOPPED_UNDECIDED
+    # A content read of the item's file, credited through the trace, the
+    # ledger's contact record and the credit pass: the entry and its key go.
+    target = f"{b['path']}::stuff/blob.xyz"
+    cid = elog.log.record_tool_call(f"<py>:strings_strings_read_text {target}", True, False, 0, 0,
+                                    stdout_excerpt="a binary blob, nothing readable")
+    elog.log.annotate_tool_call(cid, mcp_tool="strings_strings_read_text")
+    observe_tool_paths(case, tool_name="strings_strings_read_text", cmd_or_args=json.dumps({"path": target}),
+                       success=True, result_text=json.dumps({"success": True, "_atlas_call_id": cid}))
+    assert b["id"] in credit_dispositions(case)
+    assert load_ledger(case)["items"][b["id"]]["state"] == "read"
+    assert undecided_items(load_ledger(case)) == [] and W.open_classes(str(case)) == []
+    assert W.open_class_keys(W.open_work(elog.log, str(case))) == frozenset()
+    assert classify_finish_status("finished", case_dir=case, report_written=True, synthesize_ok=True,
+                                  pre_report_ready=True) != STOPPED_UNDECIDED
+
+
 def test_two_hostless_items_sharing_a_file_name_count_under_their_paths(case, monkeypatch):
     from core.coverage_ledger import build_coverage_ledger
     (case / "evidence" / "disk" / "b").mkdir(parents=True)
@@ -908,3 +1077,70 @@ def test_two_hostless_items_sharing_a_file_name_count_under_their_paths(case, mo
     assert sorted(labels.values()) == ["evidence/disk/b/usb.dd", "evidence/disk/usb.dd"]
     depth = D.depth_by_host(case, led)
     assert set(depth) == {"evidence/disk/b/usb.dd", "evidence/disk/usb.dd"}
+
+
+def test_two_classless_hostless_items_sharing_a_file_name_stand_in_the_block_under_their_paths(case, monkeypatch):
+    """Two hostless images of one file name whose files no class rule
+    shapes: each stands in the class block and the count line under its
+    path, the name the depth and the report count it by, never both under
+    the file name as one host of two."""
+    from core.coverage_ledger import build_coverage_ledger
+    (case / "evidence" / "disk" / "b").mkdir(parents=True)
+    _plan(case, [_image(case, "usb.dd"), _image(case, "b/usb.dd")])
+    _build(case, monkeypatch, {"usb.dd": [_b("stuff/blob.xyz", "6-128-1", T_NEW, 900)]})
+    led = build_coverage_ledger(case)
+    assert led["classes"] == {} and all(i["state"] == "pending" for i in led["items"].values())
+    save_ledger(case, led)
+    work = W.open_classes(str(case))
+    assert sorted(g["hosts"][0][0] for g in work) == ["evidence/disk/b/usb.dd", "evidence/disk/usb.dd"]
+    assert all(g["item"] and g["hosts"][0][2] == g["handle"] for g in work)
+    block = "\n".join(W.class_lines({"classes": work}))
+    assert '- "evidence/disk/b/usb.dd": evidence/disk/b/usb.dd (the item itself; no content classes known); cheap' in block
+    count = W.class_count_line({"classes": work}, str(case))
+    assert "evidence/disk/b/usb.dd: 1" in count and "evidence/disk/usb.dd: 1" in count and "usb.dd: 2" not in count
+
+
+def test_a_leave_naming_a_classless_items_path_takes_it_out_of_the_class_block(case, monkeypatch):
+    """The block's unit for a classless item is its path: a leave naming
+    that path, which the real check accepts, decides the item, and its
+    entry and key go."""
+    from core.coverage_ledger import build_coverage_ledger
+    from core.hash_index import _save
+    _plan(case, [_image(case, "usb-a.dd"), _image(case, "usb-b.dd")])
+    _build(case, monkeypatch, {"usb-a.dd": [_b("notes/todo.txt", "5-128-1", T_NEW, 900)],
+                               "usb-b.dd": [_b("stuff/blob.xyz", "6-128-1", T_NEW, 900)]})
+    led = build_coverage_ledger(case)
+    a = next(i for i in led["items"].values() if i["path"].endswith("usb-a.dd"))
+    b = next(i for i in led["items"].values() if i["path"].endswith("usb-b.dd"))
+    for c in led["classes"].values():
+        c["state"] = "read"
+    a["state"] = "read"
+    save_ledger(case, led)
+    (g,) = W.open_classes(str(case))
+    assert g["item"] and g["handle"] == b["path"] and b["kind"] == "image" and g["opened"] is True
+    _save(str(case), {"cd" * 32: [{"path": b["path"], "source": "evidence"}, {"path": a["path"], "source": "evidence"}]})
+    r = L.set_disposition(case, g["handle"], "left", "duplicate_of", "a byte-for-byte copy of the other image",
+                          [a["path"]])
+    assert r["success"] is True, r
+    assert W.open_classes(str(case)) == [] and W.open_class_keys(W.open_work(elog.log, str(case))) == frozenset()
+
+
+def test_a_classless_items_reader_text_follows_what_its_format_declares():
+    """Readers declared: named. A format no reader declares: "not
+    declared". A kind Atlas's own tools open (``opened``, no reader to
+    name): no reader text. Any other known format with no reader: "none
+    registered", as a class says."""
+    p = "evidence/disk/usb-b.dd"
+
+    def line(**g):
+        entry = {"label": p, "handle": p, "item": True, "hosts": [("usb-b.dd", 0, p, "cheap")], "score": 0,
+                 "readers": [], "installed": False, "known": True, "tier": "cheap", **g}
+        (_head, out) = W.class_lines({"classes": [entry]})
+        return out
+
+    head = f'- "{p}": usb-b.dd (the item itself; no content classes known); cheap'
+    assert line(readers=["reader_one", "reader_two", "reader_three"], installed=True) == head + "; reader: reader_one, reader_two"
+    assert line(known=False) == head + "; reader: not declared"
+    assert line(opened=True) == head
+    assert line() == head + "; reader: none registered"
+    assert line(readers=["reader_one"], installed=False).startswith(head + "; reader: none runs on this host (reader_one")

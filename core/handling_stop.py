@@ -51,10 +51,13 @@ REFUSED_TOOLS = frozenset((
     "carve_foremost_carve", "carve_scalpel_carve", "img_photorec_carve",
     "img_vmdk_export_raw", "job_job_start_bulk_extractor", "job_job_start_foremost_carve",
     "job_job_start_image_extract", "job_job_start_scalpel_carve", "misc_batch_run", "misc_pe_carver", "misc_pff_export",
+    "misc_defender_quarantine",       # writes the quarantined files out; a class is per name, so its listing too
     "misc_readpst_extract", "misc_symlink_evidence", "net_tcpdump_extract_http",
     "net_tcpdump_write_filtered", "net_tcpxtract_streams", "net_tshark_export_objects", "tsk_tsk_blkcat",
     "tsk_tsk_blkls", "tsk_tsk_jcat", "tsk_tsk_mmcat", "tsk_tsk_recover",
-    "tsk_tsk_sorter", "steg_steg_extract", "velo_collect_artifact",
+    "tsk_tsk_sorter", "steg_steg_extract",
+    "thumbcache_extract",             # writes the cached pictures out
+    "velo_collect_artifact",
     "velo_get_collection_results", "velo_query", "velo_upload_artifact_yaml",
     "vol_vol_dumpfiles",
 ))
@@ -81,7 +84,7 @@ ALLOWED_TOOLS = frozenset((
     "af_af_prefetch_deletion", "af_af_sysmon_evasion",
     "af_af_timestomp_drift", "af_af_usn_gaps",
     "af_af_usn_journal_deleted", "af_af_zone_identifier_read",
-    "attribution_attribute_actors", "bin_tlsh_compare", "bin_tlsh_hash",
+    "archive_archive_list_7z", "attribution_attribute_actors", "bin_tlsh_compare", "bin_tlsh_hash",
     "bin_upx_detect", "brain_consult", "brain_search_notes", "carve_bulk_extractor_report",
     "claim_add_claim", "claim_add_conflict", "claim_add_hypothesis", "claim_add_indicators",
     "claim_add_observation", "claim_detect_contradictions", "claim_list_recommendations",
@@ -94,7 +97,8 @@ ALLOWED_TOOLS = frozenset((
     "coverage_mark_blocked", "coverage_set_evidence_disposition", "crypto_algorithms_supported",
     "dair_dair_assess",
     "deob_decode_chain", "deob_hex_decode", "deob_supported_ops", "deob_xor_bruteforce",
-    "ese_esedb_export", "ese_esedb_info", "evt_evt_export", "ewf_ewf_info", "ewf_ewf_mount",
+    "ese_esedb_export", "ese_esedb_info", "winsearch_index_export", "evt_evt_export", "ewf_ewf_info",
+    "ewf_ewf_mount",
     "ewf_ewf_umount", "ewf_ewf_verify", "ewf_mount_full_image", "ewf_mount_ntfs",
     "ewf_umount_filesystem", "export_export_iocs", "export_export_navigator",
     "ez_ez_amcacheparser", "ez_ez_appcompatcacheparser", "ez_ez_evtxecmd",
@@ -247,6 +251,30 @@ def mirrored_case(case_dir: str | os.PathLike) -> Path | None:
     except OSError:
         return None
     return Path(real)
+
+
+def clear_targets(case_dir: str | os.PathLike) -> list[Path]:
+    """The folders whose run lock and handling stop decide whether
+    ``case_dir`` may be cleared: the folder itself, then, for an
+    ``--output-dir`` mirror, the real case it stands for. A mirror is a full
+    case folder: a run started on it holds its own lock, a run of the real
+    case with --output-dir holds the real case's, and a stop asserted in the
+    real case is not copied into the mirror, whose exports came from the
+    same evidence."""
+    real = mirrored_case(case_dir)
+    return [Path(case_dir)] if real is None else [Path(case_dir), real]
+
+
+def standing_stop(case_dir: str | os.PathLike | None) -> tuple[Path, dict[str, Any]] | None:
+    """The first standing stop among ``clear_targets(case_dir)`` and the
+    folder that holds its file, or None."""
+    if not case_dir:
+        return None
+    for folder in clear_targets(case_dir):
+        current = state(folder)
+        if current:
+            return folder, current
+    return None
 
 
 def assert_stop(case_dir: str | os.PathLike, cls: str, basis: str, *, frame: str = "",
@@ -583,10 +611,20 @@ def post_gate(tool_name: str, args: dict[str, Any], result: Any, case_dir: str |
 
 def refuse_fresh_start(case_dir: str | os.PathLike | None) -> str | None:
     """Why a start without --resume is refused: it would wipe exports/,
-    which hold copies that belong to the human examiner or the authority."""
-    st = state(case_dir)
-    if not st:
+    which hold copies that belong to the human examiner or the authority. The
+    stop of the real case refuses for its ``--output-dir`` mirror as well
+    (``clear_targets``); that refusal names the real case and offers no
+    --resume, because a run with --output-dir is refused on that stop in
+    either start mode (agent/cli.py ``_prepare_output_dir``)."""
+    found = standing_stop(case_dir)
+    if not found:
         return None
+    folder, st = found
+    if folder != Path(case_dir):
+        return (f"a handling stop for {st['class']} material stands since {st['asserted_at']} on {folder}, the case "
+                "this output folder mirrors: a fresh start would wipe exports/, which came from the same evidence "
+                "and is quarantined for the human examiner. Have the examiner lift the stop by removing "
+                f"{folder / STOP_FILE}.")
     return (f"a handling stop for {st['class']} material stands since {st['asserted_at']}: a fresh start would wipe "
             "exports/, which is quarantined for the human examiner. Start with --resume, or have the examiner lift "
             f"the stop by removing {STOP_FILE}.")

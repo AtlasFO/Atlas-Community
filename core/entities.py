@@ -28,6 +28,8 @@ import json
 import re
 from datetime import datetime, timezone
 
+from core.json_text import undoubled, unescape
+
 # Priority-ordered patterns. Order matters: earlier patterns consume their
 # spans and shadow later ones.
 _CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE)
@@ -115,7 +117,108 @@ _TS_RE = re.compile(
 # before it, or two more dotted numbers after it, make it part of an OID or
 # a version string ("1.3.6.1.4.1.311", "8086.0.0.0.0"). One trailing part
 # stays an address with its port, as tcpdump and ngrep print it.
-_IPV4_RE = re.compile(r"(?<!\d\.)\b\d{1,3}(?:\.\d{1,3}){3}\b(?!\.\d{1,5}\.\d)(?!\.\d{6})")
+# The shape once, as text: core.ioc_pivots sweeps a spill's bytes with it.
+IPV4_TOKEN = r"(?<!\d\.)\b\d{1,3}(?:\.\d{1,3}){3}\b(?!\.\d{1,5}\.\d)(?!\.\d{6})"
+_IPV4_RE = re.compile(IPV4_TOKEN)
+# How far before a dotted quad is_path_segment reads, in characters: the
+# longest network head below with its provider and session members.
+SEGMENT_CONTEXT = 96
+# The heads after which a path's first segment is a host, not a folder:
+# the NT forms of a UNC path (\??\UNC\, \\?\UNC\), the network redirectors'
+# device paths (\Device\Mup\, \Device\LanmanRedirector\,
+# \Device\WebDavRedirector\, each with the \;provider and \;X:session
+# members NT writes there) and bash's network redirection (/dev/tcp/host/
+# port, /dev/udp/host/port; bash(1) REDIRECTION). Universal path grammar,
+# no case's list.
+_NET_HEAD_RE = re.compile(
+    r"(?i)(?:\\(?:unc|device\\(?:mup|lanmanredirector|webdavredirector)(?:\\[;][^\\\s]*)*)\\"
+    r"|/dev/(?:tcp|udp)/)$")
+# What may stand right before a path's opening separator, besides the start
+# of the text and whitespace: a quote, an assignment, a bracket, a list comma
+# or semicolon, a table's or a pipe's bar, an angle bracket.
+_TOKEN_OPENERS = "\"'=(,[;|<>"
+# The characters a path name ends in: letters and digits of any script and
+# . ) } $ ~ % - _ ("Program Files (x86)", "{GUID}", "C$", "PROGRA~1",
+# "%APPDATA%"). A separator run after one lies inside a path. Universal path
+# grammar.
+_NAME_END_RE = re.compile(r"[\w.)}$~%-]")
+# The escape backslashes of a separator run (each one before another
+# separator), removed so an escaped network head reads as written.
+_SEP_ESCAPES_RE = re.compile(r"\\+(?=[\\/])")
+
+
+def is_path_segment(before: str, after: str) -> bool:
+    r"""Whether a dotted quad is a folder or file segment of a local path, so
+    typed by its path and not as an address. ``before``: the text up to the
+    quad (its last SEGMENT_CONTEXT characters suffice); ``after``: the text
+    from its end (its first eight characters are read: the backslash run
+    of an escaped '/' up to three JSON levels deep).
+
+    A segment follows a run of separators, and the run is read by what
+    stands before it, never by its length, so every escape depth reads alike
+    (``\``, JSON's ``\\`` and ``\/``, a JSON string inside JSON). After a
+    path-name character (_NAME_END_RE) the run separates two names of one
+    path. Elsewhere it opens the token: a doubled run opens a UNC host or a
+    ``scheme://`` authority, a single separator after the start of the text,
+    whitespace or _TOKEN_OPENERS a rooted path whose first segment is a host
+    or a volume (a collapsed ``\\host`` among them). After ``/`` another
+    ``/`` must follow, read past a backslash run (``\/`` at any depth),
+    else the ``/`` is a field separator (``HIER_DIRECT/addr``,
+    ``addr/addr``), a JSON escape after it (``\"`` ``\t``) included. A
+    segment right after a network head (_NET_HEAD_RE, read with its
+    escapes removed) is a host. JSON's
+    escaped tab, newline and carriage return (``\t`` ``\n`` ``\r``) are
+    whitespace before a run, as a tool's table or listing stored in a JSON
+    string writes them. A quad followed by ``.`` and a letter is a name of
+    its own, a file named after the address (``<addr>.rdp``), never a
+    segment; ``.`` and a digit is the quad's own trailing part.
+
+    Syntax cannot tell a version folder (``Vendor\9.4.212.3\x.exe``) from a
+    folder or key named after an address; the rule takes that trade. Limits:
+    - a folder or registry key named after an address (a remote-desktop
+      client's server key, an offline-files namespace folder, a per-host
+      log folder, a URL path segment in a spill) is not read as an address;
+    - a '/' path that ends in the quad stays an address in a spill sweep;
+    - a quad after a space inside a folder name stays an address;
+    - a quad standing as a field value (a file name or version column)
+      stays an address, so does a version with a lettered suffix
+      (``9.4.212.3.zip``) and an escaped drive root's folder (``C:\\`` run);
+    - an inner '/' segment that is a host (an automounter's /net/host/)
+      is not an address in a spill sweep;
+    - a one-letter folder t, n or r right before the quad reads as that
+      escape, so the quad stays an address;
+    - a '/' segment followed by '\' (a mixed-separator path) or by a '/'
+      escaped more than three JSON levels deep stays an address.
+    """
+    if after[:1] == "." and after[1:2].isalpha():
+        return False
+    i = len(before)
+    while i and before[i - 1] in "\\/":
+        i -= 1
+    if i == len(before) or i == 0:
+        return False
+    prev = before[i - 1]
+    if prev in "tnr" and before[i - 2:i - 1] == "\\":
+        prev = " "
+    if len(before) - i > 1:
+        if not _NAME_END_RE.match(prev):
+            return False
+    elif prev.isspace() or prev in _TOKEN_OPENERS:
+        return False
+    if before[-1] == "/" and after.lstrip("\\")[:1] != "/":
+        return False
+    # A head holds no whitespace: its last word is all the test reads.
+    return not _NET_HEAD_RE.search(_SEP_ESCAPES_RE.sub("", before.rsplit(None, 1)[-1]))
+
+
+def _ipv4_entity(m: re.Match) -> list[str]:
+    """An address, unless a local path's segment (is_path_segment)."""
+    start, end = m.span()
+    if is_path_segment(m.string[max(0, start - SEGMENT_CONTEXT):start], m.string[end:end + 8]):
+        return []
+    return _wrap(_canon_ipv4(m.group(0)))
+
+
 _IPV6_CAND_RE = re.compile(r"\b[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}\b")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,64}\b")
 # DOMAIN\user — exactly two components (a trailing backslash means it is a
@@ -131,6 +234,57 @@ _ACCOUNT_RE = re.compile(
 # claims it first (_extractors order).
 
 _HASH_TYPE_BY_LEN = {32: "md5", 40: "sha1", 64: "sha256"}
+
+# An import hash (imphash: the MD5 of a PE's ordered import list, a public
+# term) has the length of a file MD5 and is no digest of the file: every
+# file built on the same import list shares it. The words that say which
+# kind of hash a hex value is (public digest names, and the generic "hash",
+# "digest", "checksum", which name no import hash); the nearest one before
+# the value, in its sentence and after any earlier hex value, labels it.
+# A digest name takes the generic word that follows it ("MD5 hash",
+# "sha256_digest") into one label, so it stays a named digest.
+# Ceiling: a generic word between an import label and its value
+# ("imphash (a hash of the import list) H") reads as a plain hash.
+_GENERIC_LABEL = r"(?:hash(?:es)?|digests?|checksums?)"
+_HASH_LABEL_RE = re.compile(r"(?i)imp[ _-]?hash|import[ _-]?hash"
+                            r"|(?:md5|sha[ _-]?(?:1|224|256|384|512)(?!\d)|ssdeep|tlsh|authentihash)"
+                            rf"(?:[ _-]?{_GENERIC_LABEL}(?![a-z]))?"
+                            r"|(?<![a-z])hash(?:es)?(?![a-z])|digest|checksum")
+_GENERIC_LABEL_RE = re.compile(rf"(?i){_GENERIC_LABEL}")
+_LABEL_REACH = 64
+_LABEL_STOP_RE = re.compile(r"[.;!?]\s|\n|[0-9a-fA-F]{16,}")
+_HEX_RUN_RE = re.compile(r"[0-9a-fA-F]*")
+# A label right after the value: "H (imphash of x.exe)", "H (import hash)".
+_TRAIL_LABEL_RE = re.compile(r"(?i)\s*\(\s*(?:imp[ _-]?hash|import[ _-]?hash)(?:es)?\b")
+
+
+def imphash_labelled(text: str, start: int) -> bool:
+    """Whether the hex value at ``start`` of ``text`` is written as an import
+    hash. The nearest hash word before it (also as a JSON key), at most
+    _LABEL_REACH characters back, in the same sentence and with no other
+    hex value between, is read first: "imphash" or "import hash" says yes,
+    a named digest ("MD5", "SHA256 hash") says no. Only under a generic
+    word or none does a parenthetical right after the value decide: one
+    that opens with "imphash" or "import hash" and holds no hex value of
+    its own labels the value; after a named digest it is a remark about
+    the file ("MD5 H (imphash shared with y.exe)"). Lexical only; the one
+    reading of that label for entity typing, claim anchors, the hash-file
+    pair gate and its row lookup.
+    Ceiling: a digest name that labels nothing, before a value the
+    parenthetical labels ("no MD5 known, only H (imphash)"), reads as a
+    file digest."""
+    head = text[max(0, start - _LABEL_REACH):start]
+    stops = list(_LABEL_STOP_RE.finditer(head))
+    if stops:
+        head = head[stops[-1].end():]
+    labels = _HASH_LABEL_RE.findall(head)
+    last = labels[-1].lower() if labels else ""
+    if last.startswith("imp"):
+        return True
+    if last and not _GENERIC_LABEL_RE.fullmatch(last):
+        return False
+    trail = _TRAIL_LABEL_RE.match(text, _HEX_RUN_RE.match(text, start).end())
+    return bool(trail) and not _HEX_RE.search(text[trail.end():trail.end() + _LABEL_REACH].split(")", 1)[0])
 
 
 # What prose wraps around a path: closing quotes and code-span backticks, and
@@ -208,8 +362,13 @@ def _canon_timestamp(raw: str) -> str | None:
     return f"ts:{dt.strftime('%Y-%m-%dT%H:%M')}"
 
 
-def _canon_hex(raw: str) -> str:
-    kind = _HASH_TYPE_BY_LEN.get(len(raw), "hex")
+def _canon_hex(m: re.Match) -> str:
+    """The typed entity of a hex run: a file digest by its length, except a
+    value written as an import hash (imphash_labelled), which stays "hex":
+    still a strong entity a cited row must show, never a file's MD5 in the
+    indicator catalogue or its export."""
+    raw = m.group(0)
+    kind = "hex" if imphash_labelled(m.string, m.start()) else _HASH_TYPE_BY_LEN.get(len(raw), "hex")
     return f"{kind}:{raw.lower()}"
 
 
@@ -228,9 +387,9 @@ def _extractors():
         (_REG_RE, lambda m: [f"reg:{_canon_path(m.group(0))}"]),
         (_UNIX_PATH_RE, _path_entities),
         (_TS_RE, lambda m: _wrap(_canon_timestamp(m.group(0)))),
-        (_IPV4_RE, lambda m: _wrap(_canon_ipv4(m.group(0)))),
+        (_IPV4_RE, _ipv4_entity),
         (_IPV6_CAND_RE, lambda m: _wrap(_canon_ipv6(m.group(0)))),
-        (_HEX_RE, lambda m: [_canon_hex(m.group(0))]),
+        (_HEX_RE, lambda m: [_canon_hex(m)]),
         (_FILENAME_RE, _file_entity),
         (_ACCOUNT_RE, _account_entity),
     )
@@ -279,42 +438,6 @@ def _is_file_name(tok: str) -> bool:
     return not ext.isdigit() and ext in FILE_EXTENSIONS
 
 
-_JSON_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b",
-                 "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
-
-
-def _unescape_json_text(raw: str) -> str:
-    """Decode JSON escapes without needing the document to be complete.
-
-    ``\\\\`` is read before ``\\n``, so a separator that JSON doubled comes
-    back as one backslash and is not mistaken for the start of an escape.
-    An unknown escape is left as written rather than dropped.
-    """
-    out: list[str] = []
-    i, n = 0, len(raw)
-    while i < n:
-        ch = raw[i]
-        if ch != "\\":
-            out.append(ch)
-            i += 1
-            continue
-        nxt = raw[i + 1] if i + 1 < n else ""
-        if nxt in _JSON_ESCAPES:
-            out.append(_JSON_ESCAPES[nxt])
-            i += 2
-        elif nxt == "u" and i + 6 <= n:
-            try:
-                out.append(chr(int(raw[i + 2:i + 6], 16)))
-                i += 6
-            except ValueError:
-                out.append(ch)
-                i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
 def scan_text(raw: str) -> str:
     """A trace excerpt as the text the tool actually printed.
 
@@ -345,7 +468,7 @@ def scan_text(raw: str) -> str:
         # case, not the rare one: decode the escapes in place instead, which
         # needs no closing brace. Reading ``\\`` first is what keeps a
         # Windows separator whole.
-        return _unescape_json_text(raw)
+        return unescape(raw)
     if not isinstance(decoded, (dict, list)):
         return raw
     out: list[str] = []
@@ -368,7 +491,15 @@ def scan_text(raw: str) -> str:
 
 
 def _file_entity(m: re.Match) -> list[str]:
+    """A file name, unless the match begins with a hyphen: the stem starts at
+    a word boundary, so that hyphen joins it to the word before, and the
+    match is the rest of a longer name once the program is read off its
+    head (a Prefetch name's "-1A2B3C4D.pf"), which no row test finds as a
+    token of its own (core.indicators._found reads a file at a name
+    boundary): a claim quoting the whole name could never be shown."""
     tok = m.group(0)
+    if tok.startswith("-"):
+        return []
     return [f"file:{tok.lower()}"] if _is_file_name(tok) else []
 
 
@@ -459,8 +590,7 @@ def extract(text: str) -> set[str]:
     # real UNC path has only its leading pair doubled. When no single
     # backslash exists at all, the doubling is escaping — otherwise
     # ``C:\\Windows\\System32`` reads as a UNC path with host "Windows".
-    if "\\\\" in text and not re.search(r"(?<!\\)\\(?!\\)", text):
-        text = text.replace("\\\\", "\\")
+    text = undoubled(text)
     consumed: list[tuple[int, int]] = []
     found: set[str] = set()
     for pattern, handler in _extractors():
@@ -757,6 +887,20 @@ def negation_words(text: str):
     return Counter(w for w in words if w in _NEGATORS or w.endswith("n't"))
 
 
+def near_duplicate_min() -> float:
+    """Share of a new finding's content words that a recorded finding must
+    already carry for the new one to count as its restatement; 0 or "off"
+    disables the guard."""
+    import os
+    raw = (os.environ.get("ATLAS_FINDING_NEAR_DUPLICATE_MIN") or "0.7").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return 0.0
+    try:
+        return max(0.0, min(1.0, float(raw)))
+    except ValueError:
+        return 0.7
+
+
 def relation(new: str, old: str, *, threshold: float, ignore_negation: bool = False,
              elaborates: bool = False) -> tuple[str, float] | None:
     """How statement ``new`` stands to ``old``: ``("restates", share of
@@ -1008,3 +1152,15 @@ def unstated(text: str, pool: NamePool, lexicon: frozenset[str] | set[str] = fro
     """The names of ``text`` the pool does not cover, sorted; empty when the
     text restates only what the pool's texts state."""
     return sorted(n for n in names_in(text, lexicon) if not pool.covers(n))
+
+
+def name_text(name: str, text: str = "") -> str:
+    """A name of ``names_in`` for a message: a typed value without its kind
+    (a URL keeps its query; a plain token holds no kind), in ``text``'s own
+    spelling when it stands there as a whole token (case and slashes as
+    written; the pool compares a normalised form)."""
+    kind, eq, val = name.partition("=")
+    value = val if eq and kind in _NAME_TYPED else name
+    rx = r"(?<!\w)" + re.escape(value).replace("\\\\", r"[\\/]") + r"(?!\w)"
+    m = re.search(rx, text, re.I) if text else None
+    return m.group(0) if m else value

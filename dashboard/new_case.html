@@ -23,6 +23,9 @@
   .cfg-msg.show { display: block; }
   .cfg-msg.err { color: var(--bad); }
   .cfg-msg.ok { color: var(--ok); }
+  .nc-group { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px 2px; margin: 0 0 14px; min-width: 0; }
+  .nc-group legend { font-size: var(--fs-label); color: var(--fg-1); text-transform: uppercase; letter-spacing: .03em; padding: 0 4px; }
+  .nc-group > .field-hint { margin: 0 0 10px; }
 </style>
 </head>
 <body>
@@ -54,6 +57,56 @@
           trained mostly on English and tend to give sharper findings and
           recommendations in it.</div>
       </div>
+      <div class="field">
+        <label for="nc-owner">System owner</label>
+        <select id="nc-owner">
+          <option value="victim" selected>Victim</option>
+          <option value="suspect">Suspect</option>
+          <option value="unknown">Unknown</option>
+        </select>
+        <div class="field-hint">Whose system the evidence comes from. Victim: the
+          organisation or person whose systems were attacked or abused; remediation is
+          recommended to them (an insider on a company PC is a suspect on a victim's
+          system: choose victim). Suspect: the device of the person under investigation;
+          investigative next steps and legal process apply instead of remediation.
+          Unknown: no side is assumed.</div>
+      </div>
+      <div class="field">
+        <label for="nc-engagement">Engagement</label>
+        <select id="nc-engagement">
+          <option value="incident-response" selected>Incident response</option>
+          <option value="examination">Examination</option>
+        </select>
+        <div class="field-hint">Incident response: a live incident; first-hour
+          precautions (preserve, isolate, block) are recorded for the responder.
+          Examination: a device or image examined after the fact.</div>
+      </div>
+      <fieldset class="nc-group">
+        <legend>Environment (optional)</legend>
+        <p class="field-hint">What the system owner runs, known before any evidence is
+          read. A listed range or domain is the owner's: a finding that puts the attacker
+          on it reports it as the owner's, used by the attacker, never as a block item.
+          One value per line.</p>
+        <div class="field">
+          <label for="nc-env-organisation">Organisation</label>
+          <input type="text" id="nc-env-organisation" placeholder="e.g. Example Corp" />
+        </div>
+        <div class="field">
+          <label for="nc-env-range">Network ranges</label>
+          <textarea id="nc-env-range" rows="2" placeholder="10.0.0.0/24&#10;192.168.10.0/24"></textarea>
+          <div class="field-hint">A CIDR or one address; broader than /8 (IPv6 /32), or across
+            the edge of a private block, is refused.</div>
+        </div>
+        <div class="field">
+          <label for="nc-env-domain">Domains</label>
+          <textarea id="nc-env-domain" rows="2" placeholder="corp.example.com"></textarea>
+          <div class="field-hint">A dotted domain covers every name under it.</div>
+        </div>
+        <div class="field">
+          <label for="nc-env-site">Sites</label>
+          <textarea id="nc-env-site" rows="1" placeholder="head office"></textarea>
+        </div>
+      </fieldset>
       <button type="submit" class="btn ok">Create case</button>
       <p class="cfg-msg" id="nc-msg"></p>
     </form>
@@ -76,14 +129,24 @@
     const caseId = document.getElementById('nc-id').value.trim();
     const requests = document.getElementById('nc-requests').value
       .split('\n').map(s => s.trim()).filter(Boolean);
+    // One {kind, value} row per line of each Environment field.
+    const environment = [];
+    ['organisation', 'range', 'domain', 'site'].forEach((kind) => {
+      document.getElementById(`nc-env-${kind}`).value.split('\n')
+        .map(s => s.trim()).filter(Boolean).forEach((value) => environment.push({ kind, value }));
+    });
     try {
       const language = document.getElementById('nc-language').value;
+      const system_owner = document.getElementById('nc-owner').value;
+      const engagement = document.getElementById('nc-engagement').value;
       const result = await AtlasShell.apiPost('case/create',
-        { case_id: caseId, requests, language });
-      showMsg('Case created.', true);
+        { case_id: caseId, requests, language, environment, system_owner, engagement });
+      // The rows as the brief holds them (a range as its canonical CIDR).
+      const env = (result.environment || []).map(r => `${r.kind} ${r.value}`).join(', ');
+      showMsg(env ? `Case created. Environment: ${env}.` : 'Case created.', true);
       setTimeout(() => {
         window.location.href = `overview.html?case=${encodeURIComponent(result.case_dir)}`;
-      }, 800);
+      }, env ? 2500 : 800);
     } catch (e) { showMsg(e.message, false); }
   });
 

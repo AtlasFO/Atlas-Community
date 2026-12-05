@@ -1,7 +1,8 @@
 """EvtxECmd's own report of what it processed becomes the parse entry's
-``processed`` stamp (output, filter, files with rows kept), and the CSV it
-wrote is joined to the index at result time. No report, no stamp. The
-stdout below is written from scratch in the tool's public format."""
+``processed`` stamp (output, filter, files with rows kept), written after
+the guard's verdict from the result's produced files. No report, no stamp.
+The CSV's join to the index is the middleware's (tests/core/test_middleware
+.py). The stdout below is written from scratch in the tool's public format."""
 from __future__ import annotations
 
 import pytest
@@ -37,19 +38,22 @@ def log(tmp_path, monkeypatch):
     return lg, case
 
 
-def test_the_parse_entry_is_stamped_and_its_csv_joined(log, monkeypatch):
+def test_the_parse_entry_is_stamped(log):
     lg, case = log
     csv = case / "analysis" / "evtx_csv" / "CORP-WS01.csv"
     csv.write_text("TimeCreated,EventId,SourceFile\n", encoding="utf-8")
-    joined = []
-    monkeypatch.setattr("core.contents_index.register_exports", lambda c, paths: joined.extend(paths) or [])
     cid = lg.record_tool_call("dotnet EvtxECmd.dll -d analysis/extracted/CORP-WS01/Logs", True, False, 0, 0)
-    eztools._stamp_evtx_processed({"success": True, "_atlas_call_id": cid, "stdout": STDOUT},
+    eztools._stamp_evtx_processed({"success": True, "_atlas_call_id": cid, "stdout": STDOUT,
+                                   "output_paths": [str(csv)]},
                                   str(case / "analysis" / "evtx_csv"), "CORP-WS01.csv", "4624,4625", None)
     stamp = lg.index().by_call_id[cid]["processed"]
     assert stamp["output"] == "analysis/evtx_csv/CORP-WS01.csv" and stamp["filter"] == "event ids 4624,4625"
     assert stamp["files"][1] == {"path": "analysis/extracted/CORP-WS01/Logs/Windows PowerShell.evtx", "rows": 0}
-    assert joined == [str(csv)]
+    # a run the guard downgraded (success False) has no stamp, whatever its report
+    cid = lg.record_tool_call("dotnet EvtxECmd.dll -d analysis/extracted/CORP-WS01/Logs", True, False, 0, 0)
+    eztools._stamp_evtx_processed({"success": False, "_atlas_call_id": cid, "stdout": STDOUT},
+                                  str(case / "analysis" / "evtx_csv"), "CORP-WS01.csv", None, None)
+    assert "processed" not in lg.index().by_call_id[cid]
 
 
 def test_no_report_no_stamp(log):
@@ -60,11 +64,10 @@ def test_no_report_no_stamp(log):
     assert "processed" not in lg.index().by_call_id[cid]
 
 
-def test_a_report_of_more_files_than_the_stamp_keeps_says_how_many(log, monkeypatch):
+def test_a_report_of_more_files_than_the_stamp_keeps_says_how_many(log):
     """The stamp keeps 5000 files; a larger report says its own count, so
     the files past the cut are known to have been processed, not lost."""
     lg, case = log
-    monkeypatch.setattr("core.contents_index.register_exports", lambda c, paths: [])
     big = "".join(f"Processing analysis/extracted/CORP-WS01/Logs/log{i:05d}.evtx...\nRecords included: 1\n"
                   for i in range(5003))
     cid = lg.record_tool_call("dotnet EvtxECmd.dll -d analysis/extracted/CORP-WS01/Logs", True, False, 0, 0)

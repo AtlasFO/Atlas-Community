@@ -4,6 +4,7 @@ success and the builder's own words on failure, and never claims to be
 running after the process that ran it is gone."""
 import io
 import json
+import threading
 import time
 from unittest.mock import patch
 
@@ -13,16 +14,21 @@ from dashboard import auth, config_mitre
 
 
 class FakeProc:
-    def __init__(self, lines, rc=0, delay=0.0):
+    """A builder process: it exits at once, and with a ``gate`` not before
+    the test sets it. No test orders the threads by the clock: one that
+    needs the builder alive at some point holds it with the gate."""
+
+    def __init__(self, lines, rc=0, gate=None):
         self.stderr = io.StringIO("".join(l + "\n" for l in lines))
-        self._rc, self._delay = rc, delay
+        self._rc, self._gate = rc, gate
         self._done = False
 
     def poll(self):
         return None if not self._done else self._rc
 
     def wait(self):
-        time.sleep(self._delay)
+        if self._gate is not None:
+            self._gate.wait()
         self._done = True
         return self._rc
 
@@ -34,7 +40,12 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(config_mitre, "STATE_PATH", tmp_path / "state.json")
     monkeypatch.setattr(config_mitre, "runtime_dir", lambda: runtime)
     monkeypatch.setattr(config_mitre, "_proc", None)
-    return runtime
+    yield runtime
+    # This teardown runs before monkeypatch puts STATE_PATH and _proc back
+    # (the fixture depends on it): a watcher the test left running ends
+    # against this test's paths, and one that hangs is this test's teardown
+    # error, never a foreign state or a cleared _proc in the next test.
+    _settle()
 
 
 def _write_tables(directory, version="v9.9", mitigations=True):
@@ -47,11 +58,20 @@ def _write_tables(directory, version="v9.9", mitigations=True):
         }))
 
 
-def _settle():
-    for _ in range(50):
-        if config_mitre._load_state().get("state") != "running":
-            return
-        time.sleep(0.02)
+def _settle(deadline=30.0):
+    """Wait for the refresh watcher thread to end. Its last step clears
+    config_mitre._proc, after its final save. The state file turns terminal
+    one step earlier, so a wait on the file can return while the watcher is
+    still alive and about to clear _proc. The deadline is no timing
+    assumption, only a guard against a hang: a watcher that never ends
+    fails the test that started it, with the last state read."""
+    end = time.monotonic() + deadline
+    while config_mitre._proc is not None:
+        if time.monotonic() >= end:
+            raise AssertionError(
+                f"the refresh watcher did not finish within {deadline:g} s; "
+                f"last state read: {config_mitre._load_state().get('state')!r}")
+        time.sleep(0.01)
 
 
 class TestStatus:
@@ -107,13 +127,36 @@ class TestRefresh:
         assert st["state"] == "error" and "no route" in st["message"]
 
     def test_a_second_refresh_is_refused_while_one_runs(self, sandbox):
+        gate = threading.Event()        # the first builder runs until the test says so
         with patch.object(config_mitre.subprocess, "Popen",
-                          return_value=FakeProc([], delay=0.3)):
+                          return_value=FakeProc([], gate=gate)):
             first = config_mitre.start_refresh()
-            second = config_mitre.start_refresh()
+            try:
+                second = config_mitre.start_refresh()
+            finally:
+                gate.set()
         assert first["success"] and not second["success"]
         assert "already running" in second["error"]
         _settle()
+
+    def test_a_slow_builder_is_waited_for_not_read_as_running(self, sandbox):
+        gate = threading.Event()        # the builder exits when the test says so
+        def fake_popen(*a, **k):
+            _write_tables(sandbox, version="v19.9")
+            return FakeProc([], gate=gate)
+        with patch.object(config_mitre.subprocess, "Popen", side_effect=fake_popen):
+            config_mitre.start_refresh()
+        try:
+            # However long the wait, a live watcher is never passed over
+            # in silence: the bound running out is a failure that says so.
+            with pytest.raises(AssertionError, match=r"did not finish.*'running'"):
+                _settle(deadline=0.05)
+            assert config_mitre.status()["refresh"]["state"] == "running"
+        finally:
+            gate.set()
+        _settle()
+        assert config_mitre._proc is None
+        assert config_mitre.status()["refresh"]["state"] == "success"
 
     def test_a_builder_that_cannot_start_is_an_error_not_a_crash(self, sandbox):
         with patch.object(config_mitre.subprocess, "Popen", side_effect=OSError("no python")):

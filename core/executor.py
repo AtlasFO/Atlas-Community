@@ -51,6 +51,40 @@ _WRAPPER_ARG_OPTS: dict[str, frozenset[str]] = {
 }
 
 
+# What the trace's readers of a command line take for a separator, a quote or
+# an operator. Universal syntax, not analysis: str.split's whitespace (``\s``
+# is str.isspace for every code point, so NBSP and the separator controls
+# count), shlex's quotes and escape, and the operators and comment sign of the
+# shell-aware lexer core.provenance._simple_commands. Kept as ``\s``, never an
+# ASCII class: str.split splits at non-ASCII whitespace that shlex keeps.
+_NEEDS_QUOTING = re.compile(r"[\s'\"\\#;&|()<>]")
+
+
+def command_line(argv) -> str:
+    """argv as one line that command_words and shlex.split read back as the
+    same arguments: a path with a space is one quoted word, never two. An
+    empty argument or one holding a character of ``_NEEDS_QUOTING`` is quoted
+    with shlex.quote; every other argument stays as written, so a non-ASCII
+    name, an NTFS ``$MFT`` or a glob renders as a plain space join does. A
+    record, not a shell script: ``$`` and glob characters stay bare."""
+    return " ".join(shlex.quote(a) if not a or _NEEDS_QUOTING.search(a) else a
+                    for a in map(str, argv))
+
+
+def command_words(cmd) -> list[str]:
+    """The arguments a recorded command line stands for. A line without a
+    quote is split at whitespace, as a record that joined its arguments with
+    spaces was written, and keeps a Windows path's backslashes; a quoted line
+    is read with shlex, and one shlex cannot read falls back to the split."""
+    s = str(cmd or "")
+    if "'" not in s and '"' not in s:
+        return s.split()
+    try:
+        return shlex.split(s)
+    except ValueError:
+        return s.split()
+
+
 def _cmd_verb(cmd: Any) -> str:
     """The program a command runs, seen through its wrappers: ``sudo -n
     ngrep``, ``timeout 300 tcpdump`` and ``env X=1 zeek`` name ngrep,
@@ -58,7 +92,7 @@ def _cmd_verb(cmd: Any) -> str:
     if isinstance(cmd, list):
         parts = [str(p) for p in cmd]
     elif isinstance(cmd, str) and cmd:
-        parts = cmd.split()
+        parts = command_words(cmd)
     else:
         return ""
     i = 0
@@ -523,7 +557,7 @@ def _note_incomplete_stop(result: dict, cmd: list[str]) -> None:
     result["stop_incomplete"] = True
     result["stderr"] = ((result.get("stderr") or "").rstrip() + (
         "\nThe tool was stopped, but the command it ran through sudo outlived the stop "
-        "request and may still be running as root: " + " ".join(cmd)[:300])).lstrip()
+        "request and may still be running as root: " + command_line(cmd)[:300])).lstrip()
 
 
 def terminate_active_children(grace: float = 2.0) -> int:
@@ -610,7 +644,7 @@ def _timeout_message(timeout, cmd: list[str], result: dict, stdout_sink) -> str:
     """The timeout as the model should read it: the budget ran out, and what
     the tool had written by then is in the result, not lost. The leading
     sentence is the form other code matches on."""
-    text = f"Command timed out after {timeout}s: {' '.join(cmd)}"
+    text = f"Command timed out after {timeout}s: {command_line(cmd)}"
     if not (result.get("stdout") or "").strip():
         return text + ". It had written no output by then."
     lines = stdout_sink.text().count("\n") + stdout_sink.omitted_newlines
@@ -749,7 +783,7 @@ def _user_fuse_refusal(cmd: list[str], cwd: str | None = None) -> dict | None:
         return None
     return {"success": False, "stdout": "", "stderr": refusal["error"], "error": refusal["error"],
             "gate": refusal["gate"], "failure_class": refusal["failure_class"], "exit_code": -1,
-            "elapsed_seconds": 0.0, "truncated": False, "cmd": " ".join(cmd), "retries": 0,
+            "elapsed_seconds": 0.0, "truncated": False, "cmd": command_line(cmd), "retries": 0,
             "progress_lines": []}
 
 
@@ -790,6 +824,8 @@ def _log_tool(result: dict) -> None:
             failure_class=_classify_failure(result),
             output_hash=_output_hash(result),
             vmdk_snapshot_warning=result.get("vmdk_snapshot_warning", ""),
+            scan=result.get("scan"),
+            read_filter=result.get("read_filter"),
         )
         result["_atlas_call_id"] = cid
     except Exception as e:
@@ -836,11 +872,7 @@ def _index_output_best_effort(result: dict, call_id: int) -> None:
                 text = f.read(evidence_index.MAX_INDEXED_BYTES + 1)
         # A yearless form in the output (a syslog line, a listing row) is
         # dated by the evidence files the command names, never by the run.
-        try:
-            import shlex
-            tokens = shlex.split(str(result.get("cmd") or ""))
-        except ValueError:
-            tokens = str(result.get("cmd") or "").split()
+        tokens = command_words(result.get("cmd"))
         evidence_index.index_output(
             call_id=call_id,
             tool=_cmd_verb(result.get("cmd")) or "tool",
@@ -874,7 +906,7 @@ def _sudo_auth_preflight(cmd: list[str]) -> dict[str, Any] | None:
                 "password-gated sudo tool."
             ),
             "exit_code": -1, "elapsed_seconds": 5.0, "truncated": False,
-            "cmd": " ".join(["sudo"] + list(cmd)),
+            "cmd": command_line(["sudo"] + list(cmd)),
             "retries": 0, "progress_lines": [],
             "failure_class": "sudo_auth",
             "timed_out": True,
@@ -897,7 +929,7 @@ def _sudo_auth_preflight(cmd: list[str]) -> dict[str, Any] | None:
         ),
         "exit_code": probe.returncode,
         "elapsed_seconds": 0.0, "truncated": False,
-        "cmd": " ".join(["sudo"] + list(cmd)),
+        "cmd": command_line(["sudo"] + list(cmd)),
         "retries": 0, "progress_lines": [],
         "failure_class": "sudo_auth",
     }
@@ -962,7 +994,7 @@ def run(
             "success": False, "stdout": "",
             "stderr": f"Blocked argument '{blocked[:200]}': {SOLUTION_BLOCK_MESSAGE}",
             "exit_code": -1, "elapsed_seconds": 0.0, "truncated": False,
-            "cmd": " ".join(cmd), "retries": 0, "progress_lines": [],
+            "cmd": command_line(cmd), "retries": 0, "progress_lines": [],
         }
         _log_tool(result)
         return result
@@ -990,7 +1022,7 @@ def run(
                 "stderr": "stdin_path is not supported over remote-SIFT — the "
                           "local file cannot be piped to the remote tool.",
                 "exit_code": -1, "elapsed_seconds": 0.0, "truncated": False,
-                "cmd": " ".join(cmd), "retries": 0, "progress_lines": [],
+                "cmd": command_line(cmd), "retries": 0, "progress_lines": [],
             }
             _log_tool(result)
             return result
@@ -1010,7 +1042,7 @@ def run(
             "success": False, "stdout": "",
             "stderr": _diskguard.message(_disk, cmd[0] if cmd else "tool"),
             "exit_code": -1, "elapsed_seconds": 0.0, "truncated": False,
-            "cmd": " ".join(cmd), "retries": 0, "progress_lines": [],
+            "cmd": command_line(cmd), "retries": 0, "progress_lines": [],
             "disk_low": True,
         }
         _log_tool(result)
@@ -1023,7 +1055,7 @@ def run(
         "exit_code": -1,
         "elapsed_seconds": 0.0,
         "truncated": False,
-        "cmd": " ".join(cmd),
+        "cmd": command_line(cmd),
         "retries": 0,
         "progress_lines": [],
     }
@@ -1110,15 +1142,27 @@ def run(
                 except Exception:  # noqa: BLE001
                     _changed = []
                 if _changed:
-                    # Not a warning: a tool that altered evidence produced
-                    # no usable result, whatever its exit code said.
-                    result["evidence_modified"] = _changed
+                    from core.evidence_guard import VIEW_CHANGED
                     result["success"] = False
-                    result["stderr"] = (
-                        "EVIDENCE MODIFIED by this command — "
-                        + "; ".join(f"{c['path']} ({c['change']})" for c in _changed[:6])
-                        + ". Evidence is read-only; the result is refused. "
-                        + result["stderr"])
+                    views = [c["path"] for c in _changed if c["change"] == VIEW_CHANGED]
+                    if len(views) == len(_changed):
+                        # Only raw views changed (a daemon stopped, restarted
+                        # or came up): the output is incomplete, the evidence
+                        # untouched. Its own class, so the read rule, the
+                        # leave reasons and the review count no failed read
+                        # of the image (core.coverage_ledger._NOT_AN_ATTEMPT).
+                        from core.raw_views import view_changed
+                        result["failure_class"] = "view_lost"
+                        result["stderr"] = view_changed(views) + " " + result["stderr"]
+                    else:
+                        # Not a warning: a tool that altered evidence produced
+                        # no usable result, whatever its exit code said.
+                        result["evidence_modified"] = _changed
+                        result["stderr"] = (
+                            "EVIDENCE MODIFIED by this command — "
+                            + "; ".join(f"{c['path']} ({c['change']})" for c in _changed[:6])
+                            + ". Evidence is read-only; the result is refused. "
+                            + result["stderr"])
 
     except FileNotFoundError as e:
         result["stderr"] = f"Tool not found: {e}"
@@ -1189,7 +1233,7 @@ async def run_with_progress(
             "success": False, "stdout": "",
             "stderr": _diskguard.message(_disk, cmd[0] if cmd else "tool"),
             "exit_code": -1, "elapsed_seconds": 0.0, "truncated": False,
-            "cmd": " ".join(cmd), "retries": 0, "progress_lines": [],
+            "cmd": command_line(cmd), "retries": 0, "progress_lines": [],
             "disk_low": True,
         }
         _log_tool(result)
@@ -1202,7 +1246,7 @@ async def run_with_progress(
         "exit_code": -1,
         "elapsed_seconds": 0.0,
         "truncated": False,
-        "cmd": " ".join(cmd),
+        "cmd": command_line(cmd),
         "retries": 0,
         "progress_lines": [],
     }
@@ -1422,7 +1466,7 @@ def run_with_output_file(
         "exit_code": -1,
         "elapsed_seconds": 0.0,
         "truncated": False,
-        "cmd": " ".join(cmd),
+        "cmd": command_line(cmd),
         "retries": 0,
         "progress_lines": [],
         "output_path": output_path,
@@ -1473,7 +1517,7 @@ def run_with_output_file(
                 _note_incomplete_stop(result, cmd)
 
     except subprocess.TimeoutExpired:
-        result["stderr"] = f"Command timed out after {timeout}s: {' '.join(cmd)}"
+        result["stderr"] = f"Command timed out after {timeout}s: {command_line(cmd)}"
         result["timed_out"] = True
         if stop_incomplete:
             _note_incomplete_stop(result, cmd)

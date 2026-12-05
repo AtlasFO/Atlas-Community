@@ -29,6 +29,7 @@ derived_from_call_ids: "contextvars.ContextVar[tuple[int, ...]]" = contextvars.C
 # What a tool call is run for when that is not the analyst's read: set by
 # the coverage path around its parses ("coverage"), stamped on every entry
 # they write, so read credit (core.artifact_value) never counts them.
+# A tool call that carries a source is no model action (recent_actions).
 call_source: "contextvars.ContextVar[str]" = contextvars.ContextVar("call_source", default="")
 # One id per model tool call, set by the middleware. A tool that shells out
 # more than once per call (an ASCII and a UTF-16 strings pass, say) records
@@ -45,6 +46,17 @@ def next_action_id() -> int:
 def action_key(entry: dict) -> object:
     """Groups entries by the model action that produced them."""
     return entry.get("action_id") or ("entry", entry.get("call_id"), id(entry))
+
+
+def is_result_record(entry: object) -> bool:
+    """A call's second entry: the record core.middleware writes to hold the
+    dict a wrapper returned after its executor entries ran (its
+    ``input_call_ids``), so a line the model cites is in the cited entry's
+    text. It shares its call's action id and arguments with those entries. A
+    reader that counts calls, reads, attempts or a window of entries one by
+    one skips it (or groups by action_key); a reader that looks a call up or
+    searches the outputs for a value reads it like any entry."""
+    return isinstance(entry, dict) and entry.get("result_record") is True
 
 # Evidence reference for the in-flight tool call (an image/mount path argument
 # such as "evidence/host01.raw" or "mnt/host01/..."). Set by
@@ -76,6 +88,54 @@ try:
     TRACE_EXCERPT_CHARS = _env_int("ATLAS_TRACE_EXCERPT_CHARS", 4000)
 except Exception:  # noqa: BLE001
     TRACE_EXCERPT_CHARS = 4000
+
+# How much of a call's arguments the trace keeps, as keys-sorted JSON text.
+# The record is read by its keys (an offset, a pattern, an image path), and
+# sorted keys put each key after the values of the keys sorted before it, so
+# the bound has to hold a long path and every key after it. No path is near
+# 4000 characters (PATH_MAX): every scalar argument of every tool survives,
+# and the cut is the backstop against a pathological argument (a pasted text,
+# a long list). No env knob: a smaller bound cuts the keys after a long value.
+TRACE_ARGS_CHARS = 4000
+
+# The head of that record a scan reads when it takes a call's arguments as
+# what the call searched or read (searched_head, below). Its callers: the
+# absence gate (tools/_gates/negative_completeness), the absence manifest and
+# the absence branches of the citation check (tools/_gates/_manifests,
+# tools/_gates/citation_support), the quote gate's and the citation
+# auto-fill's haystack (tools/misc), the event-log work order
+# (core/access_workflow), and the event-log duties and the evidence-series
+# check (core/investigation_obligations._load_trace_tool_blobs). Such a scan
+# counts every word of the record as a search or a read of what it names, the
+# analyst's own words included: a refused finding's description, a note, a
+# search's pattern.
+# A source named past the head of a real call's record (the tail of
+# a long path) is not seen by these scans. Upgrade: count no own-words entry
+# as a search or a read, keeping what a recorded statement settles (the
+# absence gate's "<source> absent from evidence" remedy, a disposition naming
+# a series member, a recorded leave of a log), and a pattern only where it
+# selects the source's rows (event ids over an export, a search of the $MFT
+# for the log directory); then searched_head returns the whole record.
+SEARCHED_ARGS_CHARS = 400
+
+
+def searched_head(entry):
+    """``entry`` as such a scan reads it: its argument record cut to
+    SEARCHED_ARGS_CHARS (a copy when the record is longer). An entry whose
+    arguments are no record text is returned as it is."""
+    args = entry.get("args") if isinstance(entry, dict) else None
+    if isinstance(args, str) and len(args) > SEARCHED_ARGS_CHARS:
+        return dict(entry, args=args[:SEARCHED_ARGS_CHARS])
+    return entry
+
+
+def args_record(args) -> str:
+    """A call's arguments as the trace records them: keys-sorted JSON text,
+    cut at TRACE_ARGS_CHARS. The one writer for a tool call's stamp
+    (core.middleware._stamp_call) and a refused call's record
+    (ExecutionLog.record_call_abandoned); the readers
+    (core.indicators._parsed_args) still read a cut text leniently."""
+    return json.dumps(args, sort_keys=True, default=str)[:TRACE_ARGS_CHARS]
 
 
 def _canonical_entry_json(entry: dict) -> str:
@@ -226,7 +286,7 @@ _SESSION_FILE = os.path.expanduser("~/.cache/atlas/session.json")
 # newest clear — so a stale MCP process that re-flushes a dead run's entries to
 # disk after a clear can't have them resurrected into a fresh run's trace.
 _CLEAR_MARKER_DIR = os.path.expanduser("~/.cache/atlas/clear_markers")
-# Per-case liveness beacon: {pid, path, ts}. configure() checks it so a second
+# Per-case liveness beacon: {pid, pid_start, path, ts}. configure() checks it so a second
 # server process configuring the same case path logs a loud split-brain WARN
 # (two servers writing one trace is what let the resurrection happen).
 _BEACON_DIR = os.path.expanduser("~/.cache/atlas/beacons")
@@ -413,8 +473,10 @@ def read_clear_marker_ts(case_dir: str) -> Optional[str]:
         return None
 
 
-# The one liveness test for a recorded pid (core.run_state).
-from core.run_state import pid_alive as _pid_alive  # noqa: E402
+# The one liveness test for a recorded pid (core.run_state); the beacon
+# names its process by pid and start time, so a pid the kernel gave to
+# another process since is no holder of the trace.
+from core.run_state import own_process as _own_process, pid_alive as _pid_alive  # noqa: E402
 
 
 def _check_and_write_beacon(case_dir: str, path: str) -> None:
@@ -428,7 +490,7 @@ def _check_and_write_beacon(case_dir: str, path: str) -> None:
             with open(beacon) as f:
                 prev = json.load(f)
             prev_pid = int(prev.get("pid") or 0)
-            if prev_pid and prev_pid != os.getpid() and _pid_alive(prev_pid):
+            if prev_pid and prev_pid != os.getpid() and _pid_alive(prev_pid, prev.get("pid_start")):
                 _warn(
                     f"split-brain: case trace {path!r} is already held by live "
                     f"MCP process pid={prev_pid} (this is pid={os.getpid()}). "
@@ -440,7 +502,7 @@ def _check_and_write_beacon(case_dir: str, path: str) -> None:
         tmp = beacon + ".tmp"
         with open(tmp, "w") as f:
             json.dump(
-                {"pid": os.getpid(), "path": os.path.abspath(path), "ts": _utcnow()},
+                {**_own_process(), "path": os.path.abspath(path), "ts": _utcnow()},
                 f,
             )
         os.replace(tmp, beacon)
@@ -483,13 +545,55 @@ def _build_phase_index(entries: list[dict]) -> list[dict]:
 
 def is_disposition(entry: object) -> bool:
     """A narration entry recording work done and its empty outcome: an
-    indicator searched and not found, a sweep completed empty. Kept apart
-    from findings so the finding ledger, the claim graph and the report
-    carry conclusions only, while the values it names still count as
-    ruled on."""
+    indicator searched and not found, a sweep completed empty, or values
+    ruled out as no indicator (its ``rules_out``). Kept apart from findings
+    so the finding ledger, the claim graph and the report carry conclusions
+    only, while the values its rules_out lists count as ruled on."""
     return (isinstance(entry, dict)
             and entry.get("type") == "investigation_narration"
             and entry.get("kind") == "disposition")
+
+
+def withdrawn_dispositions(entries) -> dict[int, tuple[object, str]]:
+    """{disposition call id: (withdrawing call id, reason)}: the dispositions
+    a later successful claim.supersede("call N", reason) withdrew
+    (tools.claim_tools._withdraw_refused). The tool's result says so
+    (withdrawn_disposition, reason); only a result that does not read (the
+    trace cut it) leaves the arguments to say it: old_id naming a
+    disposition, any new_id ignored because the tool drops it for a
+    disposition. A withdrawal sent before its disposition names none."""
+    from core.indicators import _parsed_args
+    from core.work_order import refusal_call_id
+    rows = [e for e in entries or () if isinstance(e, dict)]
+    at = {int(e["call_id"]): i for i, e in enumerate(rows)
+          if is_disposition(e) and str(e.get("call_id") or "").isdigit()}
+    out: dict[int, tuple[object, str]] = {}
+    if not at:
+        return out
+    for i, e in enumerate(rows):
+        if (e.get("type") != "tool_call" or e.get("success") is not True
+                or not str(e.get("cmd") or "").endswith("claim_supersede")):
+            continue
+        try:
+            result = json.loads(str(e.get("stdout_excerpt") or ""))
+        except (ValueError, RecursionError):
+            args = _parsed_args(e)[0]
+            args = args if isinstance(args, dict) else {}
+            n, reason = refusal_call_id(args.get("old_id")), args.get("reason")
+        else:
+            result = result if isinstance(result, dict) else {}
+            n, reason = result.get("withdrawn_disposition"), result.get("reason")
+        if isinstance(n, int) and not isinstance(n, bool) and at.get(n, len(rows)) < i:
+            out.setdefault(n, (e.get("call_id"), str(reason or "").strip()))
+    return out
+
+
+def live_dispositions(entries) -> list[dict]:
+    """The dispositions of ``entries`` no later claim.supersede withdrew
+    (withdrawn_dispositions): the ones that still rule on what they name."""
+    gone = withdrawn_dispositions(entries)
+    return [e for e in entries or () if is_disposition(e)
+            and not (str(e.get("call_id") or "").isdigit() and int(e["call_id"]) in gone)]
 
 
 def _render_entries(case_id: str | None, entries: list[dict]) -> str:
@@ -578,19 +682,21 @@ def _render_entries(case_id: str | None, entries: list[dict]) -> str:
             action = e.get("stack_action", "stay")
             transition = e.get("transition_recommended", False)
             rationale = e.get("transition_rationale") or e.get("phase_rationale", "")
+            # The closing rule stands after a blank line: directly under a
+            # text line, `---` is that line's heading underline in Markdown.
             if e.get("verification_satisfied"):
                 lines.append("\n---\n### Verification Satisfied")
-                lines.append("*Core IOCs verified — residual uncertainty accepted. Transitioning to Scope.*\n---")
+                lines.append("*Core IOCs verified — residual uncertainty accepted. Transitioning to Scope.*\n\n---")
             if transition and next_p:
                 if action == "push" and next_p == "Verification":
                     lines.append(f"\n---\n### ↳ Verification — Internal Challenge")
-                    lines.append(f"*Reason: {rationale[:200]}*\n---")
+                    lines.append(f"*Reason: {rationale[:200]}*\n\n---")
                 elif action == "pop":
                     lines.append(f"\n---\n### ↑ Returning to: {next_p}")
-                    lines.append(f"*Verification complete — resuming {next_p}*\n---")
+                    lines.append(f"*Verification complete — resuming {next_p}*\n\n---")
                 else:
                     lines.append(f"\n---\n### Phase Transition: {phase} → {next_p}")
-                    lines.append(f"*Reason: {rationale[:200]}*\n---")
+                    lines.append(f"*Reason: {rationale[:200]}*\n\n---")
             else:
                 tok_in, tok_out = e.get("input_tokens", 0), e.get("output_tokens", 0)
                 tok_str = f" tokens: in={tok_in} out={tok_out}" if tok_in or tok_out else ""
@@ -665,6 +771,11 @@ def _render_entries(case_id: str | None, entries: list[dict]) -> str:
                 lines.append(f"  - **revised:** {e['new_belief'][:300]}")
             if e.get("evidence"):
                 lines.append(f"  - **evidence:** {e['evidence'][:300]}")
+        elif t == "frame_switched":
+            lines.append(f"- `{ts}` {prefix}**FRAME SWITCHED** to incident by the evidence: "
+                         f"{', '.join(str(c) for c in e.get('claims') or [])} "
+                         f"(evaluation #{', #'.join(str(c) for c in e.get('evaluate_call_ids') or [])}; "
+                         f"at {e.get('tool', '')})")
         else:
             lines.append(f"- `{ts}` {prefix}**[UNKNOWN TYPE: {t}]** {json.dumps(e)[:120]}")
     return "\n".join(lines) + "\n"
@@ -903,6 +1014,15 @@ class ExecutionLog:
         the post-transition phase.
         """
         sa = (stack_action or "stay").lower()
+        # The session-start Triage seed (configure) is a default no call
+        # entered, which tools.dair._log_stack_phase reads as no phase: the
+        # first dair_call that declares another phase replaces it before its
+        # transition, so the log holds the phase dair_assess worked in.
+        if (current_phase and len(self._phase_stack) == 1
+                and self._phase_stack[0].get("entry_reason") == "session_start_default"
+                and self._phase_stack[0].get("phase") != current_phase):
+            self._phase_stack = [{"phase": current_phase, "entry_reason": "initial_phase", "depth": 0}]
+            self._current_phase = current_phase
         if sa == "push" and next_phase:
             self._phase_stack.append({
                 "phase": next_phase,
@@ -1025,9 +1145,8 @@ class ExecutionLog:
             from it (_auto_recover). Only the investigation's own start
             (start_execution_log, the CLI, the monitor) passes True; the
             default is False, so a test fixture, a probe or an ad-hoc
-            script never moves it. When save_session=True is requested but
-            the existing session points at a different case, a loud WARN is
-            emitted before the overwrite happens.
+            script never moves it. An entry of another case is replaced
+            silently: holding the run started last is the file's purpose.
         """
         with self._lock:
             try:
@@ -1212,26 +1331,10 @@ class ExecutionLog:
             _warn(f"could not sync the trace's counter file: {e}")
 
     def _save_session(self) -> None:
-        # Must be called under self._lock.
-        # Surface cross-case overwrites loudly: `atlas review` without
-        # --case reviews the run named here, and an ad-hoc smoke script that
-        # configures its own trace with save_session=True moves it.
-        try:
-            with open(_SESSION_FILE) as f:
-                prior = json.load(f)
-            prior_case = prior.get("case_id")
-            prior_path = prior.get("path")
-            if (prior_case and prior_path
-                    and prior_case != self._case_id
-                    and os.path.isdir(os.path.dirname(os.path.abspath(prior_path)))):
-                _warn(
-                    f"session.json overwrite: was case_id={prior_case!r} "
-                    f"path={prior_path!r}; now {self._case_id!r} at "
-                    f"{self._path!r}. If you're running a test or smoke "
-                    f"script, pass save_session=False to configure()."
-                )
-        except (OSError, json.JSONDecodeError, ValueError):
-            pass
+        # Must be called under self._lock. Replacing another case's entry is
+        # the file's purpose (the run started last), so it says nothing: a
+        # run's stderr never names another case. A test or a smoke script
+        # passes save_session=False (configure's docstring).
         try:
             os.makedirs(os.path.dirname(_SESSION_FILE), exist_ok=True)
             # The absolute path: its reader runs in another directory.
@@ -1602,6 +1705,28 @@ class ExecutionLog:
                 _warn(f"budget_wrapup log failed [{trigger}]: {e}")
                 return 0
 
+    def record_frame_switched(self, claims: list[str], evaluate_call_ids: list[int], tool: str) -> int:
+        """Stamp into the trace that the evidence switched a neutral
+        brief's frame to incident (core.indicators.announce_evidence_frame):
+        the beliefs it rests on, the evaluations that found them SUPPORTED
+        and the tool whose result announced it. Written by code only; no MCP tool
+        emits the type. Best-effort: 0 when no trace is configured."""
+        with self._lock:
+            if self._path is None:
+                return 0
+            try:
+                cid = self._next_id()
+                self._append_entry({
+                    "call_id": cid, "type": "frame_switched", "ts": _utcnow(),
+                    "frame": "incident", "basis": "evidence",
+                    "claims": [str(c) for c in claims][:50],
+                    "evaluate_call_ids": [int(c) for c in evaluate_call_ids][:50],
+                    "tool": str(tool)[:64]})
+                return cid
+            except Exception as e:
+                _warn(f"frame_switched log failed: {e}")
+                return 0
+
     def record_curiosity_probe(
         self,
         rationale: str,
@@ -1660,6 +1785,9 @@ class ExecutionLog:
         vmdk_snapshot_warning: str = "",
         interrupted: bool = False,
         action_id: int | None = None,
+        scan: dict | None = None,
+        source: str = "",
+        read_filter: dict | None = None,
     ) -> int:
         with self._lock:
             self._auto_recover()
@@ -1710,6 +1838,16 @@ class ExecutionLog:
             if interrupted:
                 # The run's own stop cut the call short: no failure of the tool.
                 entry["interrupted"] = True
+            if isinstance(scan, dict):
+                # How much of its input a record loop read (tools.misc; read by
+                # core.coverage_ledger.read_extent): written with the entry, so
+                # no reader sees the entry without it.
+                entry["scan"] = scan
+            if isinstance(read_filter, dict):
+                # What a scan from start to end kept of its file
+                # (tools.misc._read_filter; read by core.coverage_ledger
+                # .read_part), written with the entry beside ``scan``.
+                entry["read_filter"] = read_filter
             if stdout_excerpt:
                 entry["stdout_excerpt"] = stdout_excerpt[:TRACE_EXCERPT_CHARS]
                 # Text in the output written for an automated reader is
@@ -1739,8 +1877,11 @@ class ExecutionLog:
                 c for c in derived_from_call_ids.get() if c not in (input_call_ids or [])]
             if input_call_ids:
                 entry["input_call_ids"] = [int(c) for c in input_call_ids if c]
-            if call_source.get():
-                entry["source"] = call_source.get()
+            # An explicit source (a loop pass written on the main thread)
+            # wins over the lane context; neither sets the other.
+            src = source or call_source.get()
+            if src:
+                entry["source"] = src
             # No protocol flag here: the DAIR gate (core.middleware) refuses
             # a forensic call outside a batch before it runs, so a call that
             # reaches this log kept the protocol. A rule drawn from the last
@@ -1829,16 +1970,22 @@ class ExecutionLog:
     # (call_initiated, deferred_intent, call_abandoned, system_error …) used
     # to fill the DAIR window: 20 raw entries were only 7 tool calls, so a
     # cold DAIR window came back every second batch.
+    # A tool_call with a ``source`` was run by a lane or the loop, not the model.
     ACTION_TYPES = frozenset({
         "tool_call", "reason_call", "dair_call", "finding", "self_correction",
         "investigation_narration", "curiosity_probe",
     })
 
     def recent_actions(self, n: int) -> list[dict]:
-        """The entries of the last ``n`` model actions. Entries sharing an
-        ``action_id`` came from one tool call and count as one action."""
+        """The entries of the last ``n`` model actions (n <= 0: all actions).
+        Entries sharing an ``action_id`` came from one tool call and count as
+        one action. A ``tool_call`` that carries a ``source`` (a lane's parse,
+        a loop's count pass) is no model action; a finding's own ``source``
+        field is the model's argument and never removes it."""
         with self._lock:
-            acts = [e for e in self._entries if e.get("type") in self.ACTION_TYPES]
+            acts = [e for e in self._entries
+                    if e.get("type") in self.ACTION_TYPES
+                    and not (e.get("type") == "tool_call" and e.get("source"))]
         if n <= 0:
             return acts
         out: list[dict] = []
@@ -1952,9 +2099,9 @@ class ExecutionLog:
             if input_call_ids:
                 entry["input_call_ids"] = [int(c) for c in input_call_ids if c]
             if args:
-                # The refused call's arguments (cut like a tool call's), so a
+                # The refused call's arguments (recorded like a tool call's), so a
                 # work item created later can tell its own ready call was refused.
-                entry["args"] = json.dumps(args, sort_keys=True, default=str)[:400]
+                entry["args"] = args_record(args)
             self._append_entry(entry)
             return entry["call_id"]
 
@@ -1979,14 +2126,17 @@ class ExecutionLog:
         from core.work_order import dispose_work_item
         with self._lock:
             self._auto_recover()
-            return dispose_work_item(self, item_id, action, basis_call_id, target, note)
+        # Outside the lock: a ruling's target is resolved against the index
+        # and the disk, and the function takes the lock for its writes.
+        return dispose_work_item(self, item_id, action, basis_call_id, target, note)
 
-    def close_items_for_call(self, tool, args, call_entries, abandoned=None, *, closing_call_id=None) -> list[int]:
+    def close_items_for_call(self, tool, args, call_entries, abandoned=None, *, closing_call_id=None,
+                             paged=None) -> list[int]:
         from core.work_order import close_items_for_call
         with self._lock:
             self._auto_recover()
             return close_items_for_call(self, tool, args, call_entries, abandoned,
-                                        closing_call_id=closing_call_id)
+                                        closing_call_id=closing_call_id, paged=paged)
 
     def retire_protocol_intents(self, note: str) -> int:
         from core.work_order import retire_protocol_intents
@@ -2483,10 +2633,15 @@ class ExecutionLog:
         content: str,
         input_call_ids: list[int] | None = None,
         kind: str = "",
+        rules_out: list[dict] | None = None,
     ) -> int:
         """``kind`` marks a narration subtype. ``"disposition"`` is a record
         of work done and its empty outcome, kept apart from findings so that
-        documenting a search never reads as a conclusion about the case."""
+        documenting a search never reads as a conclusion about the case.
+        ``rules_out`` ([{value, side}], a disposition's) are the values it
+        rules out as no indicator: only these count as ruled on
+        (core.ioc_pivots._disposition_rulings), never a value its text only
+        mentions."""
         content = as_text(content)
         with self._lock:
             self._auto_recover()
@@ -2501,6 +2656,8 @@ class ExecutionLog:
                 entry["kind"] = kind
             if input_call_ids:
                 entry["input_call_ids"] = input_call_ids
+            if rules_out:
+                entry["rules_out"] = [dict(r) for r in rules_out]
             self._append_entry(entry)
             return entry["call_id"]
 
@@ -2652,6 +2809,47 @@ def trace_entries(case_dir: str | os.PathLike) -> Optional[list[dict]]:
     if marker:
         entries = [e for e in entries if _ts_ge(e.get("ts"), marker)]
     return entries
+
+
+def case_trace_copy(case_dir: str | os.PathLike) -> Optional[dict]:
+    """The case's trace as a copy of it carries it, in the document's own
+    shape (schema_version, case_id, entry_count, entries); None when the
+    case has no entry to copy. The source is the document as the last flush
+    wrote it (case_trace_document), not the live log's list: a flush writes
+    every writer's entries through to the document and keeps only its own
+    in the list (_merged_for_write), so the list can hold fewer. Entries
+    from before the case's last clear are left out, as trace_entries leaves
+    them out. A case whose document cannot be read as that shape is copied
+    from trace_entries (the live list, else what the disk still gives). The
+    case id is the document's field; its file name's stem when the field is
+    missing or is not a plain file name, since the copy is named after it."""
+    root = os.path.realpath(str(case_dir))
+    doc = case_trace_document(root)
+    data: dict = {}
+    if doc:
+        try:
+            with open(doc, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list):
+                data = loaded
+        except (OSError, ValueError):
+            pass
+    if data:
+        marker = read_clear_marker_ts(root)
+        entries = [e for e in data["entries"] if isinstance(e, dict)
+                   and (not marker or _ts_ge(e.get("ts"), marker))]
+    else:
+        entries = trace_entries(root) or []
+    if not entries:
+        return None
+    case_id = str(data.get("case_id") or "")
+    if not case_id or case_id.startswith(".") or os.path.basename(case_id) != case_id:
+        named = doc or case_trace_document(root, "_trace.jsonl") or log.trace_path() or ""
+        case_id = os.path.basename(named).split("_trace.json")[0]
+    if not case_id:
+        return None
+    return {"schema_version": data.get("schema_version") or "2.0", "case_id": case_id,
+            "entry_count": len(entries), "entries": entries}
 
 
 def trace_tool_calls(case_dir: str | os.PathLike) -> Optional[list[dict]]:

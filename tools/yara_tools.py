@@ -2,11 +2,11 @@
 import os
 import glob
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core.paths import assert_output_safe
 from core import output_safe
 
-mcp = FastMCP("yara")
+mcp = ToolServer("yara")
 
 
 def _compile_rules_or_inline(rules_path: Optional[str], inline_rule: Optional[str]):

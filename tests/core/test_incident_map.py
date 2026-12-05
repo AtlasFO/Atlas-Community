@@ -617,6 +617,24 @@ def test_every_part_has_a_view_and_the_default_row_follows_the_part(tmp_path):
     assert [v["part_id"] for v in m.views(open_only=True)] == ["p1"]
 
 
+def test_a_view_on_a_part_its_task_no_longer_holds_is_retired(tmp_path):
+    case = _case(tmp_path)
+    _tasks(case, (("s1", "open"), ("s2", "open")))
+    m = IM.open(case)
+    declared = m.declare_view("task-0001", "s1", _SPEC)["view_id"]
+    s2_view = next(v["view_id"] for v in m.views() if v["part_id"] == "s2")
+    assert sorted(v["part_id"] for v in m.views(open_only=True)) == ["s1", "s2"]
+    _tasks(case, (("s2", "open"), ("s3", "open")))
+    views = m.views(open_only=True)
+    assert sorted(v["part_id"] for v in views) == ["s2", "s3"]
+    assert next(v["view_id"] for v in views if v["part_id"] == "s2") == s2_view
+    with m._read() as con:
+        current = {r["view_id"]: r["current"] for r in con.execute("SELECT view_id, current FROM views")}
+    assert current[declared] == 0 and current[s2_view] == 1
+    kinds = [c for c in m.changes_since(0)[0] if c["kind"] == "view_row_closed"]
+    assert any(c["fields"]["part_id"] == "s1" and c["fields"].get("gone") for c in kinds)
+
+
 def test_a_view_over_hosts_fills_from_beliefs_and_keeps_open_cells_open(tmp_path):
     case = _case(tmp_path)
     _tasks(case)
@@ -715,6 +733,117 @@ def test_views_are_off_with_their_switch(tmp_path, monkeypatch):
     case = _case(tmp_path)
     _tasks(case)
     assert IM.open(case).views() == [] and '"views"' not in plan_system()
+
+
+# ── a rebuild declares the views again ───────────────────────────
+
+_LATER = {"over": "host", "columns": ["inbound.src"]}
+
+
+def _plan_trace(case, *replies):
+    """A trace document with one plan call per (task id, reply), in order."""
+    entries = [{"call_id": n, "type": "reason_call", "tool": "reason_plan_question", "success": True,
+                "ts": f"2031-03-10T14:00:{n:02d}Z", "conclusion": json.dumps(reply),
+                "inputs": {"user_message": f"QUESTION {tid}\nWhich hosts did the attacker reach?"}}
+               for n, (tid, reply) in enumerate(replies, start=1)]
+    (case / "analysis" / "CASE-A_trace.json").write_text(json.dumps({"case_id": "CASE-A", "entries": entries}),
+                                                         encoding="utf-8")
+
+
+def _declared(case):
+    return [(v["part_id"], v["declared_by"], v["spec"]["columns"]) for v in IM.IncidentMap(case).declared_views()]
+
+
+def _rebuild(case, force=False):
+    sys.path.insert(0, str(REPO / "devtools"))
+    from rebuild_incident_map import rebuild
+    return rebuild(str(case), force=force)
+
+
+@pytest.mark.skipif(not DEVTOOLS_SHIPPED, reason=NO_DEVTOOLS)
+def test_a_rebuild_with_no_map_replays_the_plan_views_in_call_order_and_names_the_refused(tmp_path):
+    case = _case(tmp_path)
+    _tasks(case)
+    _plan_trace(case, ("task-0001", {"reads": [], "views": [{"part": "p1", **_SPEC}, {"part": "p9", "over": "host"}]}),
+                ("task-0001", {"reads": [], "views": [{"part": "p1", **_LATER}]}),
+                ("task-0009", {"reads": [], "views": [{"part": "p1", **_SPEC}]}))
+    assert not IM.db_path(case).exists()
+    out = _rebuild(case)
+    assert _declared(case) == [("p1", "plan", ["inbound.src"])]      # the newest plan reply is current
+    assert (out["views_replayed"], out["views_refused"], out["views_carried"]) == (2, 2, 0)
+    assert any("p9" in n for n in out["notes"]) and any(n.startswith("task-0009:") for n in out["notes"])
+
+
+@pytest.mark.skipif(not DEVTOOLS_SHIPPED, reason=NO_DEVTOOLS)
+def test_a_forced_rebuild_of_a_map_that_lost_its_views_replays_them(tmp_path):
+    case = _case(tmp_path)
+    _tasks(case)
+    assert [v["declared_by"] for v in IM.open(case).views()] == ["default"]   # opened again after a loss
+    _plan_trace(case, ("task-0001", {"reads": [], "views": [{"part": "p1", **_SPEC}]}))
+    out = _rebuild(case, force=True)
+    assert _declared(case) == [("p1", "plan", _SPEC["columns"])] and out["views_replayed"] == 1
+
+
+@pytest.mark.skipif(not DEVTOOLS_SHIPPED, reason=NO_DEVTOOLS)
+def test_a_forced_rebuild_keeps_the_newer_declared_view_and_who_declared_it(tmp_path):
+    case = _case(tmp_path)
+    _tasks(case)
+    _plan_trace(case, ("task-0001", {"reads": [], "views": [{"part": "p1", **_SPEC}]}))
+    m = IM.open(case)
+    m.declare_view("task-0001", "p1", _SPEC, _by="plan")
+    m.declare_view("task-0001", "p1", _LATER)                           # a frontier item's, newer
+    out = _rebuild(case, force=True)
+    assert _declared(case) == [("p1", "model", ["inbound.src"])]
+    assert (out["views_replayed"], out["views_carried"], out["views_refused"]) == (1, 1, 0)
+
+
+@pytest.mark.skipif(not DEVTOOLS_SHIPPED, reason=NO_DEVTOOLS)
+def test_a_rebuild_with_views_off_declares_none_and_counts_each(tmp_path, monkeypatch):
+    case = _case(tmp_path)
+    _tasks(case)
+    _plan_trace(case, ("task-0001", {"reads": [], "views": [{"part": "p1", **_SPEC}]}))
+    monkeypatch.setenv("ATLAS_MAP_VIEWS", "0")
+    out = _rebuild(case)
+    assert _declared(case) == [] and out["views_refused"] == 1 and "views are off" in out["notes"][0]
+
+
+@pytest.mark.skipif(not DEVTOOLS_SHIPPED, reason=NO_DEVTOOLS)
+def test_a_forced_rebuild_of_an_unreadable_map_carries_nothing_and_replays_the_plan(tmp_path):
+    case = _case(tmp_path)
+    _tasks(case)
+    _plan_trace(case, ("task-0001", {"reads": [], "views": [{"part": "p1", **_SPEC}]}))
+    IM.db_path(case).parent.mkdir(parents=True, exist_ok=True)
+    IM.db_path(case).write_bytes(b"not a database " * 64)
+    out = _rebuild(case, force=True)
+    assert _declared(case) == [("p1", "plan", _SPEC["columns"])]
+    assert (out["views_replayed"], out["views_carried"]) == (1, 0)
+    assert any(n.startswith("old map unreadable: no declared view carried:") for n in out["notes"])
+
+
+@pytest.mark.skipif(not DEVTOOLS_SHIPPED, reason=NO_DEVTOOLS)
+def test_a_forced_rebuild_of_an_intact_map_declares_each_plan_view_once(tmp_path):
+    case = _case(tmp_path)
+    _tasks(case)
+    _plan_trace(case, ("task-0001", {"reads": [], "views": [{"part": "p1", **_SPEC}]}))
+    IM.open(case).declare_view("task-0001", "p1", _SPEC, _by="plan")
+    out = _rebuild(case, force=True)
+    assert (out["views_replayed"], out["views_carried"], out["views_refused"]) == (1, 0, 0)
+    with IM.IncidentMap(case)._read() as con:
+        assert con.execute("SELECT COUNT(*) FROM views WHERE declared_by = 'plan'").fetchone()[0] == 1
+
+
+def test_a_resume_replay_keeps_a_part_that_holds_a_declared_view_and_replays_the_others(tmp_path):
+    from core.question_plan import replay_plan_views
+    case = _case(tmp_path)
+    _tasks(case, parts=(("p1", "open"), ("p2", "open")))
+    _plan_trace(case, ("task-0001", {"reads": [], "views": [{"part": "p1", **_SPEC}, {"part": "p2", **_SPEC}]}))
+    IM.open(case).declare_view("task-0001", "p1", _LATER)      # survived, or a frontier item's declared first
+    tasks = json.loads((case / ".atlas" / "investigation_tasks.json").read_text())["tasks"]
+    entries = json.loads((case / "analysis" / "CASE-A_trace.json").read_text())["entries"]
+    out = replay_plan_views(str(case), entries, tasks, keep_declared=True)
+    assert (out["replayed"], out["refused"]) == (1, 0)
+    assert _declared(case) == [("p1", "model", ["inbound.src"]), ("p2", "plan", _SPEC["columns"])]
+    assert replay_plan_views(str(case), entries, tasks, keep_declared=True)["replayed"] == 0
 
 
 def test_an_inbound_edge_bounds_the_events_of_its_host(tmp_path):

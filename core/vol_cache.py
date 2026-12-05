@@ -292,12 +292,13 @@ def store_answer_lines(case_dir: str | os.PathLike) -> list[str]:
         entries = trace_entries(case_dir) or []
     except Exception:  # noqa: BLE001
         return []
+    from core.executor import command_words
     said = []
     for e in entries:
         meta = e.get("cached_from") if e.get("type") == "tool_call" else None
         if not isinstance(meta, dict):
             continue
-        words = str(e.get("cmd") or "").split()
+        words = command_words(e.get("cmd"))
         image = Path(words[words.index("-f") + 1]).name if "-f" in words[:-1] else "?"
         plugin = words[words.index("json") + 1] if "json" in words[:-1] else "?"
         said.append(f"{plugin.rsplit('.', 1)[-1]} on {image} (kept by {meta.get('trace') or '?'}, "

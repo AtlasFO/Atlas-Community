@@ -772,3 +772,57 @@ class TestToolGroupStop:
             assert _stop_outcome(proc, True, True) is False      # it ended on SIGTERM
         with patch("core.executor.os.killpg", side_effect=PermissionError):
             assert _stop_outcome(proc, True, False) is True      # members we may not signal remain
+
+
+# ── a recorded command line keeps its argument boundaries ──────────
+
+_AWKWARD_ARGS = ["", "a\tb", "a\nb", "it's", 'say "x"', "C:\\Users\\jane.doe\\x.txt", "x#1", "(a|b)",
+                 "Übersicht.E01", "C/$MFT", "Users/*/NTUSER.DAT", "a\u00a0b", "a\x1cb",
+                 "/cases/CASE-A/mnt/CORP-WS01/Root - Mailbox/box.pst"]
+
+
+def test_a_command_line_reads_back_as_its_arguments():
+    import shlex
+    from core.executor import command_line, command_words
+    from core.provenance import _simple_commands
+    argv = ["tool", *_AWKWARD_ARGS]
+    line = command_line(argv)
+    assert command_words(line) == shlex.split(line) == argv
+    assert _simple_commands(line) == [argv]
+    for a in _AWKWARD_ARGS:                      # each one alone, between plain words
+        assert command_words(command_line(["tool", a, "next"])) == ["tool", a, "next"]
+
+
+def test_a_plain_argument_list_renders_as_a_space_join():
+    from core.executor import command_line
+    argv = ["icat", "-o", "2048", "/cases/CASE-A/evidence/Übersicht.E01", "C/$MFT", "Users/*/NTUSER.DAT",
+            "a=b", "x:y,z", "evidence/disk.raw::Windows/System32/config/SAM"]
+    assert command_line(argv) == " ".join(argv)
+
+
+def test_an_unquoted_older_line_reads_as_written():
+    from core.executor import _cmd_verb, command_words
+    assert command_words("strings C:\\Users\\jane.doe\\a.txt") == ["strings", "C:\\Users\\jane.doe\\a.txt"]
+    assert command_words("grep it's /cases/CASE-A/x") == ["grep", "it's", "/cases/CASE-A/x"]   # unbalanced
+    assert _cmd_verb("env 'X=a b' zeek -r x.pcap") == "zeek"
+
+
+@patch("core.executor.subprocess.Popen")
+def test_run_records_a_spaced_path_as_one_word(mock_sub):
+    from core.execution_log import log
+    from core.executor import command_words
+    mock_sub.return_value = make_popen(0, b"ok", b"")
+    argv = ["strings", "/cases/CASE-A/mnt/CORP-WS01/Root - Mailbox/box.pst"]
+    r = run(argv)
+    entry = log._entries[-1]
+    assert entry["cmd"] == r["cmd"] == "strings '/cases/CASE-A/mnt/CORP-WS01/Root - Mailbox/box.pst'"
+    assert command_words(entry["cmd"]) == argv
+
+
+@patch("core.executor.subprocess.Popen")
+def test_the_timeout_sentence_names_a_spaced_argument_quoted(mock_sub):
+    proc = make_popen(0, b"", b"")
+    proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="x", timeout=1), -9]
+    mock_sub.return_value = proc
+    r = run(["scan", "Event Logs"], timeout=1)
+    assert r["stderr"].startswith("Command timed out after 1s: scan 'Event Logs'")

@@ -121,18 +121,21 @@ _REQUIREMENT_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
 )
 
 # Suggested first-load namespaces from present classes (LLM may still load more).
-# Disk order is load-bearing under the 128-schema budget: image openers
-# (img/tsk) must precede heavy parsers (ez) and E01-only ewf — otherwise
-# mixed disk+tabular cases pack to 117/128 and permanently refuse tsk
-#
+# The list packs first-fit under the schema budget, so the order is the
+# priority (suggested_core_namespaces moves the disk image openers forward).
+# ewf mounts an Expert Witness container: it is suggested when a segment
+# of one is among the intake files or the derived disk samples, and its
+# loop helpers load on demand for other images. table follows the parsers
+# whose output it reads (the parsed tables the work order hands to
+# table_query), not only the intake's own tabular evidence.
 _CLASS_SUGGESTED_NAMESPACES: dict[str, tuple[str, ...]] = {
     "tabular": ("table",),
-    "disk": ("img", "tsk", "ewf", "ez"),
+    "disk": ("img", "tsk", "ewf", "ez", "table"),
     # Loose / KAPE file trees — path parsers, not image openers
-    "file": ("ez",),
+    "file": ("ez", "table"),
     "memory": ("vol",),
     "pcap": ("net",),
-    "windows_eventlog": ("ez", "hayabusa"),
+    "windows_eventlog": ("ez", "hayabusa", "table"),
     "email": ("misc",),
     "live": ("live",),
 }
@@ -204,12 +207,14 @@ def named_input_classes(
     there tells nothing about what the tool would read. Relative paths are
     resolved against the case directory the way the wrappers resolve them.
     """
-    from core.evidence_profile import declared_kinds, path_classes
-    from core.paths import INPUT_PATH_PARAM_NAMES
+    from core.evidence_profile import known_kinds, path_classes
+    from core.paths import CASE_MATERIAL_PARAM_NAMES
 
     classes: set[str] = set()
     declared: dict[str, str] | None = None
-    for key in INPUT_PATH_PARAM_NAMES:
+    # The case's material a call names (evidence and containers); a tool's
+    # own rules or maps say nothing of what it reads.
+    for key in CASE_MATERIAL_PARAM_NAMES:
         raw = (args or {}).get(key)
         if not isinstance(raw, str) or not raw.strip():
             continue
@@ -220,7 +225,7 @@ def named_input_classes(
             if not path.is_file():
                 continue
             if declared is None:
-                declared = declared_kinds(case_dir) if case_dir else {}
+                declared = known_kinds(case_dir) if case_dir else {}
             try:
                 rel = str(path.resolve().relative_to(Path(case_dir).resolve())) if case_dir else ""
             except ValueError:
@@ -228,6 +233,19 @@ def named_input_classes(
             # Every class a tool of which may read the file: an image with no
             # signature serves a disk tool and a memory tool alike.
             classes.update(path_classes(path, declared.get(rel, "")))
+            # A SQLite database is tables of rows and columns, read by the
+            # table tools whatever it is named (the predicate they share);
+            # the profile's own class of the file stays what it is.
+            from core.input_kind import is_sqlite
+            if is_sqlite(str(path)):
+                classes.add("tabular")
+            # So is delimited text the table tools take under any name (an
+            # export saved as .dat or .bin, which the profile does not sniff;
+            # under a capture name the profile reads its head,
+            # core.evidence_profile.head_says).
+            from core.input_kind import table_tools_take
+            if "tabular" not in classes and table_tools_take(str(path)):
+                classes.add("tabular")
         except OSError:
             continue
     return classes
@@ -317,12 +335,30 @@ def suggested_core_namespaces(profile: dict[str, Any] | None) -> tuple[str, ...]
         ordered = [n for n in ordered if n != "net"]
     if "live" not in present:
         ordered = [n for n in ordered if n != "live"]
-    # When disk is present the openers pack in their working order, image
-    # first, right behind the reasoning namespaces and ahead of everything
-    # optional: budget packing is order-sensitive, and a list that ran out
-    # before the openers left a disk case unable to open its own evidence.
+    # ewf only when the case holds an Expert Witness set: among the intake
+    # rows (every file) or the derived disk samples (a set extracted into
+    # exports/ or analysis/ makes disk present without an intake row). The
+    # samples hold five paths in walk order, so a continuation segment
+    # counts as well as the first; a set behind five other derived images
+    # is not seen and ewf then loads on the model's own request.
+    from core.artifact_kind import is_ewf_continuation_segment
+    from core.mount_plan import is_ewf_image
+    prof = profile if isinstance(profile, dict) else {}
+    paths = [f.get("path") for f in prof.get("files") or [] if isinstance(f, dict)]
+    derived = prof.get("derived_samples")
+    if isinstance(derived, dict):
+        paths.extend(derived.get("disk") or [])
+    if not any(is_ewf_image(str(p or "")) or is_ewf_continuation_segment(str(p or ""))
+               for p in paths):
+        ordered = [n for n in ordered if n != "ewf"]
+    # When disk is present the image openers pack in their working order,
+    # image first, right behind the reasoning namespaces and ahead of
+    # everything optional: budget packing is order-sensitive, and a list that
+    # ran out before the openers left a disk case unable to open its own
+    # evidence. The parsers keep their class position, so a reader of
+    # tabular evidence the case holds lists ahead of them.
     if "disk" in present:
-        openers = [ns for ns in ("img", "tsk", "ewf", "ez") if ns in ordered]
+        openers = [ns for ns in ("img", "tsk", "ewf") if ns in ordered]
         rest = [n for n in ordered if n not in openers]
         lead = [n for n in rest if n in ("reason", "dair")]
         ordered = lead + openers + [n for n in rest if n not in lead]

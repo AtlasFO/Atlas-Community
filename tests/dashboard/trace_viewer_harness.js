@@ -18,7 +18,7 @@ const SINK_ONLY = mode === '--sink-only';
 const html = fs.readFileSync(htmlPath, 'utf8');
 const begin = html.indexOf('<script>', html.indexOf('assets/timeview.js'));
 let src = html.slice(begin + '<script>'.length, html.indexOf('</script>', begin))
-  + '\n;globalThis.__page = { load, renderChart, markClicked, State };';
+  + '\n;globalThis.__page = { load, renderChart, markClicked, refreshCaseTokens, State };';
 if (SINK_ONLY) { assert.ok(src.includes('.map(normalizeEntry)')); src = src.replace('.map(normalizeEntry)', ''); }
 const filters = [...html.matchAll(/class="type-filter" value="([a-z_]+)"( checked)?/g)]
   .map(m => ({ value: m[1], checked: !!m[2] }));
@@ -115,7 +115,9 @@ function checkSelector(sel) {
   if (/["\\\n]/.test(sel.replace(attr, '[]'))) throw new SyntaxError(`'${sel}' is not a valid selector`);
 }
 
-async function runPage(trace) {
+// `tokens` answers /api/tokens (it may throw); without it the API answers a
+// zero with no ledger key and no run. `after(page)` runs once the page loaded.
+async function runPage(trace, { tokens, after } = {}) {
   const writes = [], errors = [];
   const registry = {};
   class El {
@@ -171,7 +173,8 @@ async function runPage(trace) {
   globalThis.CSS = { escape: cssEscape };
   globalThis.TimeView = TimeView;
   globalThis.AtlasShell = {
-    fetchJson: async (url) => (/_trace\.json$/.test(url) ? JSON.parse(JSON.stringify(trace)) : { total_tokens: 0 }),
+    fetchJson: async (url) => (/_trace\.json$/.test(url) ? JSON.parse(JSON.stringify(trace))
+      : tokens ? tokens(url) : { total_tokens: 0 }),
     isTransient: () => false, activeCase: () => 'case-a', esc: (s) => String(s ?? ''),
     cases: () => [{ case_dir: 'case-a', traces: [{ path: '/case-a/analysis/CASE-A_trace.json', name: 'CASE-A_trace.json' }] }],
     poll: () => () => {}, init: (opts) => opts.onCase('case-a'),
@@ -196,8 +199,61 @@ async function runPage(trace) {
   }
   step('fold', () => { const f = el('#fold-batches'); f.checked = true; f.dispatchEvent({ type: 'change', target: f }); });
   step('chart', () => page.renderChart());
+  if (after) { try { await after(page); } catch (e) { errors.push(`after: ${e.message}`); } }
+  const metric = el('#metric-tokens');
   return { writes, errors, rows: (list.match(/<div class="entry[ "]/g) || []).length,
-           entries: page.State.entries };
+           entries: page.State.entries,
+           tokens: { value: metric.textContent, title: String(metric.title || ''),
+                     sub: el('#metric-tokens-sub').textContent } };
+}
+
+// The Tokens figure: the usage ledger's answer is shown, a zero included; the
+// loaded trace's sum (15 in the golden trace) only while the ledger has not
+// answered, labelled as the trace's sum.
+async function tokenMetric() {
+  const RUN = '20310304T100000Z';
+  const shown = async (answer, after) => {
+    const r = await runPage(golden(), { tokens: answer, after });
+    assert.deepStrictEqual(r.errors, [], 'the token metric throws nothing');
+    return r.tokens;
+  };
+  // A failed poll after an answer keeps that folder's last answer, marked;
+  // another folder with no answer of its own gets the trace sum.
+  const answered = { ledger: true, total_tokens: 9000, run: { run_id: RUN, total_tokens: 1500 } };
+  for (const [label, failure] of [['the fetch throws', () => { throw new Error('down'); }],
+                                  ['the ledger is unreadable', () => ({ ledger: false, run: {} })]]) {
+    let answer = () => answered;
+    let s = await shown((url) => answer(url), async (page) => { answer = failure; await page.refreshCaseTokens(); });
+    assert.strictEqual(s.value, '1.5k', `${label}: the last ledger answer stays`);
+    assert.ok(s.sub === 'last ledger answer, not updating' && s.title.includes('Last answer of the usage ledger'),
+              `${label}: ${s.sub} / ${s.title}`);
+    answer = () => answered;
+    s = await shown((url) => answer(url), async (page) => {
+      answer = failure;
+      globalThis.location.search = '?trace=/case-b/analysis/CASE-B_trace.json';
+      await page.refreshCaseTokens();
+    });
+    assert.ok(s.value === '15' && s.sub === 'trace sum, not the ledger', `${label}, other folder: ${s.value} ${s.sub}`);
+  }
+  let t = await shown(() => ({ ledger: true, total_tokens: 0, run: { run_id: RUN, total_tokens: 0 } }));
+  assert.strictEqual(t.value, '0', 'a zero the ledger answered reads 0 and beats the trace sum');
+  assert.ok(t.title.includes(`run ${RUN}`), t.title);
+  for (const [label, answer] of [['the fetch throws', () => { throw new Error('down'); }],
+                                 ['the ledger is unreadable', () => ({ ledger: false, total_tokens: 0, run: {} })]]) {
+    t = await shown(answer);
+    assert.strictEqual(t.value, '15', `${label}: the trace sum is the placeholder`);
+    assert.ok(t.sub.includes('trace sum') && t.title.startsWith('Sum of the loaded trace'), `${label}: ${t.sub} / ${t.title}`);
+  }
+  t = await shown(() => ({ ledger: true, input_tokens: 1500000, output_tokens: 500000, total_tokens: 2000000,
+                           run: { run_id: RUN, input_tokens: 1200, output_tokens: 300, total_tokens: 1500 } }));
+  assert.strictEqual(t.value, '1.5k', 'the value is the run');
+  assert.strictEqual(t.sub, 'all commands in this folder: 2M', 'the sub-line is the folder');
+  assert.ok(t.title.includes(`run ${RUN}`) && t.title.includes('All commands recorded in this folder'), t.title);
+  t = await shown(() => ({ ledger: true, total_tokens: 5000, run: {} }));
+  assert.strictEqual(t.value, '—', 'no run id: no run yet, never the folder total');
+  assert.ok(t.title.startsWith('No run yet') && t.sub === 'all commands in this folder: 5k', `${t.sub} / ${t.title}`);
+  t = await shown(() => ({ total_tokens: 0 }));        // no ledger key: a ledger answer, no run
+  assert.ok(t.value === '—' && t.title.startsWith('No run yet') && t.sub.endsWith(': 0'), `${t.value} ${t.sub}`);
 }
 
 // ── what the page may write ──────────────────────────────────────────────────
@@ -274,6 +330,7 @@ async function main() {
   }
   await check('string ids', stringIds);
   if (SINK_ONLY) { console.log('trace viewer harness: ok (sink only)'); return; }
+  await tokenMetric();
   // Every field of every entry holding another JSON type.
   for (const [kind, value] of [['object', { a: 1 }], ['array', [1, 'b']], ['number', 7], ['null', null],
                                ['bool', true], ['toString', { toString: 1, valueOf: 1 }]]) {

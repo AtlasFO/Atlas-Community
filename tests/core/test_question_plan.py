@@ -94,7 +94,8 @@ def test_the_plan_reply_is_validated_and_a_case_file_preferred(case):
     # each refused read keeps why: the run's record says what was wrong with it
     assert [(x["host"], x["tool"]) for x in r["refused"]] == [
         ("CORP-NOPE", "ez.pecmd"), ("CORP-WS04", "table.table_grep"), ("CORP-WS04", "nope.tool")]
-    assert "CORP-NOPE is not a host of this case" in r["refused"][0]["why"]
+    # The refusal names the case's hosts: the planner corrects instead of guessing.
+    assert r["refused"][0]["why"] == "host CORP-NOPE is not a host of this case; its hosts: CORP-WS04, CORP-SRV02"
     assert r["refused"][1]["why"] == "a search needs a pattern"
     pre, grep = r["items"]
     assert pre["target"]["path"] == "evidence/corp-ws04.raw" and pre["target"]["inner_path"] == "C/Windows/Prefetch"
@@ -205,7 +206,10 @@ def test_the_directors_entries_parse_without_artefact_names(case):
     assert [o["status"] for o in out] == ["due"]
     assert out[0]["target"] == {"host": "CORP-WS04", "inner_path": "C/Windows/Prefetch",
                                 "path": "evidence/corp-ws04.raw"}
-    assert refused == [f"vol.pslist: {W.NOT_TRACKED}", f"ez.pecmd: {W.NOT_TRACKED}"]
+    # A path on no host of a two-image case is refused naming the images.
+    assert refused[0] == f"vol.pslist: {W.NOT_TRACKED}"
+    assert refused[1].startswith("ez.pecmd: 'C/Windows/Prefetch' names no image of the case (images: ")
+    assert "evidence/corp-ws04.raw" in refused[1] and "evidence/corp-srv02.raw" in refused[1]
     assert "not tracked as work" in W.NOT_TRACKED
 
 
@@ -239,11 +243,11 @@ def test_a_host_label_in_a_handle_never_becomes_the_items_path(case, monkeypatch
     assert o["target"] == {"host": "CORP-WS04", "path": "evidence/corp-ws04.raw",
                            "inner_path": "C/Windows/System32/winevt/Logs/Security.evtx"}
     # A label that is no host of the case and no image leaves a path inside
-    # nothing: no item, the entry reported as not tracked.
+    # nothing: no item, the entry reported with the images it could name.
     data = {"priority_tools": ["ez.evtxecmd CORP-NONE::C/Windows/System32/winevt/Logs/Security.evtx"]}
     refused: list[str] = []
     assert W.parse_director_entries(data, str(root), refused) == []
-    assert refused == [f"ez.evtxecmd: {W.NOT_TRACKED}"]
+    assert len(refused) == 1 and refused[0].startswith("ez.evtxecmd: ") and "names no image of the case" in refused[0]
 
 
 def test_a_director_entry_matching_a_proposal_adopts_it(case):
@@ -265,11 +269,12 @@ def test_the_order_block_reaches_the_director_and_its_digest(case):
         log.add_work_item("series", [], "", None, "3 of 40 logs read", status="proposed")
         block = D._gaps_block()
         after = D._gaps_digest()["work_items"]
-    assert "WORK ORDER (due" in block and "PROPOSED" in block and "series: 3 of 40 logs read" in block
+    # A series with no folder on record names no target (a promote by id is refused).
+    assert "WORK ORDER (due" in block and "PROPOSED" in block and "series (no target): 3 of 40 logs read" in block
     assert before != after
 
 
-def test_tools_writing_the_runs_own_output_are_never_readers():
+def test_tools_writing_the_runs_own_output_are_never_readers(monkeypatch):
     """The run's own outputs (report writers, the case document, the
     indicator and ATT&CK exports, the trace export) are never readers; the
     evidence format converters read evidence and are."""
@@ -277,6 +282,7 @@ def test_tools_writing_the_runs_own_output_are_never_readers():
               "export.export_iocs", "export_export_navigator", "accuracy_accuracy_export_report",
               "misc_export_execution_log"):
         assert not W.is_reading_tool(t), t
+    monkeypatch.setattr("tools.tool_capabilities._not_installed", lambda: set())   # availability is not this test's subject
     readers = {t for t, _w in Q.reading_tools()}
     assert not {"misc.write_final_report", "misc.write_projected_final_report"} & readers
     for t in ("ese.esedb_export", "evt.evt_export", "misc.pff_export", "plaso.export_csv"):
@@ -289,6 +295,58 @@ def test_tools_writing_the_runs_own_output_are_never_readers():
     # own-output rule leaves it alone either way.
     assert not W._OWN_OUTPUT_RE.search(W.listed("img.vmdk_export_raw"))
     assert W.is_reading_tool("ez.evtxecmd")
+
+
+def test_a_value_lookup_is_no_reader_and_its_planned_read_names_the_call(case, monkeypatch):
+    """A look-up of a value (an enrichment service, the threat-context
+    sweep) reads no file of the case,
+    so it is no reading tool and a read by it is refused, also on a host
+    with no listing indexed (where an inner path stands unchecked); the
+    refusal gives the call with the value and the director's channel."""
+    root, _log = case
+    monkeypatch.setattr("tools.tool_capabilities._not_installed", lambda: set())
+    for t in ("enrich.whois_lookup", "enrich_enrich_oui_lookup", "enrich.vt_lookup_domain", "search.intel_sweep"):
+        assert W.is_value_lookup(t) and not W.is_reading_tool(t), t
+    assert not W.is_value_lookup("ez.recmd_hive") and W.is_reading_tool("ez.recmd_hive")
+    names = {t for t, _w in Q.reading_tools()}
+    assert names and not any(W.is_value_lookup(t) for t in names)
+    for tool, value, call in (("enrich.whois_lookup", "update-cdn.example.com",
+                               'enrich.whois_lookup(domain="update-cdn.example.com")'),
+                              ("enrich.oui_lookup", "00:00:5E:00:53:01",
+                               'enrich.oui_lookup(mac_or_oui="00:00:5E:00:53:01")')):
+        reads, why = Q.check_reads(str(root), {"host": "CORP-WS04", "source": value, "tool": tool}, names)
+        assert reads == [], reads
+        assert "reads no file of the case" in why and call in why and "directives.priority_tools" in why, why
+    # A file path as the source is refused alike: the tool, not the target, decides.
+    reads, why = Q.check_reads(str(root), {"host": "CORP-WS04", "source": "Users/jane.doe/NTUSER.DAT",
+                                           "tool": "enrich.whois_lookup"}, names)
+    assert reads == [] and "looks up a value" in why
+    # The plan check reads the registered schema (a four-field registry entry).
+    assert "domain" in (Q._input_schema("enrich.whois_lookup") or {}).get("properties", {})
+
+
+def test_a_tool_with_no_input_a_target_reaches_is_not_offered_and_is_told_why(case, monkeypatch):
+    """A tool with no string parameter can never close an item, so the
+    planner is not offered it; a plan that names one, or a look-up that
+    takes no value, is told it takes no input; a look-up the availability
+    marks name is told it is unavailable, never sent to priority_tools."""
+    root, _log = case
+    monkeypatch.setattr("tools.tool_capabilities._not_installed", lambda: set())
+    names = {t for t, _w in Q.reading_tools()}
+    no_input = ("crypto.algorithms_supported", "steg.steg_status", "live.live_hosts", "attribution.attribute_actors")
+    assert names and not names & set(no_input), names & set(no_input)
+    for tool in (*no_input, "enrich.enrichment_status"):
+        reads, why = Q.check_reads(str(root), {"host": "CORP-WS04", "source": "Users/jane.doe/NTUSER.DAT",
+                                               "tool": tool}, names)
+        assert reads == [] and "takes no input that can name a file" in why, (tool, why)
+    _r, why = Q.check_reads(str(root), {"host": "CORP-WS04", "source": "intel-0003", "tool": "search.intel_sweep"},
+                            names)
+    assert "looks up a value" in why and "outside source" not in why, why
+    monkeypatch.setattr("tools.tool_capabilities.unavailable_tools",
+                        lambda: {"enrich.whois_lookup": "its service key is not set"})
+    _r, why = Q.check_reads(str(root), {"host": "CORP-WS04", "source": "update-cdn.example.com",
+                                        "tool": "enrich.whois_lookup"}, names)
+    assert "unavailable in this run (its service key is not set)" in why and "priority_tools" not in why, why
 
 
 def _mount_plan(root, images):
@@ -411,3 +469,198 @@ def test_a_planned_reads_tool_needs_a_string_parameter(case, monkeypatch, params
 def test_a_tool_the_registry_does_not_know_is_not_refused_for_its_schema():
     assert W.takes_target(None) is True
     assert W.takes_target({"properties": {"files": {"type": "array", "items": {"type": "string"}}}}) is True
+
+
+def test_a_planned_read_naming_the_image_after_its_path_is_that_image_and_volume(case):
+    """A planned source that holds a case image beside a path in it, in the
+    form a planner rewrites a handle into ("<path> (<image>@<offset>)"), is
+    that image, its volume and the path; the host is named by the image's
+    file name as well as by its label."""
+    root, _log = case
+    src = "Users/jane.doe/AppData/Roaming/Microsoft/Windows/Recent (evidence/corp-ws04.raw@2048)"
+    reads, why = Q.check_reads(str(root), {"host": "corp-ws04.raw", "source": src, "tool": "ez.lecmd",
+                                            "pattern": "*.lnk"}, {"ez.lecmd"})
+    assert reads, why
+    t = reads[0]["target"]
+    assert t["host"] == "CORP-WS04" and t["path"] == "evidence/corp-ws04.raw"
+    assert t["inner_path"] == "Users/jane.doe/AppData/Roaming/Microsoft/Windows/Recent"
+    assert t["handle"] == "evidence/corp-ws04.raw@2048::Users/jane.doe/AppData/Roaming/Microsoft/Windows/Recent"
+
+
+def test_a_one_host_case_takes_its_host_for_a_hostless_read_and_entry(tmp_path, monkeypatch):
+    """With one host, a planned read or a director entry that names none is
+    that host's (the evidence folders give it when the brief names none)."""
+    root = tmp_path / "CASE-B"
+    for sub in ("analysis", "evidence/CORP-WS05", ".atlas"):
+        (root / sub).mkdir(parents=True)
+    (root / "CASE.md").write_text("# Case: CASE-B\n\n**Case ID:** CASE-B\n", encoding="utf-8")
+    (root / "evidence" / "CORP-WS05" / "corp-ws05.raw").write_bytes(b"\0")
+    from core.coverage_ledger import build_coverage_ledger
+    from core.evidence_links import sync_evidence_links
+    sync_evidence_links(root, persist=True)
+    build_coverage_ledger(root)
+    log = ExecutionLog()
+    log.configure("CASE-B", str(root / "analysis" / "CASE-B_trace.json"), save_session=False)
+    monkeypatch.setattr("core.execution_log.log", log)
+    v = Q.validate_read(str(root), {"host": "", "source": "C/Users/jane.doe/NTUSER.DAT", "tool": "ez.pecmd"},
+                        {"ez.pecmd"})
+    assert v and v["target"]["host"] == "CORP-WS05" and v["target"]["path"] == "evidence/CORP-WS05/corp-ws05.raw"
+    (o,) = W.parse_director_entries({"priority_tools": ["ez.pecmd C/Windows/Prefetch"]}, str(root))
+    assert o["status"] == "due" and o["target"]["host"] == "CORP-WS05"
+    assert o["target"]["path"] == "evidence/CORP-WS05/corp-ws05.raw" and o["target"]["inner_path"] == "C/Windows/Prefetch"
+
+
+_VMDK_DESCRIPTOR = b"# Disk DescriptorFile\nversion=1\ncreateType=\"monolithicFlat\"\n"
+
+
+def _image_case(root, monkeypatch, files, links, plan):
+    """A case of invented images under ``root`` (its name is the case id).
+    ``files``: case paths, or (path, bytes); a .vmdk that is no -flat extent
+    gets a descriptor head, any other file zero bytes. ``links``: (label,
+    path) entries, None for no links file. ``plan``: (path, extra plan
+    fields) per listed disk image, "build" for build_mount_plan over the
+    files, None for no access plan."""
+    for sub in ("analysis", "evidence", ".atlas"):
+        (root / sub).mkdir(parents=True)
+    (root / "CASE.md").write_text(f"# Case: {root.name}\n\n## Context\nsynthetic\n", encoding="utf-8")
+    for f in files:
+        rel, data = f if isinstance(f, tuple) else (f, None)
+        if data is None:
+            data = _VMDK_DESCRIPTOR if rel.endswith(".vmdk") and "-flat" not in rel else b"\0" * 512
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(data)
+    if links is not None:
+        (root / ".atlas" / "evidence_links.json").write_text(json.dumps({"entries": [
+            {"label": h, "path": p} for h, p in links]}), encoding="utf-8")
+    if plan == "build":
+        from core.mount_plan import build_mount_plan
+        build_mount_plan(root, auto_mount=False)
+    elif plan is not None:
+        (root / ".atlas" / "mount_plan.json").write_text(json.dumps({"images": [
+            {"path": str(root / rel), "media_role": "disk", "image_type": "raw_or_container", **extra}
+            for rel, extra in plan]}), encoding="utf-8")
+    from core.coverage_ledger import build_coverage_ledger
+    build_coverage_ledger(root)
+    log = ExecutionLog()
+    log.configure(root.name, str(root / "analysis" / f"{root.name}_trace.json"), save_session=False)
+    monkeypatch.setattr("core.execution_log.log", log)
+    return root
+
+
+def _bare_read(root, host):
+    return Q.check_read(str(root), {"host": host, "source": "Windows/Prefetch", "tool": "ez.pecmd"}, {"ez.pecmd"})
+
+
+def _runs(root, path):
+    """Whether the handle the target becomes (work_order._item_handle's
+    form) names an image of the case, resolve's first step."""
+    from core import contents_index as ci
+    return ci.names_case_image(str(root), f"{path}::Windows/Prefetch")
+
+
+def test_a_multi_file_image_is_targeted_by_the_file_the_index_lists(tmp_path, monkeypatch):
+    """A bare inner path targets the file an image handle resolves to (the
+    access plan's listed image): a part the plan reads through its head and
+    an earlier state read through its top are no second image of the host,
+    so the read stands on the head or the top instead of being refused as
+    naming two images."""
+    head, part = "evidence/ws04/img-0001.vmdk", "evidence/ws04/img-0001-flat.vmdk"
+    plan = [(head, {"action": "plan_only"}), (part, {"action": "skip", "reason": "part of " + head}),
+            ("evidence/srv02/img-0002.raw", {"action": "plan_only"})]
+    root = _image_case(tmp_path / "CASE-B", monkeypatch, [p for p, _e in plan],
+                       [("CORP-WS04", "evidence/ws04"), ("CORP-SRV02", "evidence/srv02")], plan)
+    assert sorted(W._disk_images_of(str(root))) == ["evidence/srv02/img-0002.raw", head]
+    assert W._host_image(str(root), "CORP-WS04") == head
+    v, why = _bare_read(root, "CORP-WS04")
+    assert v, why
+    assert v["target"]["path"] == head and v["target"]["inner_path"] == "Windows/Prefetch" and _runs(root, head)
+    (o,) = W.parse_director_entries({"priority_tools": ["ez.pecmd CORP-WS04 Windows/Prefetch"]}, str(root))
+    assert o["status"] == "due" and o["target"]["path"] == head
+    # One image in two files, no labels: the case's one image is the head.
+    head = "evidence/img-0001.vmdk"
+    plan = [(head, {"action": "plan_only"}),
+            ("evidence/img-0001-flat.vmdk", {"action": "skip", "reason": "part of " + head})]
+    root = _image_case(tmp_path / "CASE-C", monkeypatch, [p for p, _e in plan], None, plan)
+    assert Q._single_image(str(root)) == head
+    v, why = _bare_read(root, "")
+    assert v, why
+    assert v["target"]["path"] == head and _runs(root, head)
+    # A snapshot chain in one folder: the top, never the base.
+    top, base = "evidence/ws04/img-0001-000001.vmdk", "evidence/ws04/img-0001.vmdk"
+    plan = [(top, {"action": "plan_only"}), (base, {"action": "plan_only", "earlier_state_of": top})]
+    root = _image_case(tmp_path / "CASE-D", monkeypatch, [p for p, _e in plan], [("CORP-WS04", "evidence/ws04")],
+                       plan)
+    assert W._host_image(str(root), "CORP-WS04") == top
+    v, why = _bare_read(root, "CORP-WS04")
+    assert v, why
+    assert v["target"]["path"] == top and _runs(root, top)
+
+
+def test_a_bare_path_never_targets_an_image_the_index_does_not_list(tmp_path, monkeypatch):
+    """A host whose link names a part the plan reads through its head: no
+    read can run on the part (its handle resolves to no image), so the plan
+    read, the director entry and the promote door refuse instead of making
+    an item that never closes, and the director's image list names the
+    head, not the part. The other host's read stands."""
+    head, part, other = "evidence/img-0001.vmdk", "evidence/img-0001-flat.vmdk", "evidence/img-0002.raw"
+    plan = [(head, {"action": "plan_only"}), (part, {"action": "skip", "reason": "part of " + head}),
+            (other, {"action": "plan_only"})]
+    root = _image_case(tmp_path / "CASE-B", monkeypatch, [p for p, _e in plan],
+                       [("CORP-WS04", part), ("CORP-SRV02", other)], plan)
+    assert not _runs(root, part)
+    assert W._host_image(str(root), "CORP-WS04") == ""
+    v, why = _bare_read(root, "CORP-WS04")
+    assert not v and "no image of CORP-WS04 holds it" in why
+    refused: list[str] = []
+    assert W.parse_director_entries({"priority_tools": ["ez.pecmd CORP-WS04 Windows/Prefetch"]}, str(root),
+                                    refused) == []
+    (text,) = refused
+    assert head in text and other in text and part not in text
+    target, refusal, _note = W._resolve_promote(str(root), {"target": {}},
+                                                {"host": "CORP-WS04", "inner_path": "Windows/Prefetch"})
+    assert target is None and refusal == W.PROMOTE_NO_TARGET
+    v, why = _bare_read(root, "CORP-SRV02")
+    assert v, why
+    assert v["target"]["path"] == other
+
+
+def test_the_ledger_image_stands_without_a_plan_and_an_export_is_no_second_image(tmp_path, monkeypatch):
+    """No access plan: the ledger's intake images are the candidates as
+    they are. A plan that also lists the image's raw export: the export is
+    no intake unit, so the host still has one image, the intake file."""
+    root = _image_case(tmp_path / "CASE-B", monkeypatch, ["evidence/corp-ws04.raw", "evidence/corp-srv02.raw"],
+                       [("CORP-WS04", "evidence/corp-ws04.raw"), ("CORP-SRV02", "evidence/corp-srv02.raw")], None)
+    assert sorted(W._disk_images_of(str(root))) == ["evidence/corp-srv02.raw", "evidence/corp-ws04.raw"]
+    assert W._host_image(str(root), "CORP-WS04") == "evidence/corp-ws04.raw"
+    v, why = _bare_read(root, "CORP-WS04")
+    assert v and v["target"]["path"] == "evidence/corp-ws04.raw", why
+    image, export = "evidence/corp-ws04.vmdk", "analysis/exports/corp-ws04.raw"
+    plan = [(image, {"action": "plan_only"}), (export, {"action": "plan_only", "origin": "export_raw", "source": image})]
+    root = _image_case(tmp_path / "CASE-C", monkeypatch, [image, export], [("CORP-WS04", image)], plan)
+    assert W._disk_images_of(str(root)) == [image]
+    assert W._host_image(str(root), "CORP-WS04") == image
+    v, why = _bare_read(root, "CORP-WS04")
+    assert v and v["target"]["path"] == image, why
+
+
+def test_a_memory_dump_with_a_disk_suffix_is_no_second_image_of_its_host(tmp_path, monkeypatch):
+    """A headered memory dump named like a disk (.raw) beside the host's disk
+    image: the ledger holds both as intake units, the access plan built over
+    the files lists the disk only, so the host's bare read targets the disk
+    instead of being refused as naming two images; with no links the case's
+    one image is the disk."""
+    disk, mem = "evidence/ws04/disk.E01", "evidence/ws04/mem.raw"
+    files = [(disk, b"EVF\x09\x0d\x0a\xff\x00" + b"\0" * 504), (mem, b"EMiL" + b"\0" * 4092)]
+    root = _image_case(tmp_path / "CASE-B", monkeypatch, files, [("CORP-WS04", "evidence/ws04")], "build")
+    from core.coverage_ledger import load_ledger
+    from core.mount_plan import load_mount_plan
+    assert sorted(str(u["path"]) for u in load_ledger(root)["units"].values()) == [disk, mem]
+    assert [str(i["path"]).rsplit("/evidence/", 1)[-1] for i in load_mount_plan(root)["images"]] == ["ws04/disk.E01"]
+    assert W._disk_images_of(str(root)) == [disk]
+    assert W._host_image(str(root), "CORP-WS04") == disk
+    v, why = _bare_read(root, "CORP-WS04")
+    assert v and v["target"]["path"] == disk, why
+    root = _image_case(tmp_path / "CASE-C", monkeypatch, files, None, "build")
+    assert Q._single_image(str(root)) == disk
+    v, why = _bare_read(root, "")
+    assert v and v["target"]["path"] == disk, why

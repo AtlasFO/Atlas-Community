@@ -40,9 +40,29 @@ class TestVtLookupHash:
         monkeypatch.setenv("VIRUSTOTAL_API_KEY", "testkey")
         with patch(HTTP_PATCH, return_value=_resp(404, {})):
             from tools.enrichment import vt_lookup_hash
-            r = vt_lookup_hash("clean_hash")
+            r = vt_lookup_hash("ab" * 32)
         assert r["success"] is True
         assert r["found"] is False
+
+    @pytest.mark.parametrize("value", ["/case/export/svc_update.exe", "svc_update.exe", "ab" * 31, "sha256:" + "ab" * 32])
+    def test_a_value_that_is_no_digest_is_refused_before_any_request(self, monkeypatch, value):
+        """A path or a name sent as the hash would come back as "not found",
+        an answer about a file the service was never asked about."""
+        monkeypatch.setenv("VIRUSTOTAL_API_KEY", "testkey")
+        with patch(HTTP_PATCH, side_effect=AssertionError("no request")) as sent:
+            from tools.enrichment import vt_lookup_hash
+            r = vt_lookup_hash(value)
+        assert r["success"] is False and "found" not in r and not sent.called
+        assert "not an MD5, SHA-1 or SHA-256" in r["error"] and "hash.hash_file" in r["error"]
+
+    @pytest.mark.parametrize("value", ["ab" * 16, "AB" * 20, " " + "ab" * 32 + "\n"])
+    def test_each_digest_length_is_looked_up(self, monkeypatch, value):
+        monkeypatch.setenv("VIRUSTOTAL_API_KEY", "testkey")
+        with patch(HTTP_PATCH, return_value=_resp(404, {})) as sent:
+            from tools.enrichment import vt_lookup_hash
+            r = vt_lookup_hash(value)
+        assert r == {"success": True, "found": False, "hash": value.strip(), "message": "Not found in VirusTotal."}
+        assert sent.call_args.args[1].endswith("/files/" + value.strip())
 
 
 class TestOtxLookup:
@@ -94,6 +114,18 @@ class TestEnrichmentStatus:
         s = enrichment_status()
         for key in ("otx", "urlscan", "misp", "whois"):
             assert key in s
+
+    def test_machinae_counts_only_when_it_starts(self):
+        """A machinae that resolves and dies on an import is not available."""
+        import tools.enrichment as enrichment
+        with patch.object(enrichment.shutil, "which", return_value="/usr/local/bin/machinae"):
+            assert enrichment.enrichment_status()["machinae"] is True
+            with patch("core.paths.program_fault",
+                       return_value="its Python module demo_absent_module is not installed") as fault:
+                assert enrichment.enrichment_status()["machinae"] is False
+            fault.assert_called_once_with("/usr/local/bin/machinae")
+        with patch.object(enrichment.shutil, "which", return_value=None):
+            assert enrichment.enrichment_status()["machinae"] is False
 
 
 class TestVtLookupIp:
@@ -308,7 +340,7 @@ class TestHttpErrorsAreNotCleanVerdicts:
         monkeypatch.setenv("VIRUSTOTAL_API_KEY", "k")
         with patch(HTTP_PATCH, return_value=_resp(404, {})):
             from tools.enrichment import vt_lookup_hash
-            r = vt_lookup_hash("unknown")
+            r = vt_lookup_hash("cd" * 32)
         assert r["success"] is True and r["found"] is False
 
 
@@ -353,3 +385,58 @@ class TestKeysReadAtCallTime:
         monkeypatch.setenv("VIRUSTOTAL_API_KEY", "   ")
         from tools.enrichment import enrichment_status
         assert enrichment_status()["virustotal"] is False
+
+
+def _no_keys(monkeypatch):
+    from tools.enrichment import KEY_VARS
+    for names in KEY_VARS.values():
+        for var in names:
+            monkeypatch.delenv(var, raising=False)
+
+
+def test_the_availability_marks_name_exactly_the_lookups_that_need_a_key(monkeypatch):
+    """Drift pin: with every key unset each marked look-up answers "not
+    configured" before any request, and an unmarked one reads no key."""
+    import inspect
+    from tools import enrichment as en
+    from tools.tool_capabilities import AVAILABILITY_PROBES, _manifest_names
+    _no_keys(monkeypatch)
+
+    def no_network(*_a, **_k):
+        raise AssertionError("a look-up without its key sent a request")
+    monkeypatch.setattr(en, "_request_json", no_network)
+    marked = {t for t, spec in AVAILABILITY_PROBES.items() if spec[0] == "tools.enrichment"}
+    enrich = {t for t in _manifest_names() if t.startswith("enrich.")}
+    assert len(marked) == 11 and marked <= enrich
+    for tool in sorted(enrich):
+        fn = getattr(en, tool.split(".", 1)[1])
+        if tool in marked:
+            params = inspect.signature(fn).parameters
+            r = fn(**{n: "203.0.113.9" for n, p in params.items() if p.default is inspect.Parameter.empty})
+            assert r["success"] is False and "not configured" in r["error"], tool
+        else:
+            source = inspect.getsource(fn)
+            assert "_env(" not in source and "configured(" not in source, tool
+
+
+def test_the_key_table_is_the_settings_table():
+    from dashboard.config_osint import FIELDS
+    from tools.enrichment import KEY_VARS
+    assert {f["id"] for f in FIELDS} == set(KEY_VARS)
+    assert ({f["key_var"] for f in FIELDS} | {f["url_var"] for f in FIELDS if "url_var" in f}
+            == {var for names in KEY_VARS.values() for var in names})
+
+
+def test_a_blank_key_counts_as_unset_everywhere(monkeypatch):
+    from dashboard.config_osint import status
+    from tools.enrichment import configured, enrichment_status
+    _no_keys(monkeypatch)
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "   ")
+    assert configured("virustotal") == "" and enrichment_status()["virustotal"] is False
+    assert next(f for f in status()["fields"] if f["id"] == "virustotal")["key_set"] is False
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "test-key")
+    assert configured("virustotal") == "VIRUSTOTAL_API_KEY" and enrichment_status()["virustotal"] is True
+    monkeypatch.setenv("MISP_URL", "https://misp.example.com")
+    assert configured("misp") == ""          # both variables or none
+    monkeypatch.setenv("MISP_API_KEY", "test-key")
+    assert configured("misp") == "MISP_URL, MISP_API_KEY"

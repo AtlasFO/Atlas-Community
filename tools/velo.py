@@ -31,12 +31,12 @@ import subprocess
 import time
 from typing import Any, Optional
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import output_safe
 from core.paths import DEFAULT_TIMEOUT, OUTPUT_CAP, MAX_TOOL_OUTPUT_LINES
 
-mcp = FastMCP("velo")
+mcp = ToolServer("velo")
 
 DEFAULT_VELO_BIN = "velociraptor"
 DEFAULT_API_CONFIG = os.path.expanduser(

@@ -11,13 +11,13 @@ import json
 import shutil
 from typing import Optional
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from tools import media_types as MT
 from core import run, output_safe
 from core.paths import assert_output_safe
 
-mcp = FastMCP("bintriage")
+mcp = ToolServer("bintriage")
 
 
 def _missing(binary: str) -> dict:

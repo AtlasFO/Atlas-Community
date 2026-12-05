@@ -13,6 +13,7 @@ without its parent hint, and a VHD qemu sizes by CHS geometry (the cut is
 stated). The teardown leaves no daemon and no mount."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import socket
@@ -170,7 +171,7 @@ def test_views_open_the_containers_and_refuse_the_hostile_ones(case, tmp_path):
                         ("CORP-H4.vmdk", "outside the image's folder"),
                         ("CORP-H6-000001.vmdk", "without a parent qemu can find")):
         assert by[name]["status"] == "access_failed" and words in by[name]["access_error"], (name, by[name])
-    assert by["CORP-H5.dd"].get("container") is None                       # raw by name: never probed
+    assert by["CORP-H5.dd"].get("container") is None                       # raw by name: read as raw, never as qcow2
     assert "169984 bytes" in by["CORP-H7.vhd"]["reason"]
 
     # the readers: the Sleuth Kit through the container's own path, the index through the views
@@ -425,7 +426,167 @@ def test_a_command_naming_only_a_view_covers_its_source_and_lock(case, tmp_path)
     lock = os.path.join(os.path.dirname(view), raw_views.LOCK_NAME)
     cmd = ["fls", "-o", "2048", view]
     before = evidence_guard.snapshot_evidence_refs(cmd)
-    assert view not in before and os.path.realpath(top) in before and lock in before, sorted(before)
+    assert evidence_guard._is_view(before[view]), sorted(before)      # the daemon's marker, not the view's stat
+    assert os.path.realpath(top) in before and lock in before, sorted(before)
     assert evidence_guard.evidence_changes(before, cmd) == []
     os.utime(top, ns=(1, 2))
     assert evidence_guard.evidence_changes(before, cmd) == [{"path": os.path.realpath(top), "change": "modified"}]
+
+
+# ── an NTFS boot sector without its end marker: the repaired view ─────────
+
+def _stub_ntfs_disk(path: Path) -> tuple[int, int]:
+    """16 MiB: an MBR naming one NTFS partition at sector 2048 that holds
+    invented files; then the jump (bytes 0-2) and the end marker (bytes
+    510-511) of its primary and its backup boot sector zeroed, the way a
+    collection writes a volume it never meant to boot. Returns the start
+    sector and the backup boot sector."""
+    vol = path.parent / "vol.img"
+    src = path.parent / "src"
+    src.mkdir()
+    (src / "budget-2031.txt").write_text("invented 2031\n")
+    _sh("truncate", "-s", "15M", str(vol))
+    _sh("mkntfs", "-F", "-Q", "-L", "INVENTED", str(vol))
+    _sh("ntfscp", "-f", str(vol), str(src / "budget-2031.txt"), "/budget-2031.txt")
+    _sh("truncate", "-s", "16M", str(path))
+    subprocess.run(["sfdisk", "-q", str(path)], input=b"label: dos\nstart=2048, type=7\n", check=True,
+                   capture_output=True, timeout=60)
+    with open(path, "r+b") as disk, open(vol, "rb") as v:
+        disk.seek(2048 * 512)
+        shutil.copyfileobj(v, disk)
+        disk.seek(2048 * 512 + 40)
+        total = struct.unpack("<Q", disk.read(8))[0]          # sectors in the volume less one
+        backup = 2048 + total
+        for sector in (2048, backup):
+            disk.seek(sector * 512)
+            boot = bytearray(disk.read(512))
+            assert boot[3:11] == b"NTFS    " and boot[510:512] == b"\x55\xaa"
+            boot[0:3] = b"\0\0\0"
+            boot[510:512] = b"\0\0"
+            disk.seek(sector * 512)
+            disk.write(boot)
+    vol.unlink()
+    shutil.rmtree(src)
+    return 2048, backup
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _fsstat(image: str, start: int) -> subprocess.CompletedProcess:
+    return subprocess.run(["fsstat", "-o", str(start), image], capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.skipif(shutil.which("mkntfs") is None or shutil.which("ntfscp") is None,
+                    reason="needs mkntfs and ntfscp (ntfs-3g) to build an NTFS volume without root")
+def test_a_volume_without_its_boot_marker_is_read_through_a_repaired_view(case, tmp_path):
+    from core import contents_index, raw_views
+    from core.mount_plan import build_mount_plan, ensure_raw_views, load_mount_plan, raw_device_for
+    from tools import sleuthkit
+    ev = case / "evidence"
+    raw = tmp_path / "work" / "disk.raw"
+    raw.parent.mkdir()
+    start, backup = _stub_ntfs_disk(raw)
+    vhdx, dd = ev / "CORP-WS01.vhdx", ev / "CORP-WS02.dd"
+    _sh("qemu-img", "convert", "-f", "raw", "-O", "vhdx", str(raw), str(vhdx))
+    shutil.copyfile(raw, dd)
+    before = {p: _sha256(p) for p in (vhdx, dd)}
+    # The evidence as it is: the Sleuth Kit opens nothing at the volume.
+    assert "Cannot determine file system type" in _fsstat(str(dd), start).stderr
+
+    build_mount_plan(case, persist=True, auto_mount=False)
+    views = ensure_raw_views(case)
+    assert views["evidence/CORP-WS01.vhdx"].endswith("/disk") and views["evidence/CORP-WS02.dd"].endswith("/disk")
+    by = {Path(i["path"]).name: i for i in load_mount_plan(case)["images"]}
+    for name in ("CORP-WS01.vhdx", "CORP-WS02.dd"):
+        c = by[name]["container"]
+        assert c["repair"] == [start * 512] and c["repair_checked"] is True and "repair_error" not in c, c
+        assert (f"its NTFS boot sector at sector {start} lacks the 0x55AA end marker; the view restores "
+                "those two bytes and nothing else") in by[name]["reason"], by[name]["reason"]
+        view = by[name]["mount_result"]["raw_view"]
+        overlay = by[name]["mount_result"]["raw_view_top"]
+        assert overlay == os.path.join(os.path.dirname(view), raw_views.REPAIR_NAME)
+        assert by[name]["mount_result"]["raw_view_source"] == str(ev / name)
+        d = next(d for d in raw_views.daemons() if d["mountpoint"] == raw_views._norm(view))
+        assert d["source"] == overlay and d["files"] == [overlay, str(ev / name)]
+        # Through the view: the volume opens, the files list; the backup
+        # boot sector is left as the evidence has it (no reader reads it).
+        assert "File System Type: NTFS" in _fsstat(view, start).stdout
+        listing = subprocess.run(["fls", "-r", "-o", str(start), view], capture_output=True, text=True, timeout=60)
+        assert "budget-2031.txt" in listing.stdout
+        with open(view, "rb") as f:
+            f.seek(start * 512)
+            boot = f.read(512)
+            f.seek(backup * 512)
+            back = f.read(512)
+        assert boot[510:512] == b"\x55\xaa" and boot[:3] == b"\0\0\0" and back[510:512] == b"\0\0"
+        # The overlay holds the one cluster the two bytes live in, nothing more.
+        extents = json.loads(subprocess.run(["qemu-img", "map", "--output=json", overlay], capture_output=True,
+                                            text=True, check=True, timeout=60).stdout)
+        data = [e for e in extents if e.get("data") and not e.get("zero")]
+        assert len(data) == 1 and data[0]["start"] <= start * 512 + 510 < data[0]["start"] + data[0]["length"]
+        assert data[0]["length"] == 65536
+    # The readers hand the container's own path over: the Sleuth Kit tools and the index.
+    resolved, refusal = sleuthkit._tsk_readable(str(vhdx))
+    assert refusal is None and resolved == by["CORP-WS01.vhdx"]["mount_result"]["raw_view"]
+    out = getattr(sleuthkit.tsk_fsstat, "fn", sleuthkit.tsk_fsstat)(str(dd))
+    assert out["success"] and out["offset_sectors_used"] == start and "hint" not in out
+    built = contents_index.build(case)
+    assert {"evidence/CORP-WS01.vhdx", "evidence/CORP-WS02.dd"} <= set(built["listed"])
+    assert contents_index.find(case, pattern="budget-2031")["total"] >= 2
+    # A second ensure reuses the repaired view: same pid, no new overlay.
+    pids = {n: by[n]["mount_result"]["raw_view_pid"] for n in by}
+    fps = {n: by[n]["container"]["repair_overlay_fp"] for n in by}
+    assert ensure_raw_views(case) == views
+    after = {Path(i["path"]).name: i for i in load_mount_plan(case)["images"]}
+    assert {n: after[n]["mount_result"]["raw_view_pid"] for n in after} == pids
+    assert {n: after[n]["container"]["repair_overlay_fp"] for n in after} == fps
+    # A killed daemon: the next read restarts over the existing overlay.
+    import signal
+    import time
+    view = after["CORP-WS02.dd"]["mount_result"]["raw_view"]
+    os.kill(pids["CORP-WS02.dd"], signal.SIGKILL)
+    for _ in range(50):
+        if raw_views.view_state(view) == "stale":
+            break
+        time.sleep(0.05)
+    again, why = raw_device_for(case, dd)
+    assert again == view and why == "" and "File System Type: NTFS" in _fsstat(view, start).stdout
+    assert load_mount_plan(case)["images"][1]["container"]["repair_overlay_fp"] == fps["CORP-WS02.dd"]
+    # The evidence is byte for byte what it was.
+    assert {p: _sha256(p) for p in (vhdx, dd)} == before
+    r = _fsstat(str(dd), start)
+    assert "Cannot determine file system type" in r.stderr
+
+
+_PYTSK = shutil.which("python3") and subprocess.run(["python3", "-c", "import pytsk3"], capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(shutil.which("mkntfs") is None or shutil.which("ntfscp") is None or not _PYTSK,
+                    reason="needs mkntfs, ntfscp and a system python3 with pytsk3 (plaso's reader)")
+def test_plasos_reader_opens_the_volume_through_the_repaired_view_only(case, tmp_path):
+    """pytsk3 is what plaso and dfvfs read an NTFS with: it refuses the
+    evidence and opens the view."""
+    from core.mount_plan import build_mount_plan, raw_device_for
+    ev = case / "evidence"
+    raw = tmp_path / "work" / "disk.raw"
+    raw.parent.mkdir()
+    start, _backup = _stub_ntfs_disk(raw)
+    dd = ev / "CORP-WS02.dd"
+    shutil.copyfile(raw, dd)
+    build_mount_plan(case, persist=True, auto_mount=False)
+    view, why = raw_device_for(case, dd)
+    assert view and not why
+    script = ("import sys, pytsk3\n"
+              "fs = pytsk3.FS_Info(pytsk3.Img_Info(sys.argv[1]), offset=int(sys.argv[2]))\n"
+              "print(sorted(e.info.name.name.decode() for e in fs.open_dir('/')))\n")
+
+    def opens(path: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["python3", "-I", "-c", script, path, str(start * 512)], capture_output=True,
+                              text=True, timeout=120)
+
+    assert opens(str(dd)).returncode != 0
+    r = opens(view)
+    assert r.returncode == 0 and "budget-2031.txt" in r.stdout, r.stderr

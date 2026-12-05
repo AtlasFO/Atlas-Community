@@ -25,14 +25,13 @@ import csv
 import datetime
 import os
 import re
-import shlex
 import struct
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import output_safe
 
-mcp = FastMCP("antiforensics")
+mcp = ToolServer("antiforensics")
 
 
 def _parse_iso(ts: str) -> Optional[datetime.datetime]:
@@ -67,6 +66,7 @@ def _discover_csv_from_trace(cmd_markers: list[str]) -> list[tuple[str, int]]:
     the newest *.csv in that dir is used.
     """
     from core.execution_log import log
+    from core.executor import command_words
     idx = log.index()
     results: list[tuple[str, int]] = []
     for e in idx.by_type.get("tool_call", []):
@@ -74,10 +74,7 @@ def _discover_csv_from_trace(cmd_markers: list[str]) -> list[tuple[str, int]]:
         low = cmd.lower()
         if not any(m.lower() in low for m in cmd_markers):
             continue
-        try:
-            toks = shlex.split(cmd)
-        except ValueError:
-            toks = cmd.split()
+        toks = command_words(cmd)
         csv_dir = csvf = None
         for i, t in enumerate(toks):
             if t == "--csv" and i + 1 < len(toks):

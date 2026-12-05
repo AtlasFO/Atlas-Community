@@ -157,6 +157,7 @@ def build_investigation_plan(
     provider: str = "",
 ) -> dict[str, Any]:
     """Build a deterministic execution plan from tasks + Plane A signals."""
+    from core.claim_graph import review_outcome
     from core.investigation_tasks import load_tasks
 
     root = Path(case_dir).resolve()
@@ -204,7 +205,10 @@ def build_investigation_plan(
         from core.evidence_links import load_evidence_links, sync_evidence_links
         elinks = load_evidence_links(root)
         if not (elinks.get("entries") or []):
-            elinks = sync_evidence_links(root, persist=persist)
+            # The plan reads the operator's rows from the CASE.md parse; the
+            # intake's sync writes the links file with the layout's rows, so
+            # this read derives nothing and writes nothing.
+            elinks = sync_evidence_links(root, persist=False, derive=False)
         link_hosts = list(elinks.get("hosts") or [])
         link_paths = list(elinks.get("paths") or [])
         link_aliases = dict(elinks.get("aliases") or {})
@@ -302,9 +306,8 @@ def build_investigation_plan(
             "action": "revisit_claims",
             "summary": (
                 f"Revisit {len(revisit_ids)} claim(s) marked needs_review "
-                "before promoting new conclusions; record each outcome with "
-                "claim.revalidate (still holds, citing the re-read) or "
-                "claim.supersede."
+                "before promoting new conclusions; record each outcome: "
+                + review_outcome() + "."
             ),
             "claim_ids": revisit_ids[:40],
         })

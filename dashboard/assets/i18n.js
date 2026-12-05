@@ -32,9 +32,12 @@ const AtlasI18n = (() => {
     try { localStorage.setItem(LS_THEME, theme); } catch (_e) { /* n/a */ }
     document.documentElement.dataset.theme = theme;
   }
+  // The language t() renders: a stored value with no table of its own (an
+  // old or hand-set one) renders English, so it reads as English as well.
   function getLang() {
-    try { return localStorage.getItem(LS_LANG) || 'en'; }
-    catch (_e) { return 'en'; }
+    let lang = 'en';
+    try { lang = localStorage.getItem(LS_LANG) || 'en'; } catch (_e) { /* n/a */ }
+    return Object.hasOwn(STRINGS, lang) ? lang : 'en';
   }
   function setLang(lang) {
     try { localStorage.setItem(LS_LANG, lang); } catch (_e) { /* n/a */ }
@@ -106,7 +109,7 @@ const AtlasI18n = (() => {
       'cov.kind.unlikely_to_help': 'unlikely to help, by an observation from a read on this host',
       'cov.kind.empty': 'every file of it appears empty (a code fact)',
       'cov.kind.no_reader': 'no registered reader declares its format (a code fact)',
-      'cov.depth': 'depth (decided/total)',
+      'cov.depth': 'depth (read or left on a checked fact / total)',
       'cov.tier.cheap': 'cheap {done}/{total}',
       'cov.tier.medium': 'medium {done}/{total}',
       'cov.tier.hard': 'hard {done}/{total}',
@@ -135,6 +138,7 @@ const AtlasI18n = (() => {
       'cov.nothingOpen': 'Nothing open: everything was read or left with a reason.',
       'cov.selectCase': 'Select a case to see its coverage.',
       'cov.loadError': 'Could not load coverage.',
+      'cov.loading': 'Loading',
 
       'shell.case': 'Case',
       'shell.caseSelectTitle': 'Active case — applies to every view',
@@ -163,6 +167,14 @@ const AtlasI18n = (() => {
       'chat.selectCaseToChat': 'select a case to ask about',
       'chat.placeholder': 'Ask about this case…  (Enter to send · Shift+Enter for newline)',
       'chat.send': 'Send',
+      'chat.emptyCase': 'Ask about this case — Atlas runs its forensic tools as needed.',
+      'chat.emptyNoCase': 'Select a case to ask Atlas about it.',
+      'chat.connectionLost': 'connection lost — retrying…',
+      'chat.working': 'working…',
+      'chat.sending': 'sending…',
+      'chat.error': 'error',
+      'chat.sendFailedStatus': 'send failed (HTTP {status})',
+      'chat.sendFailed': 'send failed: {detail}',
 
       'auth.brand': 'Atlas',
       'auth.signInSub': 'Sign in to continue.',
@@ -183,6 +195,7 @@ const AtlasI18n = (() => {
       'auth.passwordsDontMatch': 'passwords do not match',
       'auth.resetSent': 'If that email is registered, a reset link has been sent.',
       'auth.resetDone': 'Password updated. Redirecting to sign in…',
+      'auth.requestFailed': 'request failed ({status})',
 
       'globe.search': 'Search',
       'globe.searchPlaceholder': 'Title, path, tag…',
@@ -230,6 +243,9 @@ const AtlasI18n = (() => {
       'globe.created': 'created {date}',
       'globe.updated': 'updated {date}',
     },
+    // A value equal to its English one is the same word in both languages;
+    // tests/dashboard/test_i18n_js.py lists those keys, and any other equal
+    // value fails there as a missed translation.
     de: {
       'theme.toggle.toDark': 'Dunkel',
       'theme.toggle.toLight': 'Hell',
@@ -287,7 +303,7 @@ const AtlasI18n = (() => {
       'cov.kind.unlikely_to_help': 'hilft voraussichtlich nicht, nach einer Beobachtung aus einer Lesung auf diesem Host',
       'cov.kind.empty': 'alle Dateien erscheinen leer (vom Code festgestellt)',
       'cov.kind.no_reader': 'kein registrierter Leser kennt das Format (vom Code festgestellt)',
-      'cov.depth': 'Tiefe (entschieden/gesamt)',
+      'cov.depth': 'Tiefe (gelesen oder nach geprüfter Tatsache zurückgelassen / gesamt)',
       'cov.tier.cheap': 'günstig {done}/{total}',
       'cov.tier.medium': 'mittel {done}/{total}',
       'cov.tier.hard': 'aufwendig {done}/{total}',
@@ -316,6 +332,7 @@ const AtlasI18n = (() => {
       'cov.nothingOpen': 'Nichts offen: alles wurde gelesen oder mit Grund zurückgelassen.',
       'cov.selectCase': 'Wähle einen Fall, um seine Abdeckung zu sehen.',
       'cov.loadError': 'Abdeckung konnte nicht geladen werden.',
+      'cov.loading': 'Wird geladen',
 
       'shell.case': 'Fall',
       'shell.caseSelectTitle': 'Aktiver Fall — gilt für jede Ansicht',
@@ -344,6 +361,14 @@ const AtlasI18n = (() => {
       'chat.selectCaseToChat': 'Fall auswählen, um Atlas zu fragen',
       'chat.placeholder': 'Frage zu diesem Fall…  (Eingabe zum Senden · Umschalt+Eingabe für neue Zeile)',
       'chat.send': 'Senden',
+      'chat.emptyCase': 'Frage zu diesem Fall stellen — Atlas setzt seine Forensik-Werkzeuge nach Bedarf ein.',
+      'chat.emptyNoCase': 'Wähle einen Fall, um Atlas dazu zu fragen.',
+      'chat.connectionLost': 'Verbindung verloren — neuer Versuch…',
+      'chat.working': 'arbeitet…',
+      'chat.sending': 'wird gesendet…',
+      'chat.error': 'Fehler',
+      'chat.sendFailedStatus': 'Senden fehlgeschlagen (HTTP {status})',
+      'chat.sendFailed': 'Senden fehlgeschlagen: {detail}',
 
       'auth.brand': 'Atlas',
       'auth.signInSub': 'Bitte anmelden, um fortzufahren.',
@@ -364,6 +389,7 @@ const AtlasI18n = (() => {
       'auth.passwordsDontMatch': 'Passwörter stimmen nicht überein',
       'auth.resetSent': 'Falls diese E-Mail registriert ist, wurde ein Link zum Zurücksetzen gesendet.',
       'auth.resetDone': 'Passwort aktualisiert. Weiterleitung zur Anmeldung…',
+      'auth.requestFailed': 'Anfrage fehlgeschlagen ({status})',
 
       'globe.search': 'Suche',
       'globe.searchPlaceholder': 'Titel, Pfad, Tag …',
@@ -383,7 +409,7 @@ const AtlasI18n = (() => {
       'globe.close': 'Schließen',
       'globe.filterCluster': 'Auf diesen Cluster filtern',
       'globe.playGrowth': 'Wachstum abspielen',
-      'globe.play': 'Play',
+      'globe.play': 'Start',
       'globe.pause': 'Pause',
       'globe.hint': 'hineinzoomen zeigt Namen · Klick auf einen Cluster filtert',
       'globe.noData': 'Keine Brain-Earth-Daten ({error}). Erst erzeugen: {cmd}',
@@ -414,8 +440,7 @@ const AtlasI18n = (() => {
   };
 
   function t(key, vars) {
-    const lang = getLang();
-    const table = STRINGS[lang] || STRINGS.en;
+    const table = STRINGS[getLang()];
     let s = table[key] ?? STRINGS.en[key] ?? key;
     if (vars) {
       for (const [k, v] of Object.entries(vars)) {
@@ -429,6 +454,12 @@ const AtlasI18n = (() => {
   // Applied immediately at script-load time (this file is loaded from
   // <head>, before body renders) so there's no flash of the wrong theme.
   document.documentElement.dataset.theme = getTheme();
+  // A page whose whole text follows the UI language opts in with
+  // data-i18n-page on <html> and is labelled here; every other page keeps
+  // its lang="en", and shell.js labels only the chrome it translates.
+  if ('i18nPage' in document.documentElement.dataset) {
+    document.documentElement.lang = getLang();
+  }
 
   return { t, getTheme, setTheme, getLang, setLang, STRINGS };
 })();

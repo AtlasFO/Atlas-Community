@@ -3,7 +3,10 @@ artifacts that nobody read, tried to read or explained, and it can never
 deadlock on them: a read, a failed read or a recorded reason settles each,
 and a run that does none of these is wrapped up by the report-phase ladder,
 whose wrap-up relaxes the issue like any content blocker. The report lists
-every artifact it did not read with what stands for it."""
+every artifact it did not read with what stands for it. With reviewer
+blockers as work items (ATLAS_BLOCKER_ITEMS, the default) no statement
+settles an artifact and the gate warns instead: the work order proposes
+the highest-ranked ones (conversation loop)."""
 from __future__ import annotations
 
 import json
@@ -201,3 +204,34 @@ class TestNeverADeadlock:
             assert not obligations_met_for_complete(case)
             assert sum("no read was attempted and no reason was recorded" in line
                        for line in gap_lines(case)) == 2
+
+
+class TestWithBlockerItems:
+    """One statement, both regimes, the real high_value_state. With the
+    switch off it settles System.evtx on both hosts; with it on no statement
+    is read, so all four rows stay open and are a warning, never an issue."""
+    STATEMENT = f"UNRESOLVABLE: System.evtx — {PLACEHOLDER}"
+
+    def _switch(self, monkeypatch, on):
+        monkeypatch.setenv("ATLAS_WORK_ORDER", "1")
+        monkeypatch.setenv("ATLAS_BLOCKER_ITEMS", "1" if on else "0")
+
+    def _record(self, log):
+        return [x for x in log._entries if x.get("tool") == "reason_pre_report_check"][-1]
+
+    def test_off_the_statement_settles_the_row_on_each_host(self, monkeypatch, log, case):
+        self._switch(monkeypatch, on=False)
+        _explain(log, self.STATEMENT)
+        v = _check(log, case)
+        issue = _hv(v)
+        assert len(issue) == 1 and "explained (2): Security.evtx" in issue[0]
+        assert self._record(log)["hv_settled"] == 2
+        assert not any(w.startswith("4 high-value artifact(s)") for w in v["warnings"])
+
+    def test_on_no_statement_settles_and_the_rows_are_a_warning(self, monkeypatch, log, case):
+        self._switch(monkeypatch, on=True)
+        _explain(log, self.STATEMENT)
+        v = _check(log, case)
+        assert not _hv(v)
+        assert self._record(log)["hv_settled"] == 0
+        assert any(w.startswith("4 high-value artifact(s) ") for w in v["warnings"])

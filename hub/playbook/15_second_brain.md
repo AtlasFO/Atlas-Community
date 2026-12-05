@@ -12,7 +12,7 @@ Architecture + **recommended workflow**: `docs/architecture-brain.md`.
   in the background automatically when the run finishes.
 - **Lab / graded training:** `atlas train` — same investigation, plus an
   independent reviewer. Still grows the Brain.
-- After a run, check **Dashboard → Brain Review** when candidates appear.
+- After a run, check **Dashboard → Brain → Inbox** when candidates appear.
   Approve only high-quality reusable lessons.
 
 ### During the investigation
@@ -20,8 +20,9 @@ Architecture + **recommended workflow**: `docs/architecture-brain.md`.
 - Atlas auto-consults the Brain once per forensic topic (EVTX, MFT,
   Volatility, Scheduled Tasks, …) when matching tools succeed.
 - You may also call `brain.consult` explicitly for a focused query.
-- Never write `brain/memory/` or `brain/wiki/` directly — promote only via
-  approve / Brain Review.
+- Never write `brain/memory/` or `brain/wiki/` directly — they change only
+  through the analyst's review (`atlas brain approve` or
+  **Dashboard → Brain → Inbox**).
 
 ### Knowledge kinds
 

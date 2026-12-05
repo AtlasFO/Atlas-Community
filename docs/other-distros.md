@@ -20,7 +20,7 @@ These are already the same regardless of OS, since they never go through
 - **Plaso** — `pip install plaso` (the GIFT PPA `install.sh` uses on Ubuntu
   doesn't apply; pip is already the fallback path there too, so this is the
   same "less tested but works" path Debian gets).
-- **chainsaw, RegRipper, INDXParse.py** — all fetched directly from GitHub
+- **chainsaw, RegRipper, INDXParse.py, vinetto** — all fetched directly from GitHub
   (a release binary, a `git clone`, and a `pip install` of a pinned commit
   into the venv), not packaged. Copy the
   corresponding block out of `install.sh` almost verbatim — the only Ubuntu-

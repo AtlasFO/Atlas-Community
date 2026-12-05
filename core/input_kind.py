@@ -11,6 +11,7 @@ inflate investigate-latch debt.
 """
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -181,7 +182,7 @@ _BODYFILE_FIELDS = 11
 
 
 def _wrong_kind(path: str, what: str, fix: str) -> dict[str, Any]:
-    return {"success": False, "failure_class": FAILURE_CLASS, "path": path,
+    return {"success": False, "gate": GATE, "failure_class": FAILURE_CLASS, "path": path,
             "error": f"{path!r} is not {what}, so the parser's output would mean nothing; {fix}."}
 
 
@@ -221,6 +222,67 @@ def refuse_non_bodyfile(path: str) -> Optional[dict[str, Any]]:
         return None
     return _wrong_kind(path, f"a bodyfile (its first line has {first.count('|') + 1} '|'-separated field(s), "
                              f"a bodyfile line {_BODYFILE_FIELDS})", _BODYFILE_FIX)
+
+
+def table_tools_take(path: str) -> bool:
+    """Whether a text file is a table the table tools read whatever it is
+    named: its lines share a delimiter and their own gate accepts it (it
+    refuses delimited text under some names). The one predicate a refusal
+    that routes to table.* and the evidence-compat gate that lets table.*
+    through both read, so no route names a table tool another gate refuses."""
+    from tools.tabular import _refuse_nontabular   # lazy: tools import this module
+    return looks_delimited(path) and _refuse_nontabular(str(path)) is None
+
+
+def refuse_non_capture(path: str) -> Optional[dict[str, Any]]:
+    """The refusal for a regular file a libpcap reader (tcpdump, ngrep,
+    Zeek, Suricata, tcpxtract) cannot open, None for a capture and for a
+    path that is no regular file here or cannot be read (the reader says
+    why itself).
+
+    libpcap opens a file by its header alone, whatever it is named, and
+    answers anything else with "unknown file format": a text log handed to
+    one of its readers is such a file. The refusal says what the bytes are
+    and names only readers whose own gates take this file: the table tools
+    by their own verdict (they refuse delimited text under some names), the
+    text reader for any text."""
+    from core.evidence_profile import _PCAP_MAGICS   # lazy: that module imports this one
+    real = os.path.expanduser(str(path or ""))
+    if not os.path.isfile(real):
+        return None
+    try:
+        with open(real, "rb") as f:
+            head = f.read(4)
+    except OSError:
+        return None
+    if head in _PCAP_MAGICS:
+        return None
+    if not head:
+        what = "it is empty, so there are no packets to read"
+        use = "no reader: the file holds no bytes"
+        summary = "An empty file - no packets and nothing else to read; do not retry this path."
+    elif _looks_like_text_file(real):
+        if table_tools_take(real):
+            what = ("it is text whose lines share a delimiter, a table: table.table_schema shows its columns, "
+                    "then table.table_query or table.table_grep reads its rows; strings.read_text reads it as "
+                    "plain lines (its grep= parameter searches)")
+            use = "table.table_schema / table.table_query / table.table_grep / strings.read_text"
+            summary = ("A delimited text table, not a packet capture - do not retry a capture reader on this "
+                       "path; query it with the table tools in use_instead.")
+        else:
+            what = "it is text: strings.read_text reads it (its grep= parameter searches)"
+            use = "strings.read_text"
+            summary = ("A text file, not a packet capture - do not retry a capture reader on this path; "
+                       "read it with strings.read_text.")
+    else:
+        what = (f"it begins with bytes {head.hex()}, no pcap or pcapng header: strings.file_identify names its "
+                "type; the net.tshark_* tools read it only if that type is a capture in another format")
+        use = "strings.file_identify"
+        summary = ("Not a pcap or pcapng file - do not retry this tool on the same path; "
+                   "strings.file_identify names its type.")
+    return _with_gate({"success": False, "path": path, "use_instead": use, "summary": summary,
+                       "error": f"{path!r} is not a packet capture this tool opens (it reads pcap and pcapng "
+                                f"files, told by their header, never by their name): {what}."})
 
 
 # A memory image by its name, when nothing else says what an input is.
@@ -269,21 +331,43 @@ def reads_kind(tool_name: str, path: str, kind: str = "") -> Optional[bool]:
     return None
 
 
+_TABLE_USE = "table.table_query / table.table_grep (tabular) or the correct raw artifact path"
+
+
 def _with_gate(payload: dict[str, Any]) -> dict[str, Any]:
     out = dict(payload)
     out.setdefault("gate", GATE)
     out.setdefault("failure_class", FAILURE_CLASS)
-    out.setdefault(
-        "use_instead",
-        "table.table_query / table.table_grep (tabular) or the correct raw "
-        "artifact path",
-    )
+    out.setdefault("use_instead", _TABLE_USE)
     out.setdefault(
         "summary",
         "Wrong input kind — do not retry this tool on the same path. "
         "Use use_instead / table.* on tabular exports.",
     )
     return out
+
+
+def _hive_folder_refusal(path: str) -> dict[str, Any]:
+    return _with_gate({
+        "success": False,
+        "error": (
+            f"{path!r} is a directory, not a registry hive. Pass a hive "
+            f"file (SYSTEM/SOFTWARE/SAM/SECURITY/NTUSER.DAT/Amcache.hve) "
+            f"or use ez.recmd_dir on a hives directory."
+        ),
+    })
+
+
+def _evtx_folder_refusal(path: str) -> dict[str, Any]:
+    return _with_gate({
+        "success": False,
+        "error": (
+            f"{path!r} has no .evtx files at the top level. "
+            f"If you have EvtxECmd CSV output (e.g. all-evtx.csv), use "
+            f"table.table_grep / table.table_query instead of re-parsing."
+        ),
+        "use_instead": "table.table_grep / table.table_query",
+    })
 
 
 def refuse_preparsed_hive(path: str) -> Optional[dict[str, Any]]:
@@ -305,14 +389,7 @@ def refuse_preparsed_hive(path: str) -> Optional[dict[str, Any]]:
             "use_instead": "misc.list_directory / discovery on evidence/",
         })
     if os.path.isdir(path):
-        return _with_gate({
-            "success": False,
-            "error": (
-                f"{path!r} is a directory, not a registry hive. Pass a hive "
-                f"file (SYSTEM/SOFTWARE/SAM/SECURITY/NTUSER.DAT/Amcache.hve) "
-                f"or use ez.recmd_dir on a hives directory."
-            ),
-        })
+        return _hive_folder_refusal(path)
     name = Path(path).name.casefold()
     norm = path.replace("\\", "/").casefold()
     if name.endswith(".regripper.txt") or (
@@ -382,15 +459,7 @@ def refuse_preparsed_evtx(path: str) -> Optional[dict[str, Any]]:
         if any(e.is_file() and e.name.casefold().endswith(".evtx")
                for e in entries):
             return None
-        return _with_gate({
-            "success": False,
-            "error": (
-                f"{path!r} has no .evtx files at the top level. "
-                f"If you have EvtxECmd CSV output (e.g. all-evtx.csv), use "
-                f"table.table_grep / table.table_query instead of re-parsing."
-            ),
-            "use_instead": "table.table_grep / table.table_query",
-        })
+        return _evtx_folder_refusal(path)
     name = Path(path).name.casefold()
     if name.endswith((".csv", ".tsv", ".json", ".jsonl", ".xlsx", ".txt")):
         return _with_gate({
@@ -506,6 +575,302 @@ def refuse_raw_scan_of_structured_text(path: str) -> Optional[dict[str, Any]]:
     }
 
 
+# ── one verdict on a (tool, target) pair: the plan door and the gate ──────
+# The tools whose bodies refuse a file by a rule of their own: the table
+# tools (tools.tabular._refuse_nontabular) and the ESE readers
+# (refuse_non_ese). Wiring: the names of the bodies that call the rule.
+_TABLE_TOOL_RE = re.compile(r"(?i)(?:^|[._])table_(?:schema|query|pivot|grep)$")
+_TABLE_PARAMS = ("path",)
+_ESE_TOOL_RE = re.compile(r"(?i)(?:^|[._])(?:esedb_info|esedb_export|srumecmd)$")
+_ESE_PARAMS = ("db_path", "srum_path")
+# The families judged by a member rule, in the order they are picked:
+# (the rule's name, the tool name pattern, the parameters the rule reads).
+# evtx, hive and raw are the gate's rules, table and ese the bodies' own:
+# the gate refuses what the body would, naming the file's readers.
+_FAMILIES = (("evtx", _EVTX_TOOL_RE, _EVTX_PARAMS), ("hive", _HIVE_TOOL_RE, _HIVE_PARAMS),
+             ("raw", _RAW_SCAN_TOOL_RE, _RAW_SCAN_PARAMS), ("table", _TABLE_TOOL_RE, _TABLE_PARAMS),
+             ("ese", _ESE_TOOL_RE, _ESE_PARAMS))
+# Files one shape refusal judges: a folder of thousands at its top level is
+# named by its first ones (the count then says "of the first N").
+_SHAPE_JUDGED = 256
+
+
+def _family(tool: str) -> tuple[str, tuple[str, ...]]:
+    """(rule, its parameters) of the first family whose name pattern the
+    tool's name matches, as registered or in any spelling (the planner
+    writes dotted names); ("", ()) for none."""
+    try:
+        from core.coverage_ledger import listed_tool_name
+        names = (tool, listed_tool_name(tool))
+    except Exception:  # noqa: BLE001
+        names = (tool,)
+    for rule, rx, params in _FAMILIES:
+        if any(rx.search(n) for n in names):
+            return rule, params
+    return "", ()
+
+
+def _members(path: str, shown: str) -> list[tuple[str, bool, str]] | None:
+    """(the path as shown, is a folder, the path on disk) of a folder's
+    top-level entries, in path order; None when it cannot be listed."""
+    try:
+        entries = sorted(os.scandir(path), key=lambda e: e.name)
+        return [(os.path.join(shown, e.name), e.is_dir(), e.path) for e in entries]
+    except OSError:
+        return None
+
+
+def _file_readers(path: str) -> str:
+    """The readers a refusal of a file names: those its format declares
+    (readers_for_input), else, for a file here, the readers of the format
+    its signature says (a hive, an event log: the gate's two header
+    checks), else table.* for a file the table tools' body takes; "" when
+    none says."""
+    try:
+        from tools.tool_capabilities import readers_by_format, readers_for_input, registered_tool_schemas, runnable
+        readers = readers_for_input(path)[1]
+        head = "" if readers or not os.path.isfile(path) else (
+            "hive" if _hive_magic_ok(path) else "evtx" if _evtx_magic_ok(path) else "")
+        if head:
+            readers = runnable(next((rs for label, rs in readers_by_format(registered_tool_schemas()).items()
+                                     if label.split(" (", 1)[0] == head), []))
+    except Exception:  # noqa: BLE001
+        readers = []
+    if readers:
+        return ", ".join(readers[:4])
+    if os.path.isfile(path):
+        from tools.tabular import _refuse_nontabular   # lazy: tools import this module
+        if _refuse_nontabular(path) is None:
+            return "table.table_query / table.table_grep"
+    return ""
+
+
+def _member_detail(rule: str, path: str) -> Optional[dict[str, Any]]:
+    """The family's member rule over a path on this disk: its refusal, None
+    when it holds. A folder is the shape's to judge for the table rule (the
+    ESE rule leaves it too). A body's refusal without a reader of its own
+    names the file's readers, never the table default; with none found
+    (_file_readers ""), _NO_READER: what was looked up and found nothing."""
+    if rule == "table":
+        if os.path.isdir(path):
+            return None
+        from tools.tabular import _refuse_nontabular   # lazy: tools import this module
+        bad = _refuse_nontabular(path)
+    elif rule == "ese":
+        bad = refuse_non_ese(path)
+    else:
+        return {"evtx": refuse_preparsed_evtx, "hive": refuse_preparsed_hive,
+                "raw": refuse_raw_scan_of_structured_text}[rule](path)
+    if not bad:
+        return None
+    out = dict(bad)
+    if out.get("use_instead") in (None, _TABLE_USE):
+        out["use_instead"] = _file_readers(path) or _NO_READER
+    return out
+
+
+# The way out of a refusal whose file no lookup of _file_readers resolves:
+# true by construction (extension and media type, the hive and event-log
+# headers, the table body were asked), and the choice stays the model's.
+_NO_READER = ("no installed reader declares this file's extension, media type or header; "
+              "choose its reader from the tool list by what the file is")
+
+
+def _format_route(tool: str, path: str, pattern: str, disk: bool) -> str:
+    """The format route's refusal of a generic text tool on a file
+    (tools.tool_capabilities.generic_text_refusal, the gate's first check);
+    "" for any other tool or when it may read it."""
+    try:
+        from tools.tool_capabilities import generic_text_refusal, is_generic_text_tool
+        if not is_generic_text_tool(tool):
+            return ""
+        return generic_text_refusal(tool, path, pattern=pattern,
+                                    is_text=_looks_like_text_file(path) if disk and os.path.isfile(path) else None)
+    except Exception:  # noqa: BLE001 - the routing check never decides on its own error
+        return ""
+
+
+def target_verdict(tool_name: str, path: str, *, param: str | None = None, is_dir: bool | None = None,
+                   members: list[tuple[str, bool]] | None = None, kind: str = "",
+                   shown: str = "", on_disk: bool = True,
+                   pattern: str = "") -> tuple[Optional[bool], Optional[dict[str, Any]]]:
+    """Whether ``tool_name`` (any spelling) reads ``path`` given as
+    ``param`` (None: its registered input parameter): (True, None) it
+    does, (None, None) not known, (False, detail) it does not, ``detail``
+    the refusal (None for a name test that has no words of its own).
+
+    A file is first judged by the format route of a generic text tool
+    (generic_text_refusal; ``pattern``: the call's search term). A path on
+    this disk is judged by its content: the family's member rule over a
+    file or over a folder's top-level files (refuse_preparsed_evtx,
+    refuse_preparsed_hive, refuse_raw_scan_of_structured_text, the gate's
+    rules; the table and ESE bodies' own rules, _member_detail; read only
+    for a parameter of the family), then the shape the
+    tool takes (tools.tool_capabilities.input_shape) for its input
+    parameter: a one-file tool on a folder is refused naming the files of
+    the folder it reads. A path not on this disk (an inner path of an
+    image) is judged by ``is_dir`` and ``members`` (shown path, is a
+    folder) as the image's listing gives them (``on_disk`` False: an inner
+    path is never looked up on this disk); unknown gives no verdict, and a
+    negative name test on a path that may be a folder is None. A memory
+    reader is judged by ``kind`` (the evidence item's), else by the name
+    (reads_kind's rule)."""
+    tool = str(tool_name or "")
+    path = str(path or "")
+    shown = shown or path
+    try:
+        from tools.tool_capabilities import input_shape, tool_input_param
+        own = tool_input_param(tool)
+        shape = input_shape(tool)
+    except Exception:  # noqa: BLE001 - no registry: no shape verdict
+        own, shape = "", ""
+    param = own if param is None else param
+    rule, params = _family(tool)
+    disk = on_disk and bool(path) and os.path.exists(path)
+    rows: list[tuple[str, bool, str]] | None = None
+    if disk:
+        is_dir = os.path.isdir(path)
+        # Listed only when a rule reads the members (a folder of a reader
+        # that takes folders is not walked on every call).
+        if is_dir and ((rule == "evtx" and param in params) or (shape == "file" and param == own)):
+            rows = _members(path, shown)
+    elif members is not None:
+        rows = [(str(p), bool(d), "") for p, d in members]
+    if is_dir is not True and path:
+        why = _format_route(tool, path, pattern, disk)
+        if why:
+            return False, {"error": why, "use_instead": why.rsplit(": ", 1)[-1].split(";", 1)[0]}
+    verdict: Optional[bool] = None
+    if is_dir is not True and _memory_reader(tool):
+        if kind:
+            if kind != "memory":
+                return False, None
+            verdict = True
+        elif _MEMORY_NAME_RE.search(path):
+            verdict = True
+    if rule and param in params:
+        files = [p for p, d, _q in rows or () if not d]
+        if disk:
+            detail = _member_detail(rule, path)
+            if detail:
+                return False, detail
+            if (rule in ("hive", "table", "ese") and not is_dir) or (
+                    rule == "evtx" and (not is_dir or any(f.casefold().endswith(".evtx") for f in files))):
+                verdict = True
+        elif rule == "hive" and is_dir:
+            return False, _hive_folder_refusal(shown)
+        elif rule == "evtx":
+            if is_dir:
+                if rows:
+                    if not any(f.casefold().endswith(".evtx") for f in files):
+                        return False, _evtx_folder_refusal(shown)
+                    verdict = True
+            elif path.casefold().endswith(".evtx"):
+                verdict = True
+            elif is_dir is False or shape == "file":
+                return False, None
+        elif rule == "table" and not is_dir:
+            # The body's rule by the name alone: an extension it never reads
+            # as a table (.dat aside, which a SQLite store may carry).
+            from tools.tabular import _BINARY_EXTS
+            if os.path.splitext(path)[1].lower() in _BINARY_EXTS - {".dat"}:
+                return False, None
+    if param != own or not param:
+        return verdict, None
+    if is_dir and shape == "file":
+        return False, shape_refusal(tool, shown, param, rows, kind=kind, pattern=pattern)
+    if verdict is None and is_dir and shape == "either":
+        verdict = True
+    return verdict, None
+
+
+def reads_target(tool_name: str, path: str, **kw: Any) -> Optional[bool]:
+    """target_verdict's verdict alone."""
+    return target_verdict(tool_name, path, **kw)[0]
+
+
+def shape_refusal(tool: str, shown: str, param: str, rows: list[tuple[str, bool, str]] | None,
+                  *, kind: str = "", pattern: str = "") -> dict[str, Any]:
+    """The refusal of a one-file tool given a folder, in one text the plan
+    check and the gate both show: the folder's top-level files the tool
+    reads (target_verdict not False: every rule the gate and the body apply
+    holds; a body with no rule of its own reads any file), in the order
+    given, to call it on, and a reader of the same format that takes the
+    folder, when one runs here. With none it reads, the first file's own
+    refusal names that file's readers when one is found, and its way out when that call
+    passes this gate; a folder of folders alone names them. ``files``: the
+    files it reads among the first _SHAPE_JUDGED, for a door that turns
+    the folder into them."""
+    known = rows is not None
+    rows = list(rows or ())
+    plain = [r for r in rows if not r[1]]
+    files: list[str] = []
+    other: list[tuple[str, str, dict[str, Any]]] = []      # (shown, judged path, refusal) of the files it does not read
+    for p, _d, q in plain[:_SHAPE_JUDGED]:
+        verdict, detail = target_verdict(tool, q or p, param=param, is_dir=False, kind=kind, on_disk=bool(q),
+                                         pattern=pattern)
+        if verdict is False:
+            other.append((p, q or p, detail or {}))
+        else:
+            files.append(p)
+    of = f"the first {_SHAPE_JUDGED} of the {len(plain)}" if len(plain) > _SHAPE_JUDGED else f"the {len(plain)}"
+    try:
+        from tools.tool_capabilities import folder_reader
+        reader = folder_reader(tool)
+    except Exception:  # noqa: BLE001
+        reader = ""
+    use, nxt = "", None
+    if files:
+        said = (f": call it on each file; it reads {len(files)} of {of} files at its top level"
+                + (", the first 6: " if len(files) > 6 else ": ") + ", ".join(files[:6]))
+    elif plain:
+        p0, q0, d0 = other[0]
+        use = str(d0.get("use_instead") or "") or _file_readers(q0)
+        use = "" if use == _NO_READER else use     # a file with no reader found gets no reader clause
+        nxt = d0.get("discovery_next") if _next_passes(d0.get("discovery_next")) else None
+        said = (f"; none of {of} files at its top level is one it reads ("
+                + ", ".join(p for p, _d, _q in plain[:3]) + (", ..." if len(plain) > 3 else "") + ")"
+                + (f"; {p0.rsplit('/', 1)[-1]}: {use}" if use else ""))
+    elif known and rows:
+        subs = [p for p, _d, _q in rows]
+        said = ("; it holds no file at its top level, only folders: " + ", ".join(subs[:3])
+                + (", ..." if len(subs) > 3 else ""))
+        use = f"{tool} on a file in one of its folders"
+    elif known:
+        said = "; it holds no file at its top level"
+    else:
+        said = "; name one file in it"
+    out: dict[str, Any] = {
+        "shape": "file", "files": files,
+        "error": (f"{tool} reads one file and {shown!r} is a folder{said}"
+                  + (f"; {reader} reads the folder whole" if reader else "") + "."),
+        "use_instead": reader or (f"{tool} on {files[0]}" if files else use or f"{tool} on a file it reads"),
+    }
+    if files and param:
+        nxt = {"tool": tool, "arguments": {param: files[0]},
+               "reason": "A file of the refused folder: one call per file."}
+    if nxt:
+        out["discovery_next"] = nxt
+    return out
+
+
+def _next_passes(nxt: Any) -> bool:
+    """Whether a refusal's way out passes this gate: its tool on the path
+    its arguments give the tool's input parameter (target_verdict not
+    False)."""
+    if not isinstance(nxt, dict) or not nxt.get("tool"):
+        return False
+    args = nxt.get("arguments") or {}
+    try:
+        from tools.tool_capabilities import tool_input_param
+        key = tool_input_param(str(nxt["tool"])) or next(iter(args), "")
+        val = args.get(key)
+        return isinstance(val, str) and bool(val.strip()) and target_verdict(
+            str(nxt["tool"]), _norm(val), param=key, pattern=str(args.get("pattern") or ""))[0] is not False
+    except Exception:  # noqa: BLE001 - a way out it cannot judge is not offered
+        return False
+
+
 _SNIFF_BYTES = 262_144      # two lines of a 60 000-column export fit
 _SNIFF_SEPS = (";", "\t", ",", "|")
 
@@ -617,6 +982,39 @@ def unterminated_separator(text: str) -> str | None:
     return best if text.count(best) >= 20 else None
 
 
+_FIELDS_DIRECTIVE_RE = re.compile(r"#fields(?::|[ \t])[ \t]*(.*)", re.IGNORECASE)
+
+
+def directive_fields(text: str) -> tuple[list[str], str] | None:
+    """The column names and the separator a fields directive gives, or None.
+
+    A W3C extended log (IIS web, FTP, SMTP and HTTPERR logs, the Windows
+    Firewall log, Exchange tracking and protocol logs, CloudFront) and a
+    Zeek TSV log open with ``#`` directive lines and name their columns in
+    one of them (``#Fields: date time c-ip``, ``#fields<TAB>ts<TAB>uid``),
+    never on line 1. ``text`` is the head of a file, or one line of it:
+    every non-blank line before the first record has to be a directive, and
+    the first fields directive among them gives the names. The separator is
+    the one of _SNIFF_SEPS the names are written with, else " " (any run of
+    blanks, as the IIS family writes). The syntax of public log formats;
+    nothing here says what to look for in such a log."""
+    for line in text.lstrip("\ufeff").splitlines():
+        if not line.strip():
+            continue
+        if not line.startswith("#"):
+            return None
+        m = _FIELDS_DIRECTIVE_RE.match(line)
+        if m:
+            rest = m.group(1)
+            sep = max(_SNIFF_SEPS, key=rest.count)
+            if sep not in rest:
+                sep = " "
+            names = [n.strip() or f"col{i+1}"
+                     for i, n in enumerate(rest.split() if sep == " " else rest.split(sep))]
+            return (names, sep) if len(names) >= 2 else None
+    return None
+
+
 def looks_delimited(path: str | os.PathLike, *, lines: int = 5) -> bool:
     """True when the first lines of a text file agree on a field separator.
 
@@ -631,11 +1029,17 @@ def looks_delimited(path: str | os.PathLike, *, lines: int = 5) -> bool:
 
     A line may hold one separator more or fewer than the others (a quoted
     field with an embedded comma); a possibly cut-off last line of the
-    sample is ignored.
+    sample is ignored. A log whose columns a fields directive names
+    (directive_fields) is delimited whatever separates its records: its
+    first lines are directives that hold no separator, and its records may
+    be separated by single spaces, which the agreement test leaves out
+    because prose has them.
     """
     text = read_text_head(path, _SNIFF_BYTES)
     if not text:
         return False                      # binary, missing or empty
+    if directive_fields(text):
+        return True
     rows = [ln for ln in text.splitlines() if ln.strip()]
     if len(rows) > 2:
         rows.pop()                        # the last sampled line may be cut
@@ -657,6 +1061,65 @@ def looks_delimited(path: str | os.PathLike, *, lines: int = 5) -> bool:
         if counts[0] >= 2 and max(counts) - min(counts) <= 1:
             return True
     return False
+
+
+def csv_dialect(sample: str):
+    """The csv dialect the head of a delimited text is read with.
+
+    csv.Sniffer votes on the exact count of a character per line, so a
+    table whose records leave optional fields out or append extra ones has
+    no winning count. It then raises (and a reader that falls back to a
+    comma binds every line of a semicolon, tab or pipe table as one cell),
+    or it takes a character that occurs once in every record but not in the
+    header (the comma of a decimal or of a millisecond), and the header is
+    one column either way.
+
+    Rule: a delimiter Sniffer found and the first non-blank line carries
+    stands. Else the separators that the first line carries and that nine
+    in ten later lines carry compete (the last line is left out, the sample
+    may cut it): most on the first line, then the larger share, then the
+    one Sniffer or the comma fallback named, so an exact tie changes
+    nothing. A delimiter Sniffer found is replaced only when the first line
+    carries the winner at least as often as the later lines most commonly
+    carry the found one: a title line over the records names fewer.
+
+    Ceilings: a found delimiter the first line carries is never questioned
+    (a header name that holds it, over records that each hold it as often,
+    keeps it: "date;bytes, total;host" over "2031-03-10;1,5;CORP-WS01"
+    lines is read on the comma), and so is a narrow table whose
+    records carry more of the found character than its header has
+    separators.
+    """
+    lines = [ln for ln in sample.splitlines() if ln.strip()]
+    head = lines[0] if lines else ""
+    try:
+        dialect, found = csv.Sniffer().sniff(sample, delimiters="".join(_SNIFF_SEPS)), True
+        # A doubled quote inside a quoted field is one quote (RFC 4180).
+        # Sniffer says so only when its sample holds one; read without it,
+        # a later record's field ends at its first doubled quote, splits at
+        # its inner separator and shifts every column after it. Sniffer
+        # names no escape character, so no table it reads right changes.
+        dialect.doublequote = True
+    except csv.Error:
+        dialect, found = csv.excel, False
+    if found and dialect.delimiter in head:
+        return dialect
+    body = (lines[1:-1] if len(lines) > 2 else lines[1:]) or lines
+    shares = {s: sum(s in ln for ln in body) / len(body) for s in _SNIFF_SEPS if s in head}
+    seps = [s for s, share in shares.items() if share >= 0.9]
+    if not seps:
+        return dialect
+    sep = max(seps, key=lambda s: (head.count(s), shares[s], s == dialect.delimiter))
+    if sep == dialect.delimiter:
+        return dialect
+    if found:
+        counts = [ln.count(dialect.delimiter) for ln in body]
+        if head.count(sep) < max(set(counts), key=counts.count):
+            return dialect
+    # skipinitialspace as Sniffer derives it: every separator of the first
+    # line is followed by a blank.
+    return type("delimited", (csv.excel,), {
+        "delimiter": sep, "skipinitialspace": head.count(sep) == head.count(sep + " ")})
 
 
 def _norm(path: str) -> str:
@@ -752,6 +1215,23 @@ def build_wrong_kind_refusal(
     detail: dict[str, Any],
     repeat: bool = False,
 ) -> dict[str, Any]:
+    """The gate's refusal of a family's member rule. Its default way out,
+    table.table_grep on the path, is given only where that call passes this
+    gate: on a folder, on the first file of it table_grep reads; none when
+    there is no such file. The parsers' principle is not a table or ESE
+    reader's."""
+    nxt = detail.get("discovery_next")
+    if not nxt:
+        try:
+            verdict, grep = target_verdict("table.table_grep", path, param="path")
+        except Exception:  # noqa: BLE001 - not judged: the default stands
+            verdict, grep = None, None
+        on = path if verdict is not False else next(iter((grep or {}).get("files") or []), "")
+        nxt = {
+            "tool": "table.table_grep",
+            "arguments": {"path": on, "pattern": ".", "max_hits": 20},
+            "reason": "Tabular/preparsed input — query it; do not pass to EVTX/hive parsers.",
+        } if on else None
     return _with_gate({
         "success": False,
         "error": (
@@ -765,22 +1245,10 @@ def build_wrong_kind_refusal(
         "path": path,
         "use_instead": detail.get("use_instead")
         or "table.table_query / table.table_grep",
-        "discovery_next": detail.get("discovery_next") or {
-            "tool": "table.table_grep",
-            "arguments": {
-                "path": path,
-                "pattern": ".",
-                "max_hits": 20,
-            },
-            "reason": (
-                "Tabular/preparsed input — query it; do not pass to "
-                "EVTX/hive parsers."
-            ),
-        },
-        "principle": (
+        **({"discovery_next": nxt} if nxt else {}),
+        **({} if _family(tool_name)[0] in ("table", "ese") else {"principle": (
             "Tabular class / preparsed exports are never inputs to "
-            "EvtxECmd, RECmd, or AmcacheParser."
-        ),
+            "EvtxECmd, RECmd, or AmcacheParser.")}),
     })
 
 
@@ -814,36 +1282,45 @@ def check_tool_input_kind(
         raise
     except Exception:  # noqa: BLE001 - the routing check never breaks a call on its own
         pass
-    if _EVTX_TOOL_RE.search(name):
-        params = _EVTX_PARAMS
-    elif _HIVE_TOOL_RE.search(name):
-        params = _HIVE_PARAMS
-    elif _RAW_SCAN_TOOL_RE.search(name):
-        params = _RAW_SCAN_PARAMS
-    else:
-        return
-
-    for key in params:
+    # The family's parameters, then the tool's own input parameter (the
+    # registry's, never an output*): every tool's input meets the one
+    # verdict the plan check gives (target_verdict), not only a family's.
+    _rule, params = _family(name)
+    try:
+        from tools.tool_capabilities import tool_input_param
+        own = tool_input_param(name)
+    except Exception:  # noqa: BLE001 - no registry: the family's parameters alone
+        own = ""
+    for key in list(params) + ([own] if own and own not in params else []):
         val = args.get(key)
         if not isinstance(val, str) or not val.strip():
             continue
         path = _norm(val)
         if not os.path.exists(path):
             continue
-        detail = _check_path_for_tool(name, path)
-        if not detail:
+        try:
+            verdict, detail = target_verdict(name, path, param=key, shown=val.strip(),
+                                             pattern=str(args.get("pattern") or ""))
+        except Exception:  # noqa: BLE001 - the check never breaks a call on its own
+            continue
+        if verdict is not False or not detail:
             continue
         repeat = wrong_kind_count(case_dir, name, path) >= 1
         if case_dir:
             remember_wrong_kind(
                 case_dir, name, path, error=str(detail.get("error") or ""))
-        raise ValueError(
-            json.dumps(
-                build_wrong_kind_refusal(
-                    name, param=key, path=path, detail=detail, repeat=repeat),
-                ensure_ascii=False,
-            )
-        )
+        if detail.get("shape"):
+            body = _with_gate({
+                "success": False,
+                "error": (f"{name} refused: wrong input shape for {key}={path!r}"
+                          + (" (repeat — do not retry the same tool on this path)." if repeat else ".")
+                          + " " + str(detail["error"])),
+                "param": key, "path": path, "use_instead": detail["use_instead"],
+                "summary": "Wrong input shape: do not call this tool on this folder again; use use_instead.",
+                **({"discovery_next": detail["discovery_next"]} if detail.get("discovery_next") else {})})
+        else:
+            body = build_wrong_kind_refusal(name, param=key, path=path, detail=detail, repeat=repeat)
+        raise ValueError(json.dumps(body, ensure_ascii=False))
 
 
 # ── ESE databases and legacy .evt logs ────────────────────────────────
@@ -864,6 +1341,180 @@ def _head8(path: str) -> bytes:
         return b""
 
 
+# A SQLite database starts with this 16-byte string (the public file
+# format), whatever the file is named: a browser or application store has
+# no extension, or one another kind of file shares (.db, .dat).
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+def is_sqlite(path: str) -> bool:
+    """Whether the file at ``path`` is a SQLite database, by its header: the
+    one predicate the table tools and the gates that route to them share."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(16) == _SQLITE_MAGIC
+    except OSError:
+        return False
+
+
+# Explorer's thumbnail caches (thumbcache_*.db, iconcache_*.db; Vista and
+# later) start with "CMMM", their index (thumbcache_idx.db) with "IMMM",
+# in Windows 11 after a 4-byte prefix (the two layouts Vinetto reads);
+# the older Thumbs.db is an OLE compound file, which every Office document
+# and installer also is, so an OLE file counts as a cache only under a name
+# Windows gives one (the names Vinetto's directory mode takes).
+_THUMBCACHE_MAGICS = (b"CMMM", b"IMMM")
+_OLE_MAGICS = (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", b"\x0e\x11\xfc\x0d\xd0\xcf\x11\xe0")
+_OLE_THUMBS_NAME_RE = re.compile(r"(?i)^(?:\w*humbs(?:_\w+)?|image|video|tvthumb)\.db$")
+
+
+def is_thumbnail_cache(path: str) -> bool:
+    """Whether the file at ``path`` is an Explorer thumbnail cache by its
+    header (CMMM/IMMM), or an OLE file under a Thumbs.db name."""
+    head = _head8(path)
+    if head[:4] in _THUMBCACHE_MAGICS or head[4:8] == b"IMMM":
+        return True
+    return head in _OLE_MAGICS and bool(_OLE_THUMBS_NAME_RE.match(os.path.basename(path)))
+
+
+# The Windows 11 search index (Windows.db) is a SQLite store whose
+# properties sit in SystemIndex_<n>_PropertyStore (WorkId, ColumnId, Value)
+# beside a SystemIndex_<n>_PropertyStore_Metadata table that names each
+# ColumnId; a catalog per <n>. Table names of the format, never content.
+_SEARCH_STORE_RE = re.compile(r"(?i)^SystemIndex_\d+_PropertyStore$")
+
+
+def search_index_stores(tables) -> list[str]:
+    """The property stores of a Windows search index among ``tables`` (a
+    SQLite store's table names): each SystemIndex_<n>_PropertyStore that has
+    its _Metadata sibling."""
+    names = {str(t).casefold(): str(t) for t in tables}
+    return [t for t in names.values()
+            if _SEARCH_STORE_RE.match(t) and (t + "_Metadata").casefold() in names]
+
+
+def is_search_index(path: str) -> bool:
+    """Whether ``path`` is a SQLite Windows search index: its header, then
+    the table names of the main file's schema (read immutable, no
+    write-ahead log replayed: a store whose tables exist only in an
+    uncheckpointed -wal answers False and is taken as plain SQLite)."""
+    if not is_sqlite(path):
+        return False
+    return bool(search_index_stores(_sqlite_table_names(path)))
+
+
+_SEARCH_INDEX_TEXT = ("the Windows search index (SQLite Windows.db, Windows 11): winsearch.index_export reads "
+                      "it (one row per indexed item, its properties decoded); passed as thumbcache.extract's "
+                      "edb_path it maps thumbnail-cache entries to file paths")
+_THUMBCACHE_TEXT = ("an Explorer thumbnail cache (thumbcache_*.db, Thumbs.db): thumbcache.extract writes its "
+                    "pictures out and lists them, with the file path of each from the search index when "
+                    "edb_path names it")
+
+
+def _sqlite_table_names(path: str) -> list[str]:
+    import sqlite3
+    try:
+        con = sqlite3.connect(Path(os.path.realpath(path)).as_uri() + "?mode=ro&immutable=1", uri=True)
+        try:
+            return [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+
+
+def refuse_non_search_index(path: str) -> Optional[dict[str, Any]]:
+    """Error dict unless ``path`` is a SQLite Windows search index
+    (is_search_index); an ESE Windows.edb is sent to the ESE reader."""
+    if not path:
+        return None
+    if not os.path.exists(path):
+        return _with_gate({
+            "success": False,
+            "error": (f"{path!r} does not exist. The search index lives at ProgramData/Microsoft/Search/Data/"
+                      "Applications/Windows/Windows.db (Windows 11; Windows.edb before); discover the real "
+                      "path first."),
+            "failure_class": "missing_input",
+            "use_instead": "the real path of the index",
+        })
+    if os.path.isdir(path):
+        return _with_gate({"success": False, "error": f"{path!r} is a directory; pass the Windows.db file",
+                           "use_instead": "the Windows.db file in it"})
+    if _head8(path)[4:8] == _ESE_MAGIC:
+        return _with_gate({
+            "success": False,
+            "error": (f"{path!r} is an ESE database (Windows.edb, the search index before Windows 11, or "
+                      "another ESE store), not the SQLite Windows.db: ese.esedb_export reads it."),
+            "use_instead": "ese.esedb_export",
+        })
+    if is_search_index(path):
+        return None
+    if is_sqlite(path):
+        tables = _sqlite_table_names(path)
+        return _with_gate({
+            "success": False,
+            "error": (f"{path!r} is a SQLite database without the search index's tables "
+                      f"(SystemIndex_<n>_PropertyStore and its _Metadata); its tables: {tables[:20]}. "
+                      "Read it with table.table_schema, then table.table_query with sheet=<table>."),
+            "use_instead": "table.table_schema",
+        })
+    return _with_gate({
+        "success": False,
+        "error": f"{path!r} is not a SQLite database (no SQLite header); pass the Windows.db file itself.",
+    })
+
+
+def refuse_non_thumbcache(path: str) -> Optional[dict[str, Any]]:
+    """Error dict unless ``path`` is a thumbnail cache (is_thumbnail_cache);
+    a directory is left to the caller, which takes its members one by one."""
+    if not path or os.path.isdir(path):
+        return None
+    if not os.path.exists(path):
+        return _with_gate({
+            "success": False,
+            "error": (f"{path!r} does not exist. Thumbnail caches live in each profile's "
+                      "AppData/Local/Microsoft/Windows/Explorer (thumbcache_*.db, Vista and later) and as "
+                      "Thumbs.db beside the pictures (XP and network folders); discover the real path first."),
+            "failure_class": "missing_input",
+            "use_instead": "the real path of the cache",
+        })
+    if is_thumbnail_cache(path):
+        return None
+    head = _head8(path)
+    if head[4:8] == _ESE_MAGIC:
+        return _with_gate({
+            "success": False,
+            "error": (f"{path!r} is an ESE database, not a thumbnail cache: ese.esedb_export reads it; a "
+                      "Windows.edb (the search index before Windows 11) passed as edb_path maps cache "
+                      "entries to file paths."),
+            "use_instead": "ese.esedb_export",
+        })
+    if is_search_index(path):
+        return _with_gate({
+            "success": False,
+            "error": f"{path!r} is not a thumbnail cache: it is {_SEARCH_INDEX_TEXT}.",
+            "use_instead": "winsearch.index_export",
+        })
+    if is_sqlite(path):
+        return _with_gate({
+            "success": False,
+            "error": (f"{path!r} is a SQLite database, not a thumbnail cache. Read it with table.table_schema, "
+                      "then table.table_query with sheet=<table>."),
+            "use_instead": "table.table_schema",
+        })
+    if head in _OLE_MAGICS:
+        return _with_gate({
+            "success": False,
+            "error": (f"{path!r} is an OLE compound file (an Office document, an installer, a mail item) "
+                      "under a name no thumbnail cache has (Thumbs.db, ehthumbs*.db); it is no cache."),
+        })
+    return _with_gate({
+        "success": False,
+        "error": (f"{path!r} is not a thumbnail cache (no CMMM/IMMM header, no Thumbs.db OLE "
+                  "file); pass a thumbcache_*.db, a Thumbs.db or the Explorer folder that holds them."),
+    })
+
+
 def refuse_non_ese(path: str) -> Optional[dict[str, Any]]:
     """Error dict unless ``path`` is an ESE database (SRUDB.dat,
     WebCacheV01.dat, Windows.edb, ...); a directory is left to the caller."""
@@ -878,6 +1529,27 @@ def refuse_non_ese(path: str) -> Optional[dict[str, Any]]:
             "failure_class": "missing_input",
         })
     if _head8(path)[4:8] != _ESE_MAGIC:
+        if is_search_index(path):
+            return _with_gate({
+                "success": False,
+                "error": (f"{path!r} is a SQLite database, not an ESE database: it is "
+                          f"{_SEARCH_INDEX_TEXT}."),
+                "use_instead": "winsearch.index_export",
+            })
+        if is_sqlite(path):
+            return _with_gate({
+                "success": False,
+                "error": (f"{path!r} is a SQLite database, not an ESE database (its header says so; the "
+                          "extension does not tell the two apart). Read it with table.table_schema "
+                          "(its tables and columns), then table.table_query with sheet=<table>."),
+                "use_instead": "table.table_schema",
+            })
+        if is_thumbnail_cache(path):
+            return _with_gate({
+                "success": False,
+                "error": f"{path!r} is not an ESE database: it is {_THUMBCACHE_TEXT}.",
+                "use_instead": "thumbcache.extract",
+            })
         return _with_gate({
             "success": False,
             "error": (f"{path!r} is not an ESE database (no ESE header at offset 4). A parsed "

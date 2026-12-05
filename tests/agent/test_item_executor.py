@@ -52,9 +52,11 @@ def test_an_item_reads_then_submits_on_its_own_list():
                                                                                          "pattern": "x"}),
                                                             _call(2, "misc.other_tool")]),
                       ChatResponse(content="", tool_calls=[_call(3, "submit_x", {"done": True})])])
-    run = run_item(_agent(client, box), _spec())
+    a = _agent(client, box)
+    run = run_item(a, _spec())
     assert run.submit == {"done": True} and run.end == "submitted" and run.rounds == 2
     assert run.refused_off_list == 1 and [c[0] for c in box.calls] == ["table.table_grep"]
+    assert len(a._refusals) == 1 and a._refusals[0].startswith("misc.other_tool is not on this item's list")
     assert box.calls[0][2] is True                                   # budget free
     assert client.asks[0]["tools"] == ["table.table_grep", "submit_x"] and client.asks[0]["tool_choice"] is None
 

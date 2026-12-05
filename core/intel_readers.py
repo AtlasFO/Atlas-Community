@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from core.indicators import _MAC_RE, refang
+from core.input_kind import csv_dialect
 
 _HASH_RE = re.compile(r"[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}")
 _REG_RE = re.compile(r"(?i)^(?:hkey_[a-z_]+|hklm|hkcu|hku|hkcr|hkcc)\\")
@@ -99,10 +100,7 @@ def read_csv(path: str | os.PathLike, mapping: dict[str, str] | None = None) -> 
     if str(path).lower().endswith(".tsv"):
         dialect: Any = "excel-tab"
     else:
-        try:
-            dialect = csv.Sniffer().sniff(head, delimiters=",;\t|")
-        except csv.Error:
-            dialect = "excel"
+        dialect = csv_dialect(head)
     reader = csv.DictReader(io.StringIO(text), dialect=dialect)
     headers = reader.fieldnames or []
     by_key = {_col_key(h): h for h in headers}

@@ -187,3 +187,140 @@ def test_a_suspected_pair_no_call_shows_is_told_so(tmp_path, monkeypatch):
                            linked_call_id=cid, input_call_ids=[cid], supporting_evidence="the manifest rows")
     assert r["success"] is True
     assert str(r.get("citation") or "").startswith("a hash bound to a file: no call shows 00002.jpg")
+
+
+def _verify(cid, image, md5):
+    """An image verifier's call: the command names the image, the output
+    prints the stored and computed digests alone."""
+    out = (f"Verify started.\nMD5 hash stored in file:\t\t{md5}\nMD5 hash calculated over data:\t{md5}\n"
+           "ewfverify: SUCCESS\n")
+    return {"type": "tool_call", "call_id": cid, "cmd": f"ewfverify {image}", "mcp_tool": "ewf_ewf_verify",
+            "success": True, "evidence_ref": image, "args": json.dumps({"image": image}), "stdout_excerpt": out}
+
+
+def test_a_digesting_tool_binds_its_hash_to_its_one_input_spaced_names_included():
+    """A tool whose registration says it digests its input (digests_input)
+    shows the pair of its one input file and the hash it prints, though no
+    row repeats the name; the name rule stops at a space, so a spaced
+    image name arrives as its last word and still binds. A reader that is
+    no digesting tool (a grep over a log) is held to the row rule."""
+    img = "evidence/CORP-WS01/Jane Doe Laptop.E01"
+    call = _verify(41, img, H1)
+    desc = f"Image integrity verified: ewfverify on Jane Doe Laptop.E01 reports MD5 {H1}, result SUCCESS."
+    assert cs.unshown_pairs(desc, [call]) == []
+    assert hpg.check(_ctx(desc, [call], [41])) is None
+    grep = {"type": "tool_call", "call_id": 42, "cmd": "<py>:strings_strings_grep", "success": True,
+            "args": json.dumps({"file": "analysis/setup.log", "pattern": H1}),
+            "stdout_excerpt": f"2031-03-04 copied payload, MD5 {H1}\n"}
+    other = f"Jane Doe Laptop.E01 has MD5 {H1}."
+    assert cs.unshown_pairs(other, [grep]) != []
+    # Another file than the verified image is not bound by it.
+    assert cs.unshown_pairs(f"backup.E01 has MD5 {H1}.", [call]) != []
+
+
+# ── an import hash is no file digest ───────────────────────────────────────
+
+IMP = hashlib.md5(b"kernel32.exitprocess").hexdigest()
+
+
+def _pe_record(cid, path="analysis/exports/invoice.exe", imphash=IMP):
+    out = {"success": True, "file": path, "size_bytes": 1024, "import_dlls": ["KERNEL32.dll"], "import_count": 1,
+           "imphash": imphash, "imphash_is": "the MD5 of the ordered import list, not of the file: files built "
+                                             "on one import list share it", "hints": []}
+    return {"type": "tool_call", "call_id": cid, "cmd": "<py>:misc_pe_scanner", "success": True,
+            "evidence_ref": path, "args": json.dumps({"file_path": path}), "stdout_excerpt": json.dumps(out)}
+
+
+def test_a_value_written_as_an_import_hash_forms_no_pair():
+    for text in (f"invoice.exe has imphash {IMP}", f"invoice.exe (imphash {IMP})", f"imphash {IMP} (invoice.exe)",
+                 f"The import hash of invoice.exe is {IMP}", f'invoice.exe "imphash": "{IMP}"',
+                 f"{IMP} (imphash of invoice.exe)", f"invoice.exe: hash {IMP} (imphash)"):
+        assert cs.hash_pairs(text) == [], text
+    # A parenthetical that holds a value of its own labels that value only.
+    assert cs.hash_pairs(f"MD5 of invoice.exe is {H1} (imphash: {IMP})") == [(H1, ("invoice.exe",))]
+    # A generic hash word is the nearest label: the file's hash, read the
+    # same way by the pair gate and the typing.
+    assert cs.hash_pairs(f"Unlike its imphash, the file hash of invoice.exe is {H1}") == [(H1, ("invoice.exe",))]
+    # The nearest hash word labels the value, in its own sentence.
+    assert cs.hash_pairs(f"invoice.exe has imphash {IMP} and MD5 {H1}") == [(H1, ("invoice.exe",))]
+    assert cs.hash_pairs(f"No imphash was computed. invoice.exe has hash {H1}") == [(H1, ("invoice.exe",))]
+    assert cs.hash_pairs(f"invoice.exe (MD5 {IMP})") == [(IMP, ("invoice.exe",))]
+    # A named digest before the value outranks a parenthetical after it,
+    # which is then a remark about the file, with or without "hash".
+    for label, value in (("has SHA256", S1), ("MD5", H1), ("MD5 hash", H1), ("has SHA-256 digest", S1)):
+        text = f"invoice.exe {label} {value} (imphash shared with dropper.exe)"
+        assert cs.hash_pairs(text) == [(value, ("invoice.exe",))], text
+
+
+def test_an_import_hash_called_the_files_md5_is_refused_and_told_what_it_is():
+    """The record prints the value as an import hash: it does not show the
+    file with that value as its digest, and the refusal says what the value
+    is and how to write it."""
+    pe = _pe_record(7)
+    assert cs.unshown_pairs(f"invoice.exe (MD5 {IMP})", [pe]) == [(IMP, ("invoice.exe",))]
+    out = hpg.check(_ctx(f"The dropper invoice.exe (MD5 {IMP}) imports only ExitProcess", [pe], [7]))
+    assert out is not None and out["gate"] == "hash_pair_grounding"
+    assert "import hash (imphash)" in out["error"] and "has imphash" in out["error"] and IMP[:16] in out["error"]
+    assert hpg.check(_ctx(f"The dropper invoice.exe has imphash {IMP} and imports only ExitProcess", [pe], [7])) is None
+
+
+def test_a_file_digest_beside_an_import_hash_still_grounds_its_pair():
+    """A row that prints both: the digest pairs with the file, the import
+    hash does not, and a refusal for another reason says nothing of it."""
+    row = _manifest(5, [{"path": "exports/invoice.exe", "md5": H1, "imphash": IMP}])
+    assert hpg.check(_ctx(f"invoice.exe has MD5 {H1}", [row], [5])) is None
+    assert cs.unshown_pairs(f"invoice.exe has MD5 {IMP}", [row]) == [(IMP, ("invoice.exe",))]
+    other = hpg.check(_ctx(f"invoice.exe has MD5 {H2}", [row], [5]))
+    assert other is not None and "imphash" not in other["error"]
+
+
+def test_an_import_hash_is_typed_hex_and_never_a_file_hash_indicator():
+    from core.entities import extract, imphash_labelled
+    from core.indicators import canonical_type, normalize_row
+    from core.ioc_catalog import _candidates
+    text = f"The attacker's dropper invoice.exe has imphash {IMP}"
+    assert f"hex:{IMP}" in extract(text) and f"md5:{IMP}" not in extract(text)
+    assert f"md5:{IMP}" in extract(f"The attacker's dropper invoice.exe has MD5 {IMP}")
+    assert f"hex:{IMP}" in extract(json.dumps({"import_count": 1, "imphash": IMP}))
+    assert ("hash", IMP) not in _candidates(text, set())
+    assert ("hash", IMP) in _candidates(f"The attacker's dropper invoice.exe has MD5 {IMP}", set())
+    assert imphash_labelled(f"import-hash = {IMP}", len("import-hash = "))
+    assert not imphash_labelled(f"imphash {H1} sha256 {S1}", len(f"imphash {H1} sha256 "))
+    for written in (f"{IMP} (imphash of invoice.exe)", f"invoice.exe: hash {IMP} (imphash)"):
+        assert f"hex:{IMP}" in extract(written) and f"md5:{IMP}" not in extract(written), written
+    for written in (f"dropper.exe imphash differs from invoice.exe, whose hash is {H1}",
+                    f"Unlike its imphash, the file hash of invoice.exe is {H1}",
+                    f'{{"imphash_note": "none", "sha256_value": "{S1}"}}'):
+        assert not any(e.startswith("hex:") for e in extract(written)), written
+    assert f"md5:{H1}" in extract(f"MD5 of invoice.exe is {H1} (imphash: {IMP})")
+    # A named digest before the value keeps its type under a trailing
+    # import-hash remark; a generic word alone leaves it to the parenthetical.
+    for label, typed in (("has SHA256", f"sha256:{S1}"), ("MD5", f"md5:{H1}"), ("MD5 hash", f"md5:{H1}"),
+                         ("has SHA-256 digest", f"sha256:{S1}"), ("md5_checksum:", f"md5:{H1}")):
+        written = f"invoice.exe {label} {typed.split(':')[1]} (imphash matches dropper.exe)"
+        got = extract(written)
+        assert typed in got and not any(e.startswith("hex:") for e in got), written
+    # A typed indicator: accepted, as a pattern over files, never the hash type.
+    for name in ("imphash", "import hash", "Import-Hash"):
+        assert canonical_type(name) == "pattern"
+    row, why = normalize_row({"type": "imphash", "value": IMP, "side": "attacker"})
+    assert why == "" and row["type"] == "pattern" and row["value"] == IMP
+    # The indicator export writes an MD5 pattern for the hash category only.
+    from tools.export_tools import _stix_kind
+    assert _stix_kind({"category": "hash", "value": IMP}) == "md5"
+    assert _stix_kind({"category": row["type"], "value": IMP}) == ""
+
+
+def test_an_import_hash_is_no_claim_anchor():
+    """Files built on one import list share the value: two claims about two
+    of them, run by one account, are not one finding written twice."""
+    from core.claim_graph import anchors_agree, statement_anchor_kinds as kinds
+    sid = "S-1-5-21-1-2-3-1001"
+    for label in ("imphash {}", "{} (imphash)"):
+        a = kinds(f"dropper.exe has {label.format(IMP)}, run by {sid}")
+        b = kinds(f"invoice.exe has {label.format(IMP)}, run by {sid}")
+        assert not anchors_agree(a, b) and ("digest", IMP) not in a
+    assert anchors_agree(kinds(f"dropper.exe has MD5 {IMP}, run by {sid}"),
+                         kinds(f"invoice.exe has MD5 {IMP}, run by {sid}"))
+    # A file's named digest stays its anchor under a trailing import-hash remark.
+    assert ("digest", H1) in kinds(f"dropper.exe has MD5 hash {H1} (imphash shared with invoice.exe)")

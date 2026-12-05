@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from plugins.timeline_builder.config import TimelineConfig
-from plugins.timeline_builder.mapper.forensic import MapContext, _basename
+from plugins.timeline_builder.mapper.forensic import MapContext, _basename, cut, render_fields
 from plugins.timeline_builder.mapper.readers import _normalize_ts
 from plugins.timeline_builder.models import EvidenceRecord, NormalizedTimelineEvent
 
@@ -39,7 +39,7 @@ def map_mft_record(
     if config.mft_extensions and ext not in config.mft_extensions:
         return []
     full_path = f"{parent}\\{name}" if parent and parent != "." else name
-    host = rec.host or _host_from_path(rec.artifact_path)
+    host = rec.host or ctx.host or _host_from_path(rec.artifact_path)
     out: list[NormalizedTimelineEvent] = []
     for col, event_type, title_prefix in _MFT_TS_FIELDS:
         if col not in config.mft_timestamp_fields:
@@ -49,10 +49,9 @@ def map_mft_record(
             continue
         if not config.passes_filter(event_type):
             continue
-        desc = f"Path: {full_path}"
         size = f.get("FileSize")
-        if size not in (None, ""):
-            desc += f"; Size: {size}"
+        fields = {"Path": cut(full_path), **({"Size": cut(size)} if size not in (None, "") else {})}
+        desc = render_fields(fields)
         record_ref = f"{rec.artifact_path}:{rec.line_number}:{col}:{name}"
         out.append(NormalizedTimelineEvent(
             timestamp=ts,
@@ -66,7 +65,7 @@ def map_mft_record(
             original_tool=ctx.original_tool,
             evidence_reference=ctx.evidence_reference,
             record_ref=record_ref,
-            facts={"path": full_path, "extension": ext, "column": col},
+            facts={"path": full_path, "extension": ext, "column": col, "fields": fields},
         ))
     return out
 
@@ -85,16 +84,17 @@ def map_prefetch_record(
     if not config.passes_filter(event_type):
         return None
     run_count = f.get("RunCount") or f.get("Run Count")
-    desc = f"Executable: {exe}"
+    fields = {"Executable": cut(exe)}
     if run_count not in (None, ""):
-        desc += f"; Run count: {run_count}"
+        fields["Run count"] = cut(run_count)
     src_pf = str(f.get("SourceFilename") or rec.source_file or "").strip()
     if src_pf:
-        desc += f"; Prefetch file: {_basename(src_pf)}"
+        fields["Prefetch file"] = cut(_basename(src_pf))
+    desc = render_fields(fields)
     record_ref = f"{rec.artifact_path}:{rec.line_number}:{exe}"
     return NormalizedTimelineEvent(
         timestamp=ts,
-        host=rec.host or _host_from_path(rec.artifact_path),
+        host=rec.host or ctx.host or _host_from_path(rec.artifact_path),
         user=rec.user,
         event_type=event_type,
         title=f"Process executed: {exe}",
@@ -104,7 +104,7 @@ def map_prefetch_record(
         original_tool=ctx.original_tool,
         evidence_reference=ctx.evidence_reference,
         record_ref=record_ref,
-        facts={"executable": exe, "run_count": run_count},
+        facts={"executable": exe, "run_count": run_count, "fields": fields},
     )
 
 
@@ -160,18 +160,17 @@ def map_registry_record(
     if not config.passes_filter(event_type):
         return None
 
-    parts: list[str] = []
+    fields: dict[str, str] = {}
     if program:
-        parts.append(f"Program: {program}")
+        fields["Program"] = cut(program)
     if image and image != program:
-        parts.append(f"Image: {image}")
-    if key_path:
-        parts.append(f"Key: {key_path[:200]}")
-    desc = "; ".join(parts) or f"Registry activity under {key_path[:120]}"
+        fields["Image"] = cut(image)
+    fields["Key"] = key_path[:200]
+    desc = render_fields(fields)
     record_ref = f"{rec.artifact_path}:{rec.line_number}:{sid}:{program or image}"
     return NormalizedTimelineEvent(
         timestamp=ts,
-        host=rec.host or _host_from_path(rec.artifact_path),
+        host=rec.host or ctx.host or _host_from_path(rec.artifact_path),
         user=rec.user,
         event_type=event_type,
         title=title,
@@ -181,7 +180,59 @@ def map_registry_record(
         original_tool=ctx.original_tool,
         evidence_reference=ctx.evidence_reference,
         record_ref=record_ref,
-        facts={"key_path": key_path, "program": program, "image": image},
+        facts={"key_path": key_path, "program": program, "image": image, "fields": fields},
+    )
+
+
+# The reason flags of a change-journal record as MFTECmd prints them, joined
+# by "|" (the USN_REASON_* names of the NTFS documentation without the
+# prefix): which of them make the record a creation, a deletion or a rename.
+# Every other reason (data overwrite or extend, attribute, security or
+# stream changes, close) is a modification. A record that both creates and
+# deletes (a temp file within one journal run) is the deletion: the file is
+# gone. Published format knowledge, like the MFT columns above.
+_USN_DELETE = ("FileDelete",)
+_USN_RENAME = ("RenameOldName", "RenameNewName")
+_USN_CREATE = ("FileCreate",)
+_USN_SOURCE = "NTFS USN Journal"
+
+
+def map_usn_record(
+    rec: EvidenceRecord,
+    ctx: MapContext,
+    config: TimelineConfig,
+) -> NormalizedTimelineEvent | None:
+    f = rec.fields
+    name = str(f.get("Name") or "").strip()
+    reasons = [r.strip() for r in str(f.get("UpdateReasons") or "").split("|") if r.strip()]
+    if not name or not rec.timestamp:
+        return None
+    if any(r in _USN_DELETE for r in reasons):
+        event_type, title = "file_deleted", "File deleted"
+    elif any(r in _USN_RENAME for r in reasons):
+        event_type, title = "file_renamed", "File renamed"
+    elif any(r in _USN_CREATE for r in reasons):
+        event_type, title = "file_created", "File created"
+    else:
+        event_type, title = "file_modified", "File modified"
+    if not config.passes_filter(event_type):
+        return None
+    parent = str(f.get("ParentPath") or "").strip()
+    full_path = f"{parent}\\{name}" if parent and parent != "." else name
+    fields = {"Path": cut(full_path), "Reasons": cut("|".join(reasons) or "none stated")}
+    return NormalizedTimelineEvent(
+        timestamp=rec.timestamp,
+        host=rec.host or ctx.host,
+        user=rec.user,
+        event_type=event_type,
+        title=f"{title}: {name}",
+        description=render_fields(fields),
+        source_artifact=_USN_SOURCE,
+        source_identifier="USN-UpdateTimestamp",
+        original_tool=ctx.original_tool,
+        evidence_reference=ctx.evidence_reference,
+        record_ref=f"{rec.artifact_path}:{rec.line_number}:UpdateTimestamp",
+        facts={"path": full_path, "reasons": reasons, "column": "UpdateTimestamp", "fields": fields},
     )
 
 
@@ -202,12 +253,13 @@ def map_tabular_session_record(
     """Remote-session / SIEM-without-EID / session CSV rows."""
     if not config.passes_filter("session_activity", None):
         return None
-    desc = str(rec.fields.get("_seed_desc") or "").strip()
+    fields = {str(k): cut(v) for k, v in (rec.fields.get("_seed_fields") or {}).items()}
+    desc = "; ".join(f"{k}={v}" for k, v in fields.items())
     if not desc:
         desc = f"Session/tabular event from {_basename(rec.artifact_path)}"
     return NormalizedTimelineEvent(
         timestamp=rec.timestamp,
-        host=rec.host,
+        host=rec.host or ctx.host,
         user=rec.user,
         event_type="session_activity",
         title="Session / tabular event",
@@ -217,7 +269,7 @@ def map_tabular_session_record(
         original_tool=ctx.original_tool,
         evidence_reference=ctx.evidence_reference,
         record_ref=f"{rec.artifact_path}:{rec.line_number}",
-        facts={"line": rec.line_number},
+        facts={"line": rec.line_number, "fields": fields},
     )
 
 
@@ -237,5 +289,8 @@ def map_artifact_records(
         return [ev] if ev else []
     if kind == "tabular_session":
         ev = map_tabular_session_record(rec, ctx, config)
+        return [ev] if ev else []
+    if kind == "usn":
+        ev = map_usn_record(rec, ctx, config)
         return [ev] if ev else []
     return []

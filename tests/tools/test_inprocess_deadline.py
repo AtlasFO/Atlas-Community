@@ -251,3 +251,262 @@ def test_the_filters_rows_are_kept_on_its_own_entry(case, monkeypatch):
     kept = entry.get("stdout_excerpt") or open(entry["stdout_file"]).read()
     assert r["events"] and all(ev.split("<Data>")[1].split("</Data>")[0] in kept for ev in r["events"])
     assert entry.get("output_hash") != "blake2b:" + hashlib.blake2b(b"", digest_size=32).hexdigest()
+
+
+# ── the scan stamp: how much of its log a record loop read ─────────────────
+
+def _entry(cid):
+    return next(e for e in elog.log._entries if e.get("call_id") == cid)
+
+
+def _scan(r):
+    return _entry(r["_atlas_call_id"]).get("scan")
+
+
+def test_a_capped_page_stamps_its_extent_and_the_chain_ends_unstamped(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from tools.misc import evtx_filter
+    p1 = evtx_filter(evtx, "1001", max_results=4)
+    s1 = _scan(p1)
+    assert s1["from"] == [0, 0] and s1["to"] == [1, 1] and s1["end"] is False
+    assert s1["file"] == __import__("os").path.realpath(evtx) and s1["tool"] == "misc.evtx_filter"
+    assert s1["query"] == {"event_ids": "1001"} and (s1["done"], s1["total"], s1["step"]) == (11, 30, 11)
+    assert s1["args"] == {"evtx_path": evtx, "event_ids": "1001", "max_results": 4}
+    p2 = evtx_filter(evtx, "1001", max_results=4, resume_from=p1["resume"]["resume_from"])
+    s2 = _scan(p2)
+    assert s2["from"] == [0, 0] and s2["to"] == [2, 3] and s2["done"] == 23      # the chain's start, inherited
+    assert s2["step"] == 12                                                       # this call's own records
+    p3 = evtx_filter(evtx, "1001", max_results=4, resume_from=p2["resume"]["resume_from"])
+    assert p3["success"] is True and p3["cap_hit"] is False and _scan(p3) is None  # whole: from the start to the end
+    assert _scan(evtx_filter(evtx, "1001")) is None                               # one call to the end: as before
+
+
+def test_a_cursor_no_page_ends_at_begins_its_own_chain(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from tools.misc import evtx_filter
+    r = evtx_filter(evtx, "1001", resume_from="1:0")
+    s = _scan(r)
+    assert r["success"] is True and s["from"] == [1, 0] and s["end"] is True and s["done"] == 20
+
+
+def test_another_query_on_a_cursor_starts_its_own_chain(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from tools.misc import evtx_dump, evtx_filter
+    p1 = evtx_filter(evtx, "1001", max_results=4)
+    cur = p1["resume"]["resume_from"]
+    other = _scan(evtx_filter(evtx, "1000", resume_from=cur))
+    assert other["from"] == [1, 1] and other["end"] is True                      # not whole for 1000
+    windowed = _scan(evtx_filter(evtx, "1001", resume_from=cur, time_start="2031-01-01"))
+    assert windowed["from"] == [1, 1] and windowed["query"] == {"event_ids": "1001", "time_start": "2031-01-01"}
+    assert _scan(evtx_dump(evtx, resume_from=cur, max_records=100))["from"] == [1, 1]
+
+
+def test_the_same_cursor_on_another_log_does_not_chain(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    other = root / "evidence" / "System.evtx"
+    other.write_bytes(b"ElfFile\x00" + b"\x00" * 64)
+    from tools.misc import evtx_filter
+    cur = evtx_filter(evtx, "1001", max_results=4)["resume"]["resume_from"]
+    assert _scan(evtx_filter(str(other), "1001", resume_from=cur))["from"] == [1, 1]
+
+
+def test_a_cap_on_the_last_record_ends_its_chain_on_the_resume(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from tools.misc import evtx_dump, evtx_filter
+    p1 = evtx_filter(evtx, "1002", max_results=10)          # its tenth match is the log's last record
+    assert p1["cap_hit"] is True and _scan(p1)["to"] == [2, 10]
+    end = evtx_filter(evtx, "1002", max_results=10, resume_from=p1["resume"]["resume_from"])
+    assert end["success"] is True and end["events_scanned"] == 0 and _scan(end) is None
+    e = _entry(end["_atlas_call_id"])
+    assert e["exit_code"] == 0 and not e.get("failure_class")
+    d1 = evtx_dump(evtx, max_records=30)
+    assert d1["truncated"] is False and _scan(d1) is None
+    # The filter's cursor handed to the dump is no page of the dump's: a
+    # chain of its own that read nothing, never a result.
+    tail = evtx_dump(evtx, resume_from="2:10")
+    assert tail["success"] is False and tail["records_returned"] == 0 and _scan(tail)["from"] == [2, 10]
+    assert "read no record" in tail["error"]
+
+
+def test_a_cursor_that_continues_no_scan_from_the_start_and_reads_nothing_is_no_view(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from tools._gates.citation_support import complete_view
+    from tools.misc import _CUT_CALLS, _cut_key, evtx_filter
+    key = _cut_key("evtx_filter", __import__("os").path.realpath(evtx), (1001,), "", "", 200)
+    _CUT_CALLS[key] = {"resume": {"resume_from": "1:1"}}
+    try:
+        # A cursor past the last record that no page of this log ended at.
+        far = evtx_filter(evtx, "1001", resume_from="7:0")
+        e = _entry(far["_atlas_call_id"])
+        assert far["success"] is False and far["events_scanned"] == 0 and complete_view(e) is False
+        assert e["exit_code"] == 1 and "read no record" in far["error"] and "without resume_from" in far["error"]
+        assert e["scan"]["from"] == [7, 0]                 # stamped: an attempt in every crediting lane
+        assert key in _CUT_CALLS                           # a remembered cut of the same call stands
+    finally:
+        _CUT_CALLS.pop(key, None)
+    # A chain begun past the start that stops on the last record: its
+    # resume reads nothing and ends no scan of the whole log.
+    mid = evtx_filter(evtx, "1002", max_results=7, resume_from="1:1")
+    assert mid["cap_hit"] is True and _scan(mid)["to"] == [2, 10]
+    tail = evtx_filter(evtx, "1002", max_results=7, resume_from="2:10")
+    assert tail["success"] is False and _scan(tail)["from"] == [1, 1]
+    assert complete_view(_entry(tail["_atlas_call_id"])) is False
+
+
+def test_a_chain_from_the_start_is_taken_before_a_later_one_that_stops_on_the_same_record(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from tools.misc import evtx_filter
+    p1 = evtx_filter(evtx, "1002", max_results=10)          # from the start, stops on the last record
+    mid = evtx_filter(evtx, "1002", max_results=7, resume_from="1:1")
+    assert _scan(p1)["to"] == _scan(mid)["to"] == [2, 10] and _scan(mid)["from"] == [1, 1]
+    end = evtx_filter(evtx, "1002", max_results=10, resume_from="2:10")
+    assert end["success"] is True and _scan(end) is None    # the whole chain stays whole
+
+
+def test_a_budget_the_call_gave_is_kept_for_the_next_page(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from core.coverage_ledger import page_call
+    from tools.misc import evtx_filter
+    s = _scan(evtx_filter(evtx, "1001", max_results=4, wall_clock_budget_s=300))
+    assert s["args"]["wall_clock_budget_s"] == 300 and "wall_clock_budget_s=300" in page_call(s)
+
+
+def test_an_inline_dump_cap_stamps_the_record_it_did_not_take(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from tools.misc import evtx_dump
+    r = evtx_dump(evtx, max_records=5)
+    s = _scan(r)
+    assert r["truncated"] is True and s["from"] == [0, 0] and s["to"] == [0, 5] and s["done"] == 5
+    assert s["tool"] == "misc.evtx_dump" and s["query"] == {} and s["args"] == {"evtx_path": evtx, "max_records": 5}
+    rest = evtx_dump(evtx, max_records=100, resume_from="0:5")
+    assert _scan(rest) is None and rest["records_returned"] == 25
+
+
+def test_a_deadline_cut_stamps_its_failed_entry_and_the_resume_ends_the_chain(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    monkeypatch.setattr("core.timeout.evtx_deadline_seconds", lambda *a, **k: 8)
+    _clock(monkeypatch)
+    from tools.misc import evtx_filter
+    cut = evtx_filter(evtx, "1001")
+    s = _scan(cut)
+    assert cut["success"] is False and s["to"] == [int(x) for x in cut["resume"]["resume_from"].split(":")]
+    assert s["from"] == [0, 0] and s["end"] is False
+    cursor = cut["resume"]["resume_from"]
+    while True:
+        nxt = evtx_filter(evtx, "1001", resume_from=cursor)
+        if not nxt.get("incomplete"):
+            break
+        assert _scan(nxt)["from"] == [0, 0]
+        cursor = nxt["resume"]["resume_from"]
+    assert nxt["success"] is True and _scan(nxt) is None
+
+
+def test_the_stamp_is_written_with_the_deadline_off(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    monkeypatch.setenv("ATLAS_INPROCESS_DEADLINE", "0")
+    from tools.misc import evtx_filter
+    r = evtx_filter(evtx, "1001", max_results=4)
+    assert "resume" not in r and _scan(r)["to"] == [1, 1]
+    nxt = evtx_filter(evtx, "1001", max_results=4, resume_from="1:1")
+    assert _scan(nxt)["from"] == [0, 0]
+
+
+def test_unreadable_chunk_headers_leave_the_counts_out_never_the_chain(case, monkeypatch):
+    root, evtx = case
+    renders: list[int] = []
+
+    class _Wrapped(_Chunk):
+        # The header's numbering wraps inside the chunk: it counts none.
+        def log_first_record_number(self):
+            return 9
+
+        def log_last_record_number(self):
+            return 2
+
+    class _Evtx:
+        def __init__(self, _path):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def chunks(self):
+            return iter([_Chunk(21, 30, renders), _Wrapped(1, 10, renders)])
+    import Evtx.Evtx
+    monkeypatch.setattr(Evtx.Evtx, "Evtx", _Evtx)
+    from tools.misc import evtx_filter
+    p1 = evtx_filter(evtx, "1001", max_results=3)
+    s = _scan(p1)
+    assert s["to"] == [0, 8] and s["done"] is None and s["total"] is None
+    end = evtx_filter(evtx, "1001", max_results=30, resume_from=p1["resume"]["resume_from"])
+    assert end["success"] is True and _scan(end) is None
+
+
+def test_a_resume_after_a_restart_continues_the_chain_from_the_trace(case, monkeypatch, tmp_path):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from tools.misc import evtx_filter
+    p1 = evtx_filter(evtx, "1001", max_results=4)
+    trace = elog.log.trace_path()
+    fresh = elog.ExecutionLog()
+    fresh.configure("CASE-A", trace, save_session=False)
+    monkeypatch.setattr(elog, "log", fresh)
+    p2 = evtx_filter(evtx, "1001", max_results=4, resume_from=p1["resume"]["resume_from"])
+    assert next(e for e in fresh._entries if e.get("call_id") == p2["_atlas_call_id"])["scan"]["from"] == [0, 0]
+
+
+def test_with_no_live_trace_a_resume_begins_at_its_cursor(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from tools import misc
+    monkeypatch.setattr(elog.log, "trace_path", lambda: None)
+    assert misc._chain_start("misc.evtx_filter", evtx, {"event_ids": "1001"}, (1, 1)) == (1, 1)
+
+
+def test_the_stamp_is_on_the_entry_when_it_is_appended(case, monkeypatch):
+    """Written with the record, never after it: no reader of the trace sees
+    a page without its stamp."""
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    seen: list[dict] = []
+    real = elog.log._append_entry
+    monkeypatch.setattr(elog.log, "_append_entry", lambda e: (seen.append(dict(e)), real(e))[1])
+    from tools.misc import evtx_filter
+    evtx_filter(evtx, "1001", max_results=4)
+    assert [e for e in seen if e.get("type") == "tool_call"][-1]["scan"]["to"] == [1, 1]
+
+
+def test_a_chain_that_reaches_the_end_closes_its_item_and_leaves_its_filter_on_the_log(case, monkeypatch):
+    root, evtx = case
+    _fake_log(monkeypatch, [])
+    from core.artifact_value import high_value_state
+    from tools.misc import evtx_filter
+    item = elog.log.add_work_item("plan", ["task-0001"], "misc_evtx_filter", {"path": "evidence/Application.evtx"},
+                                  "the application log")
+    p1 = evtx_filter(evtx, "1002", max_results=10)              # the cap falls on the log's last record
+    elog.log.close_items_for_call("misc_evtx_filter", {"evtx_path": evtx}, [_entry(p1["_atlas_call_id"])])
+    assert item["status"] == "due" and item["paged"]["to"] == [2, 10]
+    hv = [i for i in high_value_state(root)["items"] if i["name"] == "Application.evtx"]
+    assert hv and all(i["state"] == "open" and i["read_in_part"]["to"] == [2, 10] for i in hv)
+    end = evtx_filter(evtx, "1002", max_results=10, resume_from=p1["resume"]["resume_from"])
+    elog.log.close_items_for_call("misc_evtx_filter", {"evtx_path": evtx}, [_entry(end["_atlas_call_id"])])
+    assert item["status"] == "resolved" and item["basis_call_id"] == end["_atlas_call_id"]
+    # The call is done; the chain showed only event id 1002's records, so the
+    # log is read in part (tools.misc._read_filter), never read whole.
+    hv = [i for i in high_value_state(root)["items"] if i["name"] == "Application.evtx"]
+    assert hv and all(i["state"] == "open" and i["read_in_part"]["kind"] == "filter"
+                      and i["read_in_part"]["filters"] == ["event ids 1002"] for i in hv)

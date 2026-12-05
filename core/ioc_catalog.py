@@ -190,6 +190,36 @@ _EXECUTABLE_RE = re.compile(
     r"(?i)\.(exe|dll|sys|ps1|bat|cmd|vbs|js|scr|jar|py|sh|elf|msi)$")
 _ACCOUNT_PATH_RE = re.compile(r"(?i)[\\/]users[\\/]([^\\/\s]{2,64})[\\/]")
 _HOME_PATH_RE = re.compile(r"(?i)[\\/]home[\\/]([^\\/\s]{2,64})[\\/]")
+
+
+def paired_quotes(bound: int) -> str:
+    """A quoted value of 2 to `bound` characters, one capture group per
+    quote form: "...", “...”, '...', ‘...’ and, for both single pairs, a
+    one-word value before a possessive ('jdoe's, ‘jdoe’s). Each opener
+    closes only on its own closer, so the value may hold the other quotes
+    ('user "O'Neil"'). In a single-quote pair a quote with a letter on both
+    sides is an apostrophe inside the name ('O'Neil', ‘O’Neil’) and the
+    closer is a quote not followed by a letter, or a quote before a lone
+    "s" when the value is one word. The value holds a letter or a digit: a
+    blank or punctuation-only value is no name. A reader takes the one
+    group that matched.
+    Limits: a mixed pair ("jane.doe”) and other quote styles („...“, «...»)
+    are not read; a quoted name of several words before a possessive
+    ('Jane Doe's) is not read, because its closer cannot be told from an
+    apostrophe later in the sentence."""
+    n = "{2,%d}" % bound
+    letter = r"[^\W\d_]"
+
+    def single(o: str, c: str) -> str:
+        apos = r"(?<=%s)%s(?=%s)" % (letter, c, letter)
+        head = r"%s(?=[^%s\n]*[^\W_])" % (o, c)
+        whole = r"%s((?:[^%s\n]|%s)%s)%s(?!%s)" % (head, c, apos, n, c, letter)
+        word = r"%s((?:[^%s\s]|%s)%s)%s(?=s(?!%s))" % (head, c, apos, n, c, letter)
+        return "|" + whole + "|" + word
+    return (r'"(?=[^"\n]*[^\W_])([^"\n]%s)"|“(?=[^”\n]*[^\W_])([^”\n]%s)”' % (n, n)
+            + single("'", "'") + single("‘", "’"))
+
+
 # "the tempadmin account", "user Jane.Doe" — but only when the token
 # actually looks like a principal. The looser form of this rule harvested
 # "user data" -> data and "account or" -> or.
@@ -197,9 +227,19 @@ _HOME_PATH_RE = re.compile(r"(?i)[\\/]home[\\/]([^\\/\s]{2,64})[\\/]")
 # harvested the preceding adjective — "encrypted user data" -> encrypted.
 # The capture spans a backslash so "user EXAMPLE\jane.doe" is read
 # whole; stopping at the separator harvested the *domain* as the principal.
+# A quoted value is taken whole up to its closing quote (paired_quotes): the
+# writer's quotes are its boundary, so 'user "Jane Doe"' is one name.
 _NAMED_USER_RE = re.compile(
     r"(?i)\b(?:account|user|username|principal)\s+"
-    r"['\"]?([A-Za-z][\w.$\\-]{2,63})['\"]?")
+    r"(?:" + paired_quotes(64) + r"|([A-Za-z][\w.$\\-]{2,63}))")
+
+
+def named_user(m: re.Match) -> tuple[str, int]:
+    """The name an _NAMED_USER_RE match holds and where it starts: the
+    quoted value whole, else the bare token (exactly one group matched)."""
+    return m.group(m.lastindex).strip(), m.start(m.lastindex)
+
+
 # A principal is written like a name, not like ordinary prose. Quoted, or
 # qualified (DOMAIN\user, first.last), or capitalised, or carrying a digit
 # — anything else after "account"/"user" is the next English word, which is
@@ -217,7 +257,7 @@ def written_as_principal(token: str, statement: str) -> bool:
     if _PRINCIPAL_SHAPE_RE.search(token):
         return True
     esc = re.escape(token)
-    return bool(re.search(r"(?i)['\"`]%s['\"`]|[\\/]%s\b" % (esc, esc), statement))
+    return bool(re.search(r"(?i)['\"`‘’“”]%s['\"`‘’“”]|[\\/]%s\b" % (esc, esc), statement))
 
 # Extensions that make a token genuinely a file. Without this check
 # core.entities' filename shape (name.ext) claims "john.roe" and
@@ -356,6 +396,35 @@ def _host_of(value: str) -> str:
     return v.split(":")[0].rstrip(".")
 
 
+def url_host(value: str) -> str:
+    """The one short term that stands for a URL where its full text cannot
+    (a listing path for the leave sweep, a search term for the pivot
+    ledger): its host (_host_of: lowered, userinfo and port cut) when it is
+    a dotted name, an IPv4 address or an IPv6 literal. "" for a single-label
+    host ("localhost", an intranet name: a word any path or row can hold),
+    for an address that names no peer (loopback, link-local, unspecified,
+    multicast, broadcast and reserved space, IPv4 and IPv6: every host's own
+    tables hold these, and the pivot ledger refuses them as addresses) and
+    for a value that is no URL or names no host. A private address is a
+    peer and stays a term. Never the file or folder its path ends in: a file
+    of that name stands on any volume and in any table. A path or a row that
+    holds the host followed by the URL's path tail holds the host, so the
+    one term reads both. A backslash separates like a slash, as a browser
+    reads it."""
+    import ipaddress
+
+    from core.indicators import _never_block
+    text = str(value or "").replace("\\", "/").split("#", 1)[0]
+    host = _host_of(text) if "://" in text else ""
+    if "." not in host and ":" not in host:
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return "" if ip.is_loopback or ip.is_link_local or _never_block(host) else host
+
+
 def _carries(name: str, term: str) -> bool:
     """A file name carries a tool term between non-letters ("psexec" in
     "psexec64.exe"; "net" is not in "magnet.exe")."""
@@ -408,13 +477,12 @@ def _normalize_statement(text: str) -> str:
     Doubled backslashes (``C:\\\\Users\\\\x``) hid a staging location from
     the role test; but collapsing them everywhere also turned a real UNC
     path (``\\\\srv01\\c$``) into a local one and lost the host. The
-    same rule as core.entities.extract: collapse only when the text has no
-    single backslash at all — then every pair is an escape.
+    rule core.entities.extract applies too (core.json_text.undoubled):
+    collapse only when the text has no single backslash at all — then
+    every pair is an escape.
     """
-    text = str(text or "")
-    if "\\\\" in text and not re.search(r"(?<!\\)\\(?!\\)", text):
-        text = text.replace("\\\\", "\\")
-    return text
+    from core.json_text import undoubled
+    return undoubled(text)
 
 
 _EXT_PATTERN_RE = re.compile(r"(?i)(?:^|[\s(])(\*?\.[a-z0-9]{2,8})\b")
@@ -466,6 +534,13 @@ class Ioc:
     prose_role: str = ""
     named_by: list[str] = field(default_factory=list)
     search_status: str = ""
+    # The entity step's own fields (typed_entities): the sides its typed
+    # rows state where they do not agree ([claim, side]), the outside
+    # system an attacker account exists on, and the other digests of the
+    # file a hash row names.
+    dispute: list[list[str]] = field(default_factory=list)
+    at: str = ""
+    digests: list[str] = field(default_factory=list)
 
     def key(self) -> tuple[str, str]:
         return (self.category, self.value.lower())
@@ -484,6 +559,7 @@ class Ioc:
             "mark": self.mark, "mark_kind": self.mark_kind, "role_label": self.role_label,
             "prose_role": self.prose_role,
             "named_by": list(self.named_by), "search_status": self.search_status,
+            "dispute": [list(d) for d in self.dispute], "at": self.at, "digests": list(self.digests),
         }
 
 
@@ -499,12 +575,15 @@ def _fold(target: Ioc, ioc: Ioc) -> None:
     for h in ioc.hosts:
         if h not in target.hosts:
             target.hosts.append(h)
+    # What a typed row states (its role, side, use and why) is its own
+    # basis: the wording of a belief that only names the value changes none.
+    stated = target.source == "typed" and ioc.source != "typed"
     for w in ioc.why:
-        if w not in target.why:
+        if w not in target.why and not stated:
             target.why.append(w)
     if _CONFIDENCE_RANK.get(ioc.confidence, 0) > _CONFIDENCE_RANK.get(target.confidence, 0):
         target.confidence = ioc.confidence
-    if _ROLE_ORDER.index(ioc.role) < _ROLE_ORDER.index(target.role):
+    if not stated and _ROLE_ORDER.index(ioc.role) < _ROLE_ORDER.index(target.role):
         target.role = ioc.role
     if ioc.source == "typed" and target.source != "typed":
         target.source, target.side, target.use = ioc.source, ioc.side, list(ioc.use)
@@ -523,6 +602,17 @@ def _fold(target: Ioc, ioc: Ioc) -> None:
     for n in ioc.named_by:
         if n not in target.named_by:
             target.named_by.append(n)
+
+
+def _repeat(target: Ioc, claim_ids: Iterable[str]) -> None:
+    """A belief or a step names a value a typed row already carries: the
+    row gains that finding and the count, nothing else. The words around a
+    repeat state no role, and the host of the belief that repeats a value
+    is not a place the value was seen."""
+    target.count += 1
+    for cid in claim_ids:
+        if cid and cid not in target.claim_ids:
+            target.claim_ids.append(cid)
 
 
 _EXEC_TYPES = frozenset({"file", "path", "hash"})
@@ -554,28 +644,46 @@ def _typed_role(side: str, kind: str, value: str, named: bool) -> str:
 _USE_RANK = {u: i for i, u in enumerate(("block", "contain", "hunt", "request", "identify", "scope", "review"))}
 
 
+def _row_forms(kind: str, value: Any, *, local: bool = True) -> set[str]:
+    """Every lower-cased form a typed value takes in prose: the value, a
+    URL's or address's host, an ip:port's address. ``local`` adds the forms
+    that hold only beside the row in its own finding: a path's file name
+    and profile name, a mail address's host, and the host of a URL or an
+    ip:port that carries a published shared-infrastructure mark
+    (core.indicators.shared_mark). Elsewhere these name another file of
+    that name (a typed path is often a system binary's name in the wrong
+    folder), another account, the provider, and the service everyone uses
+    rather than the attacker's place on it."""
+    v = str(value or "").lower()
+    if not v:
+        return set()
+    out = {v}
+    if kind in ("path", "file") and local:
+        norm = v.replace("\\", "/")
+        parts = [x for x in norm.split("/") if x]
+        if parts:
+            out.add(parts[-1])
+        m = re.search(r"/(?:users|home|documents and settings)/([^/]+)/", norm)
+        if m:
+            out.add(m.group(1))
+    if kind in ("url", "domain", "ip") or (local and kind == "email"):
+        host = _host_of(v)
+        if local or host == v:
+            out.add(host)
+        else:
+            from core.indicators import shared_mark
+            if not shared_mark("ip" if kind == "ip" else kind, host if kind == "ip" else v):
+                out.add(host)
+    return out
+
+
 def _typed_value_forms(rows: list[dict[str, Any]]) -> set[str]:
-    """Every lower-cased form a typed row's value takes in prose: the value,
-    a path's file name and profile name, a URL's or address's host, an
-    ip:port's address. A prose candidate equal to one of them repeats the
-    typed row instead of asking for a review of its own."""
+    """The forms of a finding's own typed rows (_row_forms): a prose
+    candidate of that finding equal to one of them repeats the typed row
+    instead of asking for a review of its own."""
     out: set[str] = set()
     for r in rows:
-        v = str(r.get("value") or "").lower()
-        if not v:
-            continue
-        out.add(v)
-        kind = str(r.get("type") or "")
-        if kind in ("path", "file"):
-            norm = v.replace("\\", "/")
-            parts = [x for x in norm.split("/") if x]
-            if parts:
-                out.add(parts[-1])
-            m = re.search(r"/(?:users|home|documents and settings)/([^/]+)/", norm)
-            if m:
-                out.add(m.group(1))
-        if kind in ("url", "email", "domain", "ip"):
-            out.add(_host_of(v))
+        out |= _row_forms(str(r.get("type") or ""), r.get("value"))
     return out
 
 
@@ -950,6 +1058,9 @@ def _candidates(statement: str, tool_terms: set[str]) -> list[tuple[str, str]]:
                     cat = "file"         # a renamed document the domain shape caught
                 elif kind not in ("domain", "internal"):
                     return
+        elif cat == "url":
+            if not _url_host_ok(_host_of(low)):
+                return
         elif cat == "email":
             # The part after "@" is a host, judged as a URL's host is and never
             # by the file-name rules (pl, sh, so, md and zip are extensions and
@@ -1002,7 +1113,9 @@ def _candidates(statement: str, tool_terms: set[str]) -> list[tuple[str, str]]:
             elif kind == "email":
                 add("email", value)
             elif kind == "url":
-                add("domain", value)
+                # A URL is one value of its own type; a scheme-less form is
+                # judged as the name it is.
+                add("url" if "://" in value else "domain", value)
             elif kind == "file":
                 add("file", value)
             elif kind in ("md5", "sha1", "sha256"):
@@ -1015,7 +1128,7 @@ def _candidates(statement: str, tool_terms: set[str]) -> list[tuple[str, str]]:
         for m in rx.finditer(statement):
             add("account", m.group(1))
     for m in _NAMED_USER_RE.finditer(statement):
-        token = (m.group(1) or "").rstrip("\\").split("\\")[-1]
+        token = named_user(m)[0].rstrip("\\").split("\\")[-1]
         if token and written_as_principal(token, statement):
             add("account", token)
 
@@ -1038,6 +1151,11 @@ def _candidates(statement: str, tool_terms: set[str]) -> list[tuple[str, str]]:
             ext = m.group(1)
             if not ext.lower().endswith((".exe", ".dll", ".sys")):
                 add("pattern", ext if ext.startswith("*") else "*" + ext)
+    # The host of a URL the statement writes is that URL, not a second
+    # value: the name alone would be typed again as a domain or a file.
+    url_hosts = {_host_of(v) for c, v in out if c == "url"}
+    if url_hosts:
+        out = [(c, v) for c, v in out if not (c in ("domain", "file") and v.lower() in url_hosts)]
     return out
 
 
@@ -1126,9 +1244,15 @@ def standing_of(sightings: list[dict] | None, claim_hosts: Iterable[str]) -> str
     if any(s.get("cited") for s in located):
         return "cited"
     hosts = {str(h).lower() for h in claim_hosts if h}
-    if any(str(s.get("host") or "").lower() in hosts for s in located if s.get("host")):
+    if any(str(h or "").lower() in hosts for s in located for h in _sighting_hosts(s)):
         return "same_host"
     return "elsewhere"
+
+
+def _sighting_hosts(sighting: dict) -> list[str]:
+    """The hosts behind one sighting: its host, and for a transform placed
+    by its input every host whose evidence shows that input."""
+    return [h for h in dict.fromkeys([sighting.get("host"), *(sighting.get("via_hosts") or [])]) if h]
 
 
 def _shared_note() -> dict[str, Any]:
@@ -1200,8 +1324,9 @@ def _place_by_sightings(case_dir, actionable: dict, review: dict, affected: dict
         marked(i)
         i.standing = standing_of(i.sightings, i.hosts)
         for s in i.sightings or []:
-            if s.get("host") and s["host"] not in i.hosts:
-                i.hosts.append(s["host"])
+            for h in _sighting_hosts(s):
+                if h not in i.hosts:
+                    i.hosts.append(h)
         if i.standing == "unchecked":
             i.role_label = _UNCHECKED
         elif i.standing == "elsewhere":
@@ -1220,6 +1345,11 @@ def _place_by_sightings(case_dir, actionable: dict, review: dict, affected: dict
             marked(i)
             if i.source != "prose":
                 i.standing = standing_of(i.sightings, i.hosts)
+                if i.standing == "elsewhere":
+                    # An owner's account the attacker used is contained on
+                    # the same footing as an attacker row: not on a
+                    # sighting from another host alone.
+                    i.use = list(dict.fromkeys(u if u not in _BLOCKING_USES else "review" for u in i.use))
                 continue
             found = named.get(named_key(i.category, i.value))
             if found is None:
@@ -1291,6 +1421,313 @@ def _place_by_sightings(case_dir, actionable: dict, review: dict, affected: dict
     return kept
 
 
+def _baseline_basis(case_dir: str | os.PathLike, assets: dict[str, Any]) -> str:
+    """The baseline's part of the own-asset basis in plain words: the system
+    baseline, or why no profile was taken (core.baseline.load_status)."""
+    if any("baseline" in e.get("sources", []) for e in assets["values"].values()):
+        return ", system baseline"
+    try:
+        from core.baseline import load_status
+        images = load_status(case_dir).get("images") or {}
+    except Exception:  # noqa: BLE001
+        images = {}
+    if not images:
+        return "; no system baseline: no Windows installation was profiled"
+    (first, why), more = next(iter(images.items())), len(images) - 1
+    return (f"; no system baseline: {first + ': ' if first else ''}{why}"
+            + (f" (and {more} more image{'s' if more > 1 else ''} not taken)" if more > 0 else ""))
+
+
+class Entities(dict):
+    """``(type, value) -> Ioc``: every live typed row of a case, one row per
+    entity. ``alias`` maps the key of a row folded into another (a bare
+    account name, a sibling digest) to its entity's key; ``forms`` maps
+    each lower-cased form an entity's value takes in prose to the keys of
+    the entities that carry it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.alias: dict[tuple[str, str], tuple[str, str]] = {}
+        self.forms: dict[str, set[tuple[str, str]]] = {}
+
+    def of(self, kind: str, value: str) -> "Ioc | None":
+        key = (str(kind), str(value).lower())
+        return self.get(self.alias.get(key, key))
+
+
+def _merge_side(stated: list[tuple[str, str, bool]], *, home: bool,
+                own: str = "", owner_named: bool = True) -> tuple[str, bool, list[list[str]], str]:
+    """One side for an entity from the sides its typed rows state, each as
+    ``(claim, side, held at LIKELY or above)``; returns ``(side,
+    compromised, dispute, note)``.
+
+    Equal sides stand and undetermined yields to a stated side. A side
+    only findings below LIKELY state never disputes one a finding at LIKELY
+    or above states: it is folded as a note, in either direction. On an
+    own asset (``own``: the frame's own side, "" for any other value and
+    where no owner is named) a finding that states the own side settles it,
+    and the other sides are noted. Attacker and victim on a value that
+    sits inside the owner's perimeter (``home``: a private address) is the
+    owner's value, used by the attacker (``owner_named`` False: the neutral
+    frame, whose note says the perimeter, not an owner). Any other disagreement leaves the
+    side undetermined and names who stated what (``dispute``): no use
+    stands on the value until a finding settles it.
+
+    The frames, with core.indicators.reside run on every row before its
+    side comes here. Incident: a stated attacker on an own asset is already
+    the victim's, marked compromised. Neutral: a stated attacker on an
+    asset the brief lists is already undetermined, so a stated victim
+    stays the victim. Subject: a stated attacker on an own asset or on a
+    subject identifier is already the subject's; there is no perimeter
+    rule, and every other pair on a value that is no own asset is a
+    dispute."""
+    def sides(rows: list[tuple[str, str, bool]]) -> list[str]:
+        return list(dict.fromkeys(s for _c, s, _h in rows if s and s != UNDETERMINED))
+    top = sides([x for x in stated if x[2]])
+    pool = [x for x in stated if x[2]] if top else stated
+    have = sides(pool)
+    note = "; ".join(dict.fromkeys(
+        f"{c} states {s} below LIKELY, not taken" for c, s, h in stated
+        if top and not h and s not in ("", UNDETERMINED) and s not in top))
+    if len(have) <= 1:
+        return (have[0] if have else UNDETERMINED), False, [], note
+    if own and own in have:
+        other = "; ".join(dict.fromkeys(f"{c} states {s} for an own asset, not taken"
+                                        for c, s, _h in pool if s in have and s != own))
+        return own, False, [], "; ".join(x for x in (other, note) if x)
+    if home and set(have) == {"attacker", "victim"}:
+        by = {s: ", ".join(dict.fromkeys(c for c, x, _h in pool if x == s and c)) for s in have}
+        text = (f"stated attacker by {by['attacker']} and victim by {by['victim']}: "
+                + ("the owner's, used by the attacker" if owner_named
+                   else "inside the perimeter (a private address), used by the attacker"))
+        return "victim", True, [], "; ".join(x for x in (text, note) if x)
+    dispute = [list(d) for d in dict.fromkeys((c, s) for c, s, _h in pool if s in have)]
+    return UNDETERMINED, False, dispute, note
+
+
+def _stated(stmts: list[dict[str, Any]]) -> list[tuple[str, str, bool]]:
+    return [(str(s["node"].get("id") or ""), str(s["row"].get("side") or ""),
+             str(s["node"].get("confidence") or "").upper() in ("CONFIRMED", "LIKELY")) for s in stmts]
+
+
+def _own_of(frame: str, stmts: list[dict[str, Any]]) -> str:
+    """The own side _merge_side settles an own asset by: the frame's own
+    side when a row of the value is an own asset, else ""."""
+    return {"incident": "victim", "subject": "subject"}.get(frame, "") if any(s.get("own") for s in stmts) else ""
+
+
+def _entity(key: tuple[str, str], stmts: list[dict[str, Any]], *, frame: str,
+            assets: dict[str, Any], tool_terms: set[str]) -> Ioc:
+    """The one row of an entity from the typed rows that state it (each
+    with its finding): the merged side, and the role, use and why that
+    follow from it."""
+    from core.indicators import is_private_ip, realm_is_own, use_for
+    kind, value = key[0], str(stmts[0]["row"]["value"])
+    stated = _stated(stmts)
+    side, used, dispute, merge_note = _merge_side(
+        stated, home=frame != "subject" and kind == "ip" and is_private_ip(value),
+        own=_own_of(frame, stmts), owner_named=frame != "neutral")
+    rows = [s["row"] for s in stmts]
+    compromised = used or any(r.get("compromised") for r in rows if r.get("side") == side)
+    # A merged row names the finding behind each note, as the record-time
+    # note of a single row names its asset.
+    several = len({c for c, _s, _h in stated}) > 1
+    notes = [f"{r['note']} ({c})" if several and c else str(r["note"])
+             for r, (c, _s, _h) in zip(rows, stated) if r.get("note") and r.get("side") == side]
+    note = "; ".join(dict.fromkeys(x for x in (*notes, merge_note) if x))
+    # The realm stands only when every row that states the attacker side
+    # states the same one, and it is none of the case's own systems as the
+    # own-asset set is now (a binding may be younger than the row).
+    realms = {str(r.get("at") or "") for r in rows if r.get("side") == "attacker"}
+    at = next(iter(realms)) if side == "attacker" and len(realms) == 1 else ""
+    if at and realm_is_own(assets, at):
+        at = ""
+    named = any(_has_term(t, value.lower()) for t in tool_terms)
+    role = _typed_role(side, kind, value, named)
+    why = (["stated by the analyst"] + (["known adversary tooling"] if named else [])
+           + (["used by the attacker"] if compromised else []))
+    base = next((s for s in stmts if s["row"].get("side") == side), stmts[0])["node"]
+    statement = _normalize_statement(str(base.get("statement") or ""))
+    checked = [r for r in rows if "sightings" in r]
+    sightings: list[dict] | None = None
+    if checked:
+        sightings, have = [], set()
+        for r in checked:
+            for x in r.get("sightings") or []:
+                if (x.get("call"), x.get("host")) not in have:
+                    have.add((x.get("call"), x.get("host")))
+                    sightings.append(x)
+    digests: list[str] = []
+    if kind == "hash":
+        # One value per algorithm over every sighting, else none of it.
+        per: dict[str, set[str]] = {}
+        for x in sightings or []:
+            for algo, v in (x.get("digests") or {}).items():
+                per.setdefault(str(algo), set()).add(str(v).lower())
+        digests = [next(iter(v)) for _a, v in sorted(per.items()) if len(v) == 1]
+        digests += [str(r["value"]).lower() for r in rows]
+        digests = [d for d in dict.fromkeys(digests) if d != value.lower()]
+    claims, calls, hosts = [], [], []
+    for s in stmts:
+        node = s["node"]
+        src = node.get("source_finding_call_id")
+        ids = ([src] if isinstance(src, int) else []) + [
+            c for c in (node.get("input_call_ids") or []) if isinstance(c, int)]
+        for seen, new in ((claims, [str(node.get("id") or "")]), (calls, ids[:12]),
+                          (hosts, [str(node.get("host") or "")])):
+            seen.extend(x for x in new if x and x not in seen)
+    return Ioc(category=kind, value=value, role=role,
+               confidence=max((_confidence_for(s["node"].get("confidence")) for s in stmts),
+                              key=lambda c: _CONFIDENCE_RANK.get(c, 0)),
+               explanation=_explain(value, statement, role, why, [value]) if role in _ROLE_FALLBACK else note,
+               why=why, claim_ids=claims, call_ids=calls, hosts=hosts, count=len(stmts), side=side,
+               use=use_for(frame, side, kind, value, realm=at, compromised=compromised), source="typed",
+               first_seen=min((str(r["first_seen"]) for r in rows if r.get("first_seen")), default=""),
+               last_seen=max((str(r["last_seen"]) for r in rows if r.get("last_seen")), default=""),
+               compromised=compromised, note=note, sightings=sightings, dispute=dispute, at=at,
+               digests=digests)
+
+
+def typed_entities(case_dir: str | os.PathLike, *, nodes: list | None = None, frame: str | None = None,
+                   assets: dict[str, Any] | None = None) -> Entities:
+    """The entity step: every typed row of the case's live beliefs as one
+    row per entity, before any row is placed in a list, so each reader of a
+    typed side (the catalogue, the plan's steps, the provider requests)
+    reads the same one. No prose is read and no sighting is looked up.
+
+    Per row: in the neutral frame a side its finding's own basis does not
+    state is undetermined; then the own-asset and subject rules of the
+    record-time check (core.indicators.reside) against the own-asset set as
+    it is now, and a row with no stated side on an own asset is the own
+    side's. Per finding: an own asset the finding states as the source of
+    activity is marked used by the attacker when the finding names
+    something of the attacker's or carries a validated ATT&CK technique
+    (core.indicators.mark_acting). Rows of one value meet in _merge_side. Two keys are one
+    entity when a hash row's sightings name the other as a digest of the
+    same file, or when one is the bare name of the single qualified
+    account of that name (DOMAIN\\name, name@domain) and their sides do not
+    dispute; a name qualified by a case host is a local account, so the
+    bare name joins it only when no host of the bare rows is another case
+    host (a built-in name exists on every host).
+
+    A fresh result per call: the caller places and marks its rows. The
+    plan keeps one per belief state (core.recommendations._plan_inputs); a
+    cache here would have to know the own-asset set, the tool lexicon and
+    the shared-infrastructure lists its sides and uses read."""
+    from core.indicators import _own, _own_side, frame_for, mark_acting, reside, rows_of
+    if nodes is None:
+        try:
+            from core.claim_graph import load_graph
+            nodes = list((load_graph(case_dir).get("nodes") or {}).values())
+        except Exception:  # noqa: BLE001
+            nodes = []
+    if frame is None:
+        frame = frame_for(case_dir)
+    try:
+        from core.own_assets import lookup, own_assets
+        assets = own_assets(case_dir) if assets is None else assets
+    except Exception:  # noqa: BLE001
+        assets, lookup = {"values": {}, "hosts": []}, (lambda *_a, **_k: None)
+    own_side = _own_side(frame)
+    tool_terms = adversary_tool_terms()
+    subject_ids: set[str] | None = None
+
+    def subject() -> set[str]:
+        nonlocal subject_ids
+        if subject_ids is None:
+            try:
+                from core.case_config import get_subject_identifiers
+                subject_ids = set(get_subject_identifiers(case_dir))
+            except Exception:  # noqa: BLE001
+                subject_ids = set()
+        return subject_ids
+
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for node in nodes:
+        if not isinstance(node, dict) or node.get("status") in ("superseded", "withdrawn") \
+                or node.get("kind") == "observation":
+            continue
+        sided: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        for r in rows_of(node):
+            row = dict(r)
+            side = str(row.get("side") or "")
+            if frame == "neutral" and side and side != UNDETERMINED and not _side_stated(r, node):
+                # No owner named: a side stands only on its finding's own
+                # basis (the moment the attacker acted, shown by an output;
+                # or a finding at LIKELY or above after its evaluation).
+                side = UNDETERMINED
+            row["side"] = side
+            hit = _own(assets, row)
+            reside(row, frame, hit, subject)
+            if hit and row["side"] == UNDETERMINED and own_side != UNDETERMINED:
+                row["side"] = own_side
+            sided.append((row, hit))
+            groups.setdefault((str(row["type"]), str(row["value"]).lower()), []).append(
+                {"row": row, "node": node, "own": bool(hit)})
+        # What an own asset did in this finding (core.indicators.mark_acting):
+        # decided over the finding's rows together, after each was sided.
+        mark_acting(sided, frame, technique=bool(node.get("validated_techniques")))
+
+    alias: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def find(key: tuple[str, str]) -> tuple[str, str]:
+        while key in alias:
+            key = alias[key]
+        return key
+
+    for key in [k for k in groups if k[0] == "hash"]:
+        per: dict[str, set[str]] = {}
+        for s in groups[key]:
+            for x in s["row"].get("sightings") or []:
+                for algo, v in (x.get("digests") or {}).items():
+                    per.setdefault(str(algo), set()).add(str(v).lower())
+        for values in per.values():
+            other = ("hash", next(iter(values)))
+            if len(values) == 1 and other in groups and find(other) != find(key):
+                a, b = find(key), find(other)
+                keep, fold = (a, b) if len(a[1]) >= len(b[1]) else (b, a)
+                alias[fold] = keep
+
+    def case_host(name: str) -> str:
+        hit = lookup(assets, name, "host") if name else None
+        return str(hit.get("host") or hit.get("value") or "").casefold() if hit and hit.get("type") == "host" else ""
+
+    accounts = [k for k in groups if k[0] == "account"]
+    for key in accounts:
+        if "\\" in key[1] or "@" in key[1]:
+            continue
+        full = [k for k in accounts if k != key and k[1].split("\\")[-1].split("@")[0] == key[1]]
+        if len(full) != 1:
+            continue
+        local = case_host(full[0][1].split("\\")[0]) if "\\" in full[0][1] else ""
+        seen_on = {case_host(str(h or "")) for s in groups[key]
+                   for h in (s["node"].get("host"), *(x for sg in s["row"].get("sightings") or []
+                                                      for x in _sighting_hosts(sg)))}
+        if local and seen_on - {"", local}:
+            continue
+        both = groups[full[0]] + groups[key]
+        if not _merge_side(_stated(both), home=False, own=_own_of(frame, both))[2]:
+            alias[key] = full[0]
+
+    out = Entities()
+    members: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for key in groups:
+        members.setdefault(find(key), []).append(key)
+    for key, keys in members.items():
+        keys.sort(key=lambda k: k != key)          # the entity's own rows first
+        ioc = _entity(key, [s for k in keys for s in groups[k]], frame=frame, assets=assets,
+                      tool_terms=tool_terms)
+        out[key] = ioc
+        for k in keys:
+            if k != key:
+                out.alias[k] = key
+            for form in _row_forms(k[0], k[1], local=False):
+                out.forms.setdefault(form, set()).add(key)
+        for d in ioc.digests:
+            out.forms.setdefault(d, set()).add(key)
+    return out
+
+
 def build_catalog(case_dir: str | os.PathLike) -> dict[str, Any]:
     """Curated indicators for a case, derived purely from recorded beliefs.
 
@@ -1300,7 +1737,10 @@ def build_catalog(case_dir: str | os.PathLike) -> dict[str, Any]:
     output) are the actionable list; every value parsed from a belief's
     prose is a review row, never a block item; a value that is one of the
     case's own assets is an affected asset (incident frame) or a subject
-    identifier (subject frame), whatever the prose says about it.
+    identifier (subject frame), whatever the prose says about it. The
+    typed rows come from the entity step (typed_entities), one row per
+    entity, and are placed before any prose is read; a prose value that is
+    a form of one, in whichever finding, repeats it (_repeat).
     """
     from core.indicators import frame_for, rows_of, use_for
     try:
@@ -1336,6 +1776,25 @@ def build_catalog(case_dir: str | os.PathLike) -> dict[str, Any]:
         else:
             _fold(prev, ioc)
 
+    entities = typed_entities(case_dir, nodes=nodes, frame=frame, assets=assets)
+    for ent in entities.values():
+        place(ent)
+
+    def repeats(category: str, value: str, node_id: str) -> bool:
+        """Whether a prose value is a form of a typed entity of any finding
+        (its value, a digest of the same file, or for a bare name or an
+        address the host of a typed URL that is not shared infrastructure):
+        the one entity it names gains the finding; a form several entities
+        share adds no row and no link. A prose URL repeats only an entity
+        that holds that URL: another URL on the same host is a value of its
+        own."""
+        low = value.lower()
+        keys = entities.forms.get(low) or (
+            entities.forms.get(_host_of(low)) if category in ("domain", "ip", "host") else None)
+        if keys and len(keys) == 1:
+            _repeat(entities[next(iter(keys))], [node_id])
+        return bool(keys)
+
     for node in nodes:
         if not isinstance(node, dict) or node.get("status") in ("superseded", "withdrawn"):
             continue
@@ -1357,27 +1816,6 @@ def build_catalog(case_dir: str | os.PathLike) -> dict[str, Any]:
         typed_values = _typed_value_forms(typed + [
             d for d in node.get("indicators_dropped") or []
             if isinstance(d, dict) and d.get("refusal") == "presence"])
-        for r in typed:
-            value, kind, side = str(r["value"]), str(r["type"]), str(r.get("side") or "")
-            if frame == "neutral" and side and side != UNDETERMINED and not _side_stated(r, node):
-                # No owner named: a side stands only on its finding's own
-                # basis (the moment the attacker acted, shown by an output;
-                # or a finding at LIKELY or above after its evaluation).
-                side = UNDETERMINED
-            named = any(_has_term(t, value.lower()) for t in tool_terms)
-            role = _typed_role(side, kind, value, named)
-            why = ["stated by the analyst"] + (["known adversary tooling"] if named else [])
-            if r.get("compromised"):
-                why.append("used by the attacker")
-            place(Ioc(category=kind, value=value, role=role, confidence=conf,
-                      explanation=_explain(value, statement, role, why, [value]) if role in _ROLE_FALLBACK else str(r.get("note") or ""),
-                      why=why, claim_ids=[node_id] if node_id else [], call_ids=call_ids[:12],
-                      hosts=[host] if host else [], side=side,
-                      use=use_for(frame, side, kind, value), source="typed",
-                      first_seen=str(r.get("first_seen") or ""), last_seen=str(r.get("last_seen") or ""),
-                      compromised=bool(r.get("compromised")), note=str(r.get("note") or ""),
-                      sightings=(list(r.get("sightings") or []) if "sightings" in r else None)))
-
         # Typed rows refused at record time: listed as not exported, never
         # as an indicator.
         for d in (node.get("indicators_dropped") or []) if node.get("kind") in ("claim", "conclusion") else []:
@@ -1395,7 +1833,8 @@ def build_catalog(case_dir: str | os.PathLike) -> dict[str, Any]:
             # A step names values; its verbs never make one attacker
             # infrastructure. Placed by its sightings below.
             for category, value in _candidates(statement, tool_terms):
-                if _suppressed(category, value) or value.lower() in typed_values:
+                if _suppressed(category, value) or value.lower() in typed_values \
+                        or repeats(category, value, node_id):
                     continue
                 place(Ioc(category=category, value=value, role=THIRD_PARTY, confidence=conf,
                           explanation="named in a recorded step", why=["named in a recorded step"],
@@ -1409,12 +1848,19 @@ def build_catalog(case_dir: str | os.PathLike) -> dict[str, Any]:
                  and _host_of(v) not in typed_values
                  and not (c == "file" and v.lower() in tool_terms
                           and any(_carries(t.rsplit("/", 1)[-1], v.lower()) for t in typed_values))
-                 and (frame != "subject" or c in ("email", "hash", "account", "ip", "domain"))]
+                 and (frame != "subject" or c in ("email", "hash", "account", "ip", "domain", "url"))]
+        cands = [(c, v) for c, v in cands if not repeats(c, v, node_id)]
         siblings = [v for _c, v in cands]
         for category, value in cands:
-            probe = _host_of(value) if category in ("domain", "email") else value
+            probe = _host_of(value) if category in ("domain", "email", "url") else value
             own = lookup(assets, probe, category if category in ("ip", "host", "account") else "")
-            if own:
+            # A value an Environment range or domain covers (no entry of its
+            # own) is placed as the owner's only where the finding's verbs
+            # put the attacker on it, then marked used by the attacker (the
+            # rule reside applies to a typed row); covered and nothing more,
+            # it is listed as it would be without the row.
+            cover = own if own and own.get("type") in ("net", "domain_member") else None
+            if own and not cover:
                 role = COMPROMISED_HOST if category == "host" and frame == "incident" else (
                     SUBJECT_IDENTIFIER if frame == "subject" else AFFECTED_ASSET)
                 place(Ioc(category=category, value=value, role=role, confidence=conf,
@@ -1430,7 +1876,7 @@ def build_catalog(case_dir: str | os.PathLike) -> dict[str, Any]:
                 # the kinds a reader acts on is listed for review, its side
                 # undetermined (the subject frame's kinds: no case file
                 # name or tool word).
-                if category in ("email", "hash", "account", "ip", "domain"):
+                if category in ("email", "hash", "account", "ip", "domain", "url"):
                     place(Ioc(category=category, value=value, role=UNDETERMINED, confidence=conf,
                               explanation="named in the finding", why=["named in the finding"],
                               claim_ids=[node_id] if node_id else [], call_ids=call_ids[:12],
@@ -1449,6 +1895,19 @@ def build_catalog(case_dir: str | os.PathLike) -> dict[str, Any]:
                 continue
             role, why = _role_for(value, category, _window(statement, value), tool_terms)
             if not role:
+                continue
+            if cover:
+                from core.own_assets import binding_text
+                place(Ioc(category=category, value=value,
+                          role=COMPROMISED_HOST if category == "host" else AFFECTED_ASSET, confidence=conf,
+                          explanation=(f"{_explain(value, statement, role, why, siblings)}; "
+                                       + ("inside " if cover["type"] == "net" else "")
+                                       + f"{binding_text(cover)}: the owner's, used by the attacker"),
+                          why=["own asset", "used by the attacker", *why],
+                          claim_ids=[node_id] if node_id else [], call_ids=call_ids[:12],
+                          hosts=[host] if host else [], side=own_side,
+                          use=use_for(frame, own_side, category, value, compromised=True),
+                          source="prose", compromised=True))
                 continue
             place(Ioc(category=category, value=value, role=role, confidence=conf,
                       explanation=_explain(value, statement, role, why, siblings),
@@ -1474,7 +1933,9 @@ def build_catalog(case_dir: str | os.PathLike) -> dict[str, Any]:
     # for a review of its own.
     for key in list(review):
         target = actionable.get(key) or affected.get(key)
-        if target is not None:
+        if target is not None and target.source == "typed":
+            _repeat(target, review.pop(key).claim_ids)
+        elif target is not None:
             _fold(target, review.pop(key))
     context: dict[tuple[str, str], Ioc] = {}
     refused_presence: list[dict[str, Any]] = []
@@ -1499,12 +1960,17 @@ def build_catalog(case_dir: str | os.PathLike) -> dict[str, Any]:
     for ioc in iocs:
         for u in ioc.use:
             by_use[u] = by_use.get(u, 0) + 1
+    # An incident the evidence established under a brief naming no owner:
+    # what it rests on, and which of those beliefs stand now.
+    from core.indicators import evidence_frame_basis
+    frame_basis = evidence_frame_basis(case_dir, nodes) if frame == "incident" else None
     return {
         "schema_version": SCHEMA_VERSION,
         "frame": frame,
-        "own_asset_basis": ("evidence links, graph hosts, brief tables, appositions"
-                            + ("" if any("baseline" in e.get("sources", []) for e in assets["values"].values())
-                               else "; P0 baseline pending")),
+        **({"frame_basis": frame_basis} if frame_basis else {}),
+        "own_asset_basis": "evidence links, graph hosts, brief tables, appositions" + _baseline_basis(case_dir, assets)
+        + (", the case brief's Environment table" if any(
+            "brief_environment" in e.get("sources", []) for e in assets["values"].values()) else ""),
         "own_hosts": list(assets.get("hosts") or []),
         "counts": {r: len(v) for r, v in by_role.items()},
         "by_use": by_use,
@@ -1580,6 +2046,37 @@ _FRAME_LINES = {
     "subject": "Frame: examination of the device of the person under investigation. There is no attacker side to block; the rows are the case's key identifiers, and provider-held resources carry a preservation request.",
     "neutral": "Frame: neutral. The brief names no system owner: the rows are what the evidence shows, sided only where a finding's own basis states the side; values named without a side are listed for review.",
 }
+
+def frame_line_key(catalog: dict[str, Any]) -> str:
+    """The report_i18n key of a catalog's frame line: by its frame, and for
+    an incident the evidence established under a brief naming no owner
+    (``frame_basis``) by whether a belief of that basis still stands. The
+    indicator file and the report's Indicators section both ask here."""
+    frame = str(catalog.get("frame") or "")
+    basis = catalog.get("frame_basis")
+    if frame == "incident" and basis:
+        return "ind_frame_evidence" if basis.get("standing") else "ind_frame_evidence_lapsed"
+    return {"subject": "ind_frame_subject", "neutral": "ind_frame_neutral"}.get(frame, "ind_frame_incident")
+
+
+def frame_line(catalog: dict[str, Any], language: str = "en") -> str:
+    """A catalog's frame line in ``language``. A line of the evidence
+    frame names its basis by the report's finding references: the beliefs
+    that stand, or every listed one once none does."""
+    from core.report_i18n import t
+    basis = catalog.get("frame_basis") or {}
+    return t(frame_line_key(catalog), language).replace(
+        "{claims}", ", ".join(basis.get("standing") or basis.get("claims") or []))
+
+
+def _file_frame_line(catalog: dict[str, Any]) -> str:
+    """The indicator file's frame line: its own wording for a frame the
+    brief states (the ownership advice is a line of its own there), the
+    shared line for one the evidence established."""
+    if catalog.get("frame_basis"):
+        return frame_line(catalog)
+    return _FRAME_LINES.get(catalog.get("frame") or "incident", _FRAME_LINES["incident"])
+
 
 # The deliverable groups by what a responder searches on — a hostname is a
 # hostname whether the machine was the attacker's or a victim's; the role
@@ -1663,6 +2160,8 @@ def _seen_cell(row: dict[str, Any]) -> str:
             span += f" to {str(x['last'])[:16]}"
         call = f"call {x.get('call')}" + (f", {x['rows']} row{'s' if x['rows'] != 1 else ''}" if x.get("rows") else "")
         notes = ([] if x.get("located") else ["location unresolved"]) + ([] if x.get("cited") else ["not cited"])
+        if x.get("via"):
+            notes.append("its input is shown by call " + ", ".join(str(c) for c in x["via"]))
         bits.append(" ".join(b for b in (where, span) if b) + f" ({call}"
                     + ("; " + ", ".join(notes) if notes else "") + ")")
     return "; ".join(bits)
@@ -1672,18 +2171,80 @@ def _role_cell(row: dict[str, Any]) -> str:
     """The role as stated (or the label for a value without one), with the
     published shared-infrastructure mark and what it means for a block."""
     from core.indicators import roles_on
-    if row.get("role_label") in (_NAMED_NO_ROLE, _PROSE_NO_ROLE):
+    if row.get("dispute"):
+        # Whatever label its sightings gave it: who stated which side.
+        role = "side disputed (" + ", ".join(f"{c} {s}".strip() for c, s in row["dispute"]) + ")"
+    elif row.get("role_label") in (_NAMED_NO_ROLE, _PROSE_NO_ROLE):
         role = "not stated" if roles_on() and row.get("role_label") == _PROSE_NO_ROLE else row.get("role_label")
     elif roles_on() and str(row.get("role") or "") in _PRINTED_ROLE:
         role = _PRINTED_ROLE[str(row["role"])]
     else:
         role = _ROLE_TITLES.get(str(row.get("role") or ""), str(row.get("role") or "")).lower()
+    if row.get("at"):
+        role += f" at {row['at']}"
     if not row.get("mark"):
         return role
     hint = {"shared_edge": "; block the name, not the address",
             "vendor_service": "; a tenant's name on the service is the item, never the service"}.get(
         str(row.get("mark_kind") or ""), "")
     return f"{row['mark']}, role as stated: {role}{hint}"
+
+
+_DIGEST_NAMES = {32: "MD5", 40: "SHA-1", 64: "SHA-256"}
+_EXPORTED = ("cited", "same_host", "elsewhere")
+_NO_USE_TITLE = "Seen in this evidence, no use stated (review before use)"
+
+
+def _value_cell(row: dict[str, Any]) -> str:
+    """The value, and for a hash the other digests of the same file."""
+    digests = row.get("digests") or []
+    if not digests:
+        return str(row.get("value") or "")
+    return (f"{row.get('value')} (same file: "
+            + ", ".join(f"{_DIGEST_NAMES.get(len(d), 'digest')} {d}" for d in digests) + ")")
+
+
+def _affected_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The affected table's rows: the note of a row the attacker used
+    stands beside what its finding says, with the uses it has beyond
+    scope (the table has no use column)."""
+    out = []
+    for r in rows:
+        more = [u for u in r.get("use") or [] if u in ("contain", "hunt")]
+        out.append({**r, "_note": "; ".join(dict.fromkeys(
+            str(x) for x in (r.get("explanation"), r.get("note"), "also " + " and ".join(more) if more else "")
+            if x))})
+    return out
+
+
+def sighted_lists(catalog: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """The lists of the sighted deliverable, read once for the indicator
+    file and for the report's Indicators section: ``seen`` (actionable rows
+    a located sighting stands behind), ``review_typed`` (typed, seen
+    elsewhere or unlocated, a use put to review), ``third_party`` and
+    ``no_use`` (seen typed rows with no use: stated for a third party, or
+    with no side standing: undetermined, disputed, a never-block address),
+    ``named`` (named in findings, no role), ``unchecked``, ``scope`` (the
+    exported rows with the scope use, the affected assets among them) and
+    ``disputed``."""
+    iocs, review = list(catalog.get("iocs") or []), list(catalog.get("review") or [])
+    affected = list(catalog.get("affected_assets") or [])
+    seen = [r for r in iocs if r.get("standing") in _EXPORTED]
+    review_typed = [r for r in iocs + review
+                    if r.get("source") == "typed" and r.get("standing") in ("elsewhere", "unlocated")
+                    and "review" in (r.get("use") or [])]
+    unused = [r for r in seen if r.get("use") == ["review"] and r.get("source") == "typed"
+              and r not in review_typed]
+    return {
+        "seen": seen, "review_typed": review_typed,
+        "third_party": [r for r in unused if r.get("side") == "third_party"],
+        "no_use": [r for r in unused if r.get("side") != "third_party"],
+        "named": [r for r in review if r.get("source") == "prose" and r.get("standing") not in ("unchecked", "")],
+        "unchecked": [r for r in iocs + review if r.get("standing") == "unchecked"],
+        "scope": [r for r in seen + affected
+                  if "scope" in (r.get("use") or []) and r.get("standing") in _EXPORTED],
+        "disputed": [r for r in iocs + review + affected if r.get("dispute")],
+    }
 
 
 def _sighted_markdown(catalog: dict[str, Any], case_id: str) -> str:
@@ -1693,13 +2254,11 @@ def _sighted_markdown(catalog: dict[str, Any], case_id: str) -> str:
     what was named but not seen (context, never exported), what is not yet
     checked, and what was refused as malformed."""
     frame = catalog.get("frame") or "incident"
-    iocs = list(catalog.get("iocs") or [])
-    review = list(catalog.get("review") or [])
     affected = list(catalog.get("affected_assets") or [])
     context = list(catalog.get("context") or [])
     shared = catalog.get("shared_infrastructure") or {}
     lines = [f"# Indicators - {case_id}".rstrip(" -"), "",
-             _FRAME_LINES.get(frame, _FRAME_LINES["incident"]),
+             _file_frame_line(catalog),
              f"Own-asset basis: {catalog.get('own_asset_basis') or 'none'}.",
              ("Shared-infrastructure lists: missing (restore share/.common/shared_infrastructure.json from "
               "the repository); shared edges and vendor services are not marked." if shared.get("missing")
@@ -1708,13 +2267,10 @@ def _sighted_markdown(catalog: dict[str, Any], case_id: str) -> str:
     if catalog.get("tld_list_missing"):
         lines += ["Warning: the top-level domain list is missing, so domain and email rows could not be "
                   "checked (restore share/.common/tlds.txt from the repository).", ""]
-    seen_here = [r for r in iocs if r.get("standing") in ("cited", "same_host", "elsewhere")]
-    unchecked = [r for r in iocs + review if r.get("standing") == "unchecked"]
-    review_typed = [r for r in iocs + review
-                    if r.get("source") == "typed" and r.get("standing") in ("elsewhere", "unlocated")
-                    and "review" in (r.get("use") or [])]
-    named = [r for r in review if r.get("source") == "prose" and r.get("standing") not in ("unchecked", "")]
-    by_use = {u: sum(1 for r in seen_here if u in (r.get("use") or [])) for u in ("block", "hunt", "scope")}
+    lists = sighted_lists(catalog)
+    seen_here, unchecked, review_typed, named = (lists[k] for k in ("seen", "unchecked", "review_typed", "named"))
+    by_use = {u: sum(1 for r in seen_here if u in (r.get("use") or [])) for u in ("block", "hunt")}
+    by_use["scope"] = len(lists["scope"])
     by_brief = sum(1 for r in context if "brief" in (r.get("named_by") or []))
     lines += [f"{len(seen_here)} indicators seen in this evidence ({by_use['block']} block, {by_use['hunt']} hunt, "
               f"{by_use['scope']} scope); {len(review_typed)} seen elsewhere or unlocated (review); "
@@ -1723,7 +2279,8 @@ def _sighted_markdown(catalog: dict[str, Any], case_id: str) -> str:
     cols = [("Value", "value"), ("Type", "category"), ("Role", "_role"), ("Seen", "_seen"), ("Finding", "claim_ids")]
 
     def table(rows):
-        return _table([{**r, "_role": _role_cell(r), "_seen": _seen_cell(r)} for r in rows], cols)
+        return _table([{**r, "value": _value_cell(r), "_role": _role_cell(r), "_seen": _seen_cell(r)}
+                       for r in rows], cols)
     titles = {"block": "Block at the perimeter and resolver (attacker infrastructure seen in this evidence, "
                        "cited or on the finding's host)"}
     for use in _USE_ORDER:
@@ -1733,15 +2290,15 @@ def _sighted_markdown(catalog: dict[str, Any], case_id: str) -> str:
     if review_typed:
         lines += ["## Seen elsewhere in this evidence or location unresolved (typed; review before use)", ""]
         lines += table(review_typed) + [""]
-    third = [r for r in seen_here if r.get("use") == ["review"] and r.get("source") == "typed"
-             and r not in review_typed]
-    if third:
+    if lists["third_party"]:
         lines += ["## Third-party services named in the findings (monitor; never a block item)", ""]
-        lines += table(third) + [""]
+        lines += table(lists["third_party"]) + [""]
+    if lists["no_use"]:
+        lines += [f"## {_NO_USE_TITLE}", ""] + table(lists["no_use"]) + [""]
     if affected:
         lines += [f"## {_affected_title(frame)}", ""]
-        lines += _table(affected, [("Value", "value"), ("Type", "category"), ("Host", "hosts"),
-                                   ("Note", "explanation"), ("Finding", "claim_ids")]) + [""]
+        lines += _table(_affected_rows(affected), [("Value", "value"), ("Type", "category"), ("Host", "hosts"),
+                                                   ("Note", "_note"), ("Finding", "claim_ids")]) + [""]
     if named:
         lines += ["## Named in findings, role not stated (seen; review before use)", ""] + table(named) + [""]
     if context:
@@ -1762,7 +2319,7 @@ def render_markdown(catalog: dict[str, Any], *, case_id: str = "") -> str:
         return _sighted_markdown(catalog, case_id)
     frame = catalog.get("frame") or "incident"
     lines = [f"# Indicators — {case_id}".rstrip(), "",
-             _FRAME_LINES.get(frame, _FRAME_LINES["incident"]),
+             _file_frame_line(catalog),
              f"Own-asset basis: {catalog.get('own_asset_basis') or 'none'}.",
              "Verify ownership before deploying a block item.", ""]
     iocs = catalog.get("iocs") or []
@@ -1804,15 +2361,19 @@ def render_markdown(catalog: dict[str, Any], *, case_id: str = "") -> str:
             rows = [r for r in iocs if use in (r.get("use") or [])]
             if rows:
                 lines += [f"## {_USE_TITLES[use]}", ""] + _table(rows, cols) + [""]
-        third = [r for r in iocs if r.get("use") == ["review"] and r.get("source") == "typed"]
+        unused = [r for r in iocs if r.get("use") == ["review"] and r.get("source") == "typed"]
+        third = [r for r in unused if r.get("side") == "third_party"]
         if third:
             lines += ["## Third-party identifiers", "",
                       "Stated by the analyst for a party that is neither the attacker nor the owner.", ""]
             lines += _table(third, cols) + [""]
+        unstated = [r for r in unused if r.get("side") != "third_party"]
+        if unstated:
+            lines += [f"## {_NO_USE_TITLE}", ""] + _table(unstated, cols) + [""]
     if affected:
         lines += [f"## {_affected_title(frame)}", ""]
-        lines += _table(affected, [("Value", "value"), ("Type", "category"), ("Host", "hosts"),
-                                   ("Note", "explanation"), ("Finding", "claim_ids")]) + [""]
+        lines += _table(_affected_rows(affected), [("Value", "value"), ("Type", "category"), ("Host", "hosts"),
+                                                   ("Note", "_note"), ("Finding", "claim_ids")]) + [""]
     if review:
         lines += [f"## {_USE_TITLES['review']}", "",
                   "Parsed from the wording of a belief, not stated by the analyst: confirm "
@@ -1860,14 +2421,17 @@ def render_csv(catalog: dict[str, Any], case_dir: str | os.PathLike | None = Non
                         fid = None
                     if fid:
                         fids.append(fid)
-            w.writerow([" ".join(r.get("use") or ["review"]), r.get("side") or "", r.get("category") or "",
-                        _csv_safe(r.get("value") or ""), r.get("role") or "", r.get("confidence") or "",
-                        " ".join(r.get("hosts") or []), r.get("first_seen") or "", r.get("last_seen") or "",
-                        r.get("source") or "", " ".join(fids), " ".join(r.get("claim_ids") or []),
-                        " ".join(str(c) for c in (r.get("call_ids") or []))]
-                       + ([r.get("standing") or "",
-                           " ".join(str(x.get("call")) for x in r.get("sightings") or [] if x.get("located")),
-                           r.get("mark") or ""] if sighted else []))
+            # One line per digest of a file: an import matches the
+            # algorithm it holds, each with the row's use, side and role.
+            for value in [r.get("value") or "", *(r.get("digests") or [])]:
+                w.writerow([" ".join(r.get("use") or ["review"]), r.get("side") or "", r.get("category") or "",
+                            _csv_safe(value), r.get("role") or "", r.get("confidence") or "",
+                            " ".join(r.get("hosts") or []), r.get("first_seen") or "", r.get("last_seen") or "",
+                            r.get("source") or "", " ".join(fids), " ".join(r.get("claim_ids") or []),
+                            " ".join(str(c) for c in (r.get("call_ids") or []))]
+                           + ([r.get("standing") or "",
+                               " ".join(str(x.get("call")) for x in r.get("sightings") or [] if x.get("located")),
+                               r.get("mark") or ""] if sighted else []))
     return out.getvalue()
 
 

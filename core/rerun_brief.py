@@ -219,14 +219,18 @@ def refresh_investigation_memory(case_dir: str | os.PathLike) -> dict[str, Any]:
         for n in list_nodes(graph, kind="hypothesis")
         if n.get("status") in CURRENT_BELIEF_STATUSES | {"needs_review"}
     ]
+    # A belief shown wrong is withdrawn with a reason naming the one that
+    # refutes it (core.claim_graph.supersede without a successor): it is a
+    # disproven assumption as much as a superseded one is.
     disproven = [
         {"id": n["id"], "statement": (n.get("statement") or "")[:240],
          "superseded_by": n.get("superseded_by"),
-         "reason": n.get("supersede_reason", "")}
+         "reason": n.get("supersede_reason", "") if n.get("status") == "superseded"
+         else n.get("withdraw_reason", ""),
+         **({"withdrawn": True} if n.get("status") == "withdrawn" else {})}
         for n in nodes.values()
-        if n.get("status") == "superseded" and n.get("kind") in (
-            "claim", "conclusion", "hypothesis"
-        )
+        if (n.get("status") == "superseded" and n.get("kind") in ("claim", "conclusion", "hypothesis"))
+        or (n.get("status") == "withdrawn" and n.get("kind") in ("claim", "conclusion"))
     ]
     missing: list[str] = []
     for n in nodes.values():
@@ -238,8 +242,9 @@ def refresh_investigation_memory(case_dir: str | os.PathLike) -> dict[str, Any]:
     ]
     goals = []
     if needs:
+        from core.claim_graph import review_outcome
         goals.append("Re-validate claims marked needs_review against current evidence "
-                     "and record the outcome (claim.revalidate or claim.supersede)")
+                     "and record the outcome: " + review_outcome())
     open_conflicts = [
         n for n in list_nodes(graph, kind="conflict")
         if n.get("status") == "conflict"
@@ -287,7 +292,7 @@ def build_rerun_brief(
     plane_a_result: dict[str, Any],
 ) -> dict[str, Any]:
     """Build and persist the Rerun Brief from Plane A result + memory + graph."""
-    from core.claim_graph import load_graph, list_nodes
+    from core.claim_graph import list_nodes, load_graph, review_outcome
 
     mem = refresh_investigation_memory(case_dir)
     graph = load_graph(case_dir)
@@ -297,9 +302,10 @@ def build_rerun_brief(
 
     superseded = [
         {"id": n.get("id"), "statement": (n.get("statement") or "")[:160],
-         "superseded_by": n.get("superseded_by")}
+         "superseded_by": n.get("superseded_by") if n.get("status") == "superseded" else None,
+         "withdraw_reason": (n.get("withdraw_reason") or "")[:240] if n.get("status") == "withdrawn" else None}
         for n in (graph.get("nodes") or {}).values()
-        if n.get("status") == "superseded"
+        if n.get("status") in ("superseded", "withdrawn")
         and n.get("kind") in ("conclusion", "claim")
     ][:30]
 
@@ -334,7 +340,10 @@ def build_rerun_brief(
             sync_evidence_links,
         )
         elinks = load_evidence_links(case_dir)
-        if not (elinks.get("entries") or []):
+        # Every sync writes ``derived``: a file that holds the key was written
+        # by the intake's sync moments earlier and is printed as is; a file
+        # without it (missing, unreadable, older) is synced as before.
+        if not (elinks.get("entries") or []) and "derived" not in elinks:
             elinks = sync_evidence_links(case_dir, persist=True)
         lines.extend(format_links_for_brief(elinks))
     except Exception:
@@ -374,14 +383,17 @@ def build_rerun_brief(
         for h in unresolved_h:
             lines.append(f"- **{h.get('id')}**: {h.get('statement')}")
 
-    lines += ["", "## Previously superseded conclusions / claims", ""]
+    lines += ["", "## Previously superseded or withdrawn conclusions / claims", ""]
     if not superseded:
         lines.append("(none)")
     else:
         for s in superseded:
-            lines.append(
-                f"- **{s.get('id')}** → {s.get('superseded_by')}: {s.get('statement')}"
-            )
+            if s.get("withdraw_reason") is not None:
+                lines.append(f"- **{s.get('id')}** withdrawn ({s['withdraw_reason']}): {s.get('statement')}")
+            else:
+                lines.append(
+                    f"- **{s.get('id')}** → {s.get('superseded_by')}: {s.get('statement')}"
+                )
 
     # Analyst context (interpretation layer — never modifies evidence)
     new_ctx = plane_a_result.get("new_analyst_context")
@@ -516,11 +528,21 @@ def build_rerun_brief(
     if not all_tasks:
         lines.append("(none — add bullets under ## Investigation Requests in CASE.md)")
     else:
+        # An answered request whose answer rests below the answer floor
+        # carries the note the objective and the task block give it.
+        try:
+            from core.investigation_tasks import weakly_answered
+            from core.request_parts import ANSWER_FLOOR
+            weak_notes = {t.get("id"): f" [answered below {ANSWER_FLOOR}, to confirm or correct: {note}]"
+                          for t, note in weakly_answered(case_dir, all_tasks)}
+        except Exception:  # noqa: BLE001 - the brief still lists the tasks
+            weak_notes = {}
         for t in all_tasks:
             if t.get("status") in ("dropped", "withdrawn"):
                 continue
             lines.append(
                 f"- **{t.get('id')}** [{t.get('status')}]: {t.get('text')}"
+                + weak_notes.get(t.get("id"), "")
             )
 
     # Investigation plan (Plane A orchestration)
@@ -573,10 +595,8 @@ def build_rerun_brief(
         "   then expand as needed (dirty set is a start, not a boundary).",
         "4. Update investigation task status as work progresses",
         "   (`misc.update_investigation_task`).",
-        "5. Record each reviewed claim's outcome: `claim.revalidate` (citing the",
-        "   calls that re-read its evidence) when it still holds, `claim.supersede`",
-        "   when it does not; promote with explicit reasoning; open conflicts on",
-        "   disagreement.",
+        "5. Record each reviewed claim's outcome: " + review_outcome() + ";",
+        "   promote with explicit reasoning; open conflicts on disagreement.",
         "6. Rewrite only affected report sections when ready.",
         "",
     ]

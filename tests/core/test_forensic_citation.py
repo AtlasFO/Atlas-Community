@@ -27,6 +27,13 @@ class TestFieldValidation:
         assert fc.normalize_timestamp(
             "2031-02-05T12:05:00Z") == "2031-02-05 12:05:00 UTC"
 
+    def test_a_field_is_a_timestamp_only_as_a_day_with_its_clock_beside_it(self):
+        """The record-field contract: a bare day, and a clock a sentence
+        joins to a day, are prose and are read where prose is read."""
+        assert fc.normalize_timestamp("2031-03-04") == ""
+        assert fc.normalize_timestamp("logged on at 09:30 UTC on 2031-03-04") == ""
+        assert fc.normalize_timestamp("on 2031-03-04 at 09:30") == ""
+
     def test_a_directory_name_is_never_called_a_host(self):
         assert not fc.looks_like_host("Documents and Settings")
         assert not fc.looks_like_host("ProgramData/")
@@ -155,3 +162,20 @@ def test_an_image_not_named_after_its_host_resolves_through_the_evidence_links(t
     pack = {"events": [dict(ev, timestamp="2031-03-10T12:00:00Z", call_id=7)]}
     assert "CORP-WS01" in format_evidence_markdown(pack, compact=True, known_hosts=["CORP-WS01", "CORP-FS01"],
                                                    case_dir=case)
+
+
+def test_a_shortened_host_form_binds_only_with_a_digit_and_a_letter():
+    """A dash suffix is a machine's short name only in the shape of one
+    (srv01, sql-02): a suffix of letters alone is a word of the text, one
+    of digits alone a number. The whole label always binds, as written."""
+    assert fc.host_name_forms("PROD-SQL-02") == ["prod-sql-02", "prodsql02", "sql-02", "sql02"]
+    assert fc.host_name_forms("CORP-FILE01") == ["corp-file01", "corpfile01", "file01"]
+    assert fc.host_name_forms("DESKTOP-AB1CD2E") == ["desktop-ab1cd2e", "desktopab1cd2e", "ab1cd2e"]
+    assert fc.host_name_forms("case7-ws01") == ["case7-ws01", "case7ws01", "ws01"]
+    assert fc.host_name_forms("WKSTN-4471") == ["wkstn-4471", "wkstn4471"]
+    assert fc.host_name_forms("CORP-DATA") == ["corp-data", "corpdata"]
+    assert fc.host_name_forms("jane-laptop") == ["jane-laptop", "janelaptop"]
+    assert not fc.host_mentioned("ACME-SERVER", "ACME-WS01 beaconed to the C2 server at 203.0.113.9.")
+    assert fc.host_mentioned("ACME-SERVER", "acme-server.example.com")
+    assert fc.record_host({"text": "ACME-WS01 beaconed to the C2 server at 203.0.113.9."},
+                          ["ACME-WS01", "ACME-SERVER"]) == "ACME-WS01"

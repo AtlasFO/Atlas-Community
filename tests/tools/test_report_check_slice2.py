@@ -53,9 +53,12 @@ def test_blockers_are_a_warning_with_their_items_backfilled(log):
     log.record_reason_call("reason_synthesize", True, SYNTH, {})
     r = _check(log)
     assert not any("reason.synthesize" in i for i in r["blocking_issues"])
-    w = [w for w in r["warnings"] if w.startswith("Reviewer blockers from reason.synthesize call")]
-    assert w and w[0].count("proposed (the director decides)") == 2
+    # Review points (the point contract): each by its id and quote, no ruling.
+    w = [w for w in r["warnings"] if w.startswith("Review points from reason.synthesize call")]
+    assert w and w[0].count("(review, call ") == 2 and "director decides" not in w[0]
+    assert "a point takes no ruling" in w[0]
     assert len([i for i in log.work_items() if i["origin"] == "blocker"]) == 2
+    assert sum(d.startswith("Not established (review, call ") for d in r["documented_limitations"]) == 2
     _check(log)
     assert len([i for i in log.work_items() if i["origin"] == "blocker"]) == 2
 
@@ -193,14 +196,16 @@ def test_a_synthesis_asked_again_without_a_new_finding_points_at_the_last(log, m
     cid = log.record_reason_call("reason_synthesize", True, SYNTH, {})
     log.update_reason_call(cid, findings_fingerprint=R._findings_fingerprint(log))
     r0 = _check(log)
-    w = next(w for w in r0["warnings"] if w.startswith("Reviewer blockers"))
+    w = next(w for w in r0["warnings"] if w.startswith("Review points from reason.synthesize"))
     assert f"The synthesis of call {cid} stands" in w and "second reason.synthesize is not needed" in w
     asked = []
     fake = lambda *a, **k: asked.append(1) or {"success": True, "conclusion": SYNTH, "_atlas_call_id": 99}
     with patch("core.execution_log.log", log), patch("tools.reasoning._ask", side_effect=fake):
         r = reason_synthesize("finding one")
         assert r["synthesis_stands"] == cid and not asked and "not needed" in r["note"]
-        assert "#" in r["note"] and "read each one or let the read fail" in r["note"]
+        # The points stay open with their class's exits; no "read each one" for a point.
+        assert "Its review points stay open: P" in r["note"] and "read each one or let the read fail" not in r["note"]
+        assert R.POINT_SETTLES in r["note"]
         log.record_finding("jane.doe ran tool.exe on CORP-WS01", "LIKELY", source="test")
         reason_synthesize("finding one\nfinding two")
         assert asked == [1]

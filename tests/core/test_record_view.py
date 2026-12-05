@@ -145,8 +145,9 @@ def test_the_toolbox_shows_a_saved_record_array_as_the_view_and_marks_the_split(
     entry = _entry(tmp_path, 80, _pslist(30))
     fake = SimpleNamespace(index=lambda: SimpleNamespace(by_call_id={80: entry}))
     monkeypatch.setattr("core.execution_log.log", fake)
-    text, note, cid, rows = TB._record_view(_result(80), "{}", [])
+    text, note, cid, rows, flat = TB._record_view(_result(80), "{}", [])
     assert cid == 80 and note["rows_split"] == "flat" and len(rows) == 30 and json.loads(text)["rows"]
+    assert len(flat) == 30 and "_row" not in flat[0]                    # every flat record, for the pivot layout
     assert TB._record_view({"success": True, "stdout": "x"}, "{}", []) is None              # no call id
 
 
@@ -208,7 +209,7 @@ def test_two_plugins_on_one_image_each_credit_their_own_records(tmp_path, monkey
     args = {"image": "evidence/corp-ws01.mem"}
     keys = {}
     for cid in entries:
-        _t, _n, _c, rows = TB._record_view(_result(cid), "{}", [])
+        _t, _n, _c, rows, _flat = TB._record_view(_result(cid), "{}", [])
         assert rows and all("_row" not in r and "_depth" not in r for r in rows)
         keys[cid] = set(S.row_keys("vol_vol_pslist", args, {"rows": rows}))
     assert len(keys[81]) == 20 and len(keys[82]) == 20

@@ -33,6 +33,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
@@ -67,9 +68,11 @@ CREATE TABLE IF NOT EXISTS exports (
 CREATE TABLE IF NOT EXISTS copies (
     copy_path TEXT PRIMARY KEY, entry_id INTEGER, call_id INTEGER,
     size INTEGER, sha256 TEXT);
+CREATE TABLE IF NOT EXISTS copy_stamps (copy_path TEXT PRIMARY KEY, mtime_ns INTEGER);
 CREATE TABLE IF NOT EXISTS partial (
     source_id INTEGER, call_id INTEGER, rows_shown INTEGER);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS format_checks (entry_id INTEGER PRIMARY KEY, ok INTEGER, said TEXT);
 """
 
 
@@ -176,11 +179,36 @@ def _iso(epoch: str) -> str:
 
 # ── the image listing ────────────────────────────────────────────────────
 
-def _run(cmd: list[str], timeout: int) -> dict[str, Any]:
+def _run(cmd: list[str], timeout: int, **kw: Any) -> dict[str, Any]:
     """One listing call through the executor (recorded in the trace and
     fed to the evidence index like any tool's output)."""
     from core.executor import run
-    return run(cmd, needs_sudo=False, timeout=timeout)
+    return run(cmd, needs_sudo=False, timeout=timeout, **kw)
+
+
+# What a listing call says when the executor's guard refused it because the
+# raw view changed under it (failure_class view_lost): never a settled reason.
+_VIEW_CHANGED = "the raw view changed under the listing (its daemon stopped or restarted)"
+# What a volume not listed says while its repaired view is still to start
+# (core.raw_views.repair_pending): no listing ran there, never a settled reason.
+_REPAIR_PENDING = "a volume's repaired view starts after a running background job"
+
+
+def _run_view(root: Path, image: str, readable: str, cmd: list[str], timeout: int, *,
+              runner: Any = None, **kw: Any) -> dict[str, Any]:
+    """``_run`` (or ``runner(cmd, timeout)``: a copy streamed to a file) for
+    a read of an image through ``readable``. A result the
+    executor's guard refused because the raw view changed under the read
+    (view_lost: its daemon stopped or restarted, no word on the image) is
+    read once more on the view started again; the second result stands, so
+    a view that fails on every read still ends."""
+    call = runner or (lambda c, t: _run(c, t, **kw))
+    res = call(cmd, timeout)
+    if res.get("failure_class") == "view_lost":
+        again, _why = _readable(root, image)
+        if again:
+            res = call([again if a == readable else a for a in cmd], timeout)
+    return res
 
 
 def _disk_images(root: Path) -> list[dict[str, Any]]:
@@ -218,15 +246,36 @@ def _trace_call_ids(root: Path) -> Optional[set[int]]:
         return None
 
 
+# The reason classes of a listing whose failure is the volume's own (the
+# same on any retry: _SETTLED_REASONS).
+_NO_FILESYSTEM = "no filesystem The Sleuth Kit can open"
+_ENCRYPTION_FOUND = "The Sleuth Kit found encryption at the volume"
+
+
 def _failure_reason(res: dict[str, Any]) -> str:
     """A listing failure as a short reason class for the view."""
-    err = " ".join(str(res.get("stderr") or res.get("error") or "").split())
+    if res.get("failure_class") == "view_lost":
+        # Before the program's own words: what it printed on a view that
+        # changed under it (a placeholder reads as "no filesystem") is no
+        # word on the filesystem.
+        return _VIEW_CHANGED
+    said = str(res.get("stderr") or res.get("error") or "")
+    err = " ".join(said.split())
     if res.get("timed_out"):
         return "listing timed out"
     if re.search(r"(?i)transport endpoint is not connected", err):
         return "the raw view stopped answering (its daemon is gone)"
-    if re.search(r"(?i)cannot determine file system type|unsupported (?:image|file system)", err):
-        return "no filesystem The Sleuth Kit can open"
+    from tools.sleuthkit import _ENCRYPTED_RE, _NO_FS_RE
+    # Encryption a volume signature names: a class of its own that keeps
+    # the program's line, the one place the scheme is named (what decides
+    # the route that opens the volume).
+    line = next((" ".join(ln.split()) for ln in said.splitlines() if _ENCRYPTED_RE.search(ln)), "")
+    if line:
+        return f"{_ENCRYPTION_FOUND} ({line[:160]})"
+    # The Sleuth Kit's other wordings for no filesystem it reads (its
+    # high-entropy wording included: tools.sleuthkit._NO_FS_RE).
+    if _NO_FS_RE.search(err) or re.search(r"(?i)unsupported (?:image|file system)", err):
+        return _NO_FILESYSTEM
     if re.search(r"(?i)not installed|no such file or directory: '?(?:fls|mmls)", err):
         return "The Sleuth Kit is not installed"
     return ("fls failed: " + err)[:160] if err else f"fls failed (exit {res.get('exit_code')})"
@@ -281,6 +330,378 @@ def parse_bodyfile(lines: Iterable[str], volume: int = 0) -> list[dict[str, Any]
     return out
 
 
+# ── a UDF volume, listed and copied by 7-Zip ─────────────────────────────
+#
+# The Sleuth Kit reads no UDF; 7-Zip's UDF handler (p7zip-full, which
+# install.sh installs) lists and extracts it. Its technical listing prints
+# times in local time and names in the locale's charset: every call runs
+# with TZ=UTC and the C.utf8 locale, so the times are UTC and a name the
+# listing gave extracts as written. "--" ends the switches (a name may
+# start with "-"), -spd takes "*" and "?" in a name literally. 7-Zip's
+# documented exit code 1 is a warning (data after the volume's end): the
+# listing or the copy stands.
+
+def udf_list_cmd(readable: str) -> list[str]:
+    return ["7z", "l", "-slt", "-bd", "-tUdf", "--", readable]
+
+
+def udf_extract_cmd(readable: str, path: str, out_dir: str) -> list[str]:
+    """7-Zip extracts ``path`` of the volume (a file, or a folder with what
+    it holds) to ``out_dir``/``path``. tools/image_extract_runner.py builds
+    the same argv (it imports nothing of the server)."""
+    return ["7z", "x", "-y", "-bd", "-spd", "-tUdf", f"-o{out_dir}", "--", readable, path]
+
+
+def utc_env() -> dict[str, str]:
+    return {**os.environ, "TZ": "UTC", "LC_ALL": "C.utf8"}
+
+
+def _7z_ok(res: dict[str, Any]) -> bool:
+    return bool(res.get("success")) or (res.get("exit_code") == 1 and not res.get("timed_out"))
+
+
+_7Z_KEY_RE = re.compile(r"^([A-Za-z][A-Za-z ]*?) =(?: (.*))?$")
+
+
+# The lines above a listing's first item a caller may ask for: the archive's
+# own block and 7-Zip's words about it are a few dozen lines.
+_7Z_HEAD_LINES = 256
+
+
+def iter_7z_listing(lines: Iterable[str], volume: int = 0, head: Optional[list[tuple[str, str]]] = None,
+                    unnamed: str = "") -> Iterator[dict[str, Any]]:
+    """7-Zip's technical listing (``7z l -slt``) as entries in the shape
+    parse_bodyfile gives, one at a time: one ``Key = value`` block per item
+    after the first dashed line (the lines above it describe the archive, the
+    image itself). No metadata address (inode ""), nothing deleted (7-Zip
+    lists none); Modified, Accessed, Metadata Changed and Created are the
+    mtime, atime, ctime and crtime; ``encrypted`` is the item's ``Encrypted =
+    +``. A name is kept as printed, a ".." part included (has_parent_part:
+    listed, never copied). ``head`` receives the lines above the first item
+    as (key, value), a line that is no pair as ("", line): the archive's
+    block and what 7-Zip says of the archive, never an item's name.
+    ``unnamed`` is the path given to an item block without a Path: a single
+    compressed stream (bzip2, xz, lzma) is one item 7-Zip prints no name
+    for; "" leaves such a block out."""
+    block: dict[str, str] = {}
+
+    def entry() -> Optional[dict[str, Any]]:
+        path = block.get("Path", "").strip("/") or (unnamed if block else "")
+        row = None
+        if path:
+            try:
+                size: Optional[int] = int(block.get("Size", ""))
+            except ValueError:
+                size = None
+            row = {"path": path, "name": path.rsplit("/", 1)[-1], "inode": "", "size": size,
+                   "deleted": 0, "is_dir": int(block.get("Folder") == "+"
+                                                or block.get("Attributes", "").startswith("D")),
+                   "atime": _iso_cell(block.get("Accessed", "")), "mtime": _iso_cell(block.get("Modified", "")),
+                   "ctime": _iso_cell(block.get("Metadata Changed", "")),
+                   "crtime": _iso_cell(block.get("Created", "")), "volume": volume,
+                   "encrypted": int(block.get("Encrypted") == "+")}
+        block.clear()
+        return row
+    items = False
+    for line in lines:
+        line = line.rstrip("\r\n")
+        if not items:
+            items = line.strip() == "----------"
+            if head is not None and not items and line.strip() and len(head) < _7Z_HEAD_LINES:
+                m = _7Z_KEY_RE.match(line)
+                head.append((m.group(1), m.group(2) or "") if m else ("", line.strip()))
+            continue
+        m = _7Z_KEY_RE.match(line)
+        if not m:
+            continue
+        if m.group(1) == "Path" and block:
+            row = entry()
+            if row:
+                yield row
+        block[m.group(1)] = m.group(2) or ""
+    row = entry()
+    if row:
+        yield row
+
+
+def parse_7z_listing(lines: Iterable[str], volume: int = 0) -> list[dict[str, Any]]:
+    """iter_7z_listing as a list: the rows the contents index stores."""
+    return list(iter_7z_listing(lines, volume))
+
+
+def _7z_said(res: dict[str, Any], lines: Optional[Iterable[str]] = None) -> tuple[list[str], list[str], list[str]]:
+    """7-Zip's own words on a call, as (errors, warnings, item): its verdict
+    on the volume as a whole and the lines that say an item or the call
+    failed (tools.image_extract_runner.seven_zip_said, the one reader of
+    both copy routes). ``lines`` is the output when it went to a spill
+    file."""
+    from tools.image_extract_runner import seven_zip_said
+    return seven_zip_said(str(res.get("stderr") or ""),
+                          str(res.get("stdout") or "").splitlines() if lines is None else lines)
+
+
+def _7z_failure_reason(res: dict[str, Any], what: str = "listing", lines: Optional[Iterable[str]] = None) -> str:
+    """A failed 7-Zip listing or copy as a short reason: a known class, else
+    7-Zip's own error and warning lines (_7z_said), never the end of its
+    output. None is settled (_SETTLED_REASONS): the next intake lists the
+    volume again."""
+    if res.get("failure_class") == "view_lost":
+        return _VIEW_CHANGED
+    if res.get("timed_out"):
+        return f"{what} timed out"
+    err = " ".join(str(res.get("stderr") or res.get("error") or "").split())
+    if re.search(r"(?i)no such file or directory: '?7z", err):
+        return "7-Zip is not installed"
+    if re.search(r"(?i)transport endpoint is not connected", err):
+        return "the raw view stopped answering (its daemon is gone)"
+    errors, warnings, item = _7z_said(res, lines)
+    said = "; ".join(errors + warnings + item)
+    if re.search(r"(?i)can ?not open (?:the )?file as (?:\[udf\] )?archive|is not archive", said + " " + err):
+        return "7-Zip found no UDF file system it reads"
+    if said:
+        return ("7-Zip reported: " + said)[:160]
+    return ("7-Zip failed: " + err)[:160] if err else f"7-Zip failed (exit {res.get('exit_code')})"
+
+
+def extract_by_path(case_dir: str | os.PathLike, resolved: dict[str, Any]) -> dict[str, Any]:
+    """Copy an entry with no metadata address (one 7-Zip listed: a UDF
+    volume's file or folder) out of its image to its copy_target: 7-Zip
+    extracts it by its path inside the volume, from the form the listing
+    read (the EWF device, the user-data copy of a raw CD image), below the
+    image's extraction folder, recorded in the trace.
+    ``{"success": True}`` or ``{"success": False, "error": why}``. A file
+    already at the target is no copy of this call and is removed first, so
+    what is there afterwards is what this call wrote. The copy stands on
+    7-Zip's exit 0 or 1, and on exit 2 when 7-Zip names an error of the
+    volume and none of an item and a file has its listed size (``note``
+    then carries the volume's error); anything else 7-Zip left of a file
+    is removed."""
+    root = Path(case_dir)
+    readable, why = _readable(root, str(resolved["abs"]))
+    if not readable:
+        return {"success": False, "error": why}
+    from tools.sleuthkit import _metadata_timeout
+    target = copy_target(root, resolved)
+    is_dir = bool(resolved.get("is_dir"))
+
+    def drop() -> None:
+        if not is_dir:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+    drop()
+    out_dir = str(_extract_dir(root, resolved["image"]))
+    res = _run(udf_extract_cmd(readable, str(resolved["path"]), out_dir), _metadata_timeout(readable),
+               env=utc_env(), output_dir=out_dir)
+    there = os.path.isdir(target) if is_dir else os.path.isfile(target)
+    if _7z_ok(res) and there:
+        return {"success": True}
+    errors, _warnings, item = _7z_said(res)
+    if there and res.get("exit_code") == 2 and not res.get("timed_out") and errors and not item and (
+            is_dir or (resolved.get("size") is not None and os.path.getsize(target) == resolved["size"])):
+        return {"success": True, "note": "7-Zip reported on the volume: " + "; ".join(errors)}
+    drop()
+    if _7z_ok(res):
+        return {"success": False, "error": f"7-Zip extracted nothing at {resolved['path']}"}
+    return {"success": False, "error": _7z_failure_reason(res, "the copy")}
+
+
+def extract_entry(case_dir: str | os.PathLike, image: str, entry: dict[str, Any],
+                  target: str = "", *, intake: str = "") -> dict[str, Any]:
+    """Copy one listed file (an entry with a metadata address) out of its
+    image (case-relative, as the index lists it) with icat to ``target``
+    (its copy_target when empty), and tie the copy to the entry
+    (record_copy). The bytes stream to the file (executor.
+    run_with_output_file): never through a captured stdout or the trace.
+    The disk guard is asked first, for the floor and for the floor less the
+    file's listed size; a read refused because the raw view
+    changed under it is made once more on the view started again
+    (_run_view). ``intake`` stamps the trace entry as Atlas's own intake
+    read (the read rule credits it to no one: core.coverage_ledger.
+    _read_attempts). ``{"success": True, "copy_path", "call_id"}`` or
+    ``{"success": False, "error": why}``; never raises."""
+    root = Path(case_dir)
+    path, inode = str(entry.get("path") or ""), str(entry.get("inode") or "")
+    if has_parent_part(path):
+        return {"success": False, "error": PARENT_PART}
+    if not inode:
+        return {"success": False, "error": f"{path} has no metadata address in the listing"}
+    try:
+        target = target or copy_target(root, {"image": image, "path": path})
+        abs_image = image if os.path.isabs(image) else str(root / image)
+        readable, why = _readable(root, abs_image)
+        if not readable:
+            return {"success": False, "error": why}
+        from core import diskguard
+        disk = diskguard.check(os.path.dirname(target))
+        if not disk.get("ok"):
+            return {"success": False, "error": diskguard.message(disk, "icat")}
+        size = int(entry.get("size") or 0)       # the floor holds after the copy too
+        if disk.get("free_bytes") is not None and disk["free_bytes"] - size < disk["required_bytes"]:
+            return {"success": False, "error": f"Disk-space fail-safe: the copy of {path} ({size} bytes) would leave "
+                    f"less than the {disk['required_mb']} MB floor on {disk['path']} ({disk['free_mb']} MB free)."}
+        from core.executor import run_with_output_file
+        from tools.sleuthkit import _metadata_timeout
+        volume = int(entry.get("volume") or 0)
+        cmd = ["icat", *(["-o", str(volume)] if volume else []), readable, inode]
+        res = _run_view(root, abs_image, readable, cmd, _metadata_timeout(readable),
+                        runner=lambda c, t: run_with_output_file(c, output_path=target, mode="wb", timeout=t))
+        cid = res.get("_atlas_call_id")
+        if intake and cid:
+            from core.execution_log import log
+            log.annotate_tool_call(int(cid), intake=intake)
+        if not res.get("success") or not os.path.isfile(target):
+            return {"success": False, "error": (str(res.get("stderr") or "").strip()[:300]
+                                                or f"icat exit {res.get('exit_code')}")}
+        if entry.get("entry_id") is not None and copy_provenance_on():
+            record_copy(root, target, int(entry["entry_id"]), cid, os.path.getsize(target))
+        return {"success": True, "copy_path": target, "call_id": cid}
+    except Exception as e:  # noqa: BLE001 - a failed copy is a reason, never a raise
+        return {"success": False, "error": f"{type(e).__name__}: {e}"[:300]}
+
+
+def entry_head(readable: str, entry: dict[str, Any], n: int, timeout: float = 20.0) -> Optional[bytes]:
+    """The first ``n`` bytes of a listed file, read with icat from its
+    image's readable form (_heads_form): the stream is closed once they are
+    in, so a large store costs its head only. b"" when icat gave nothing
+    (an unreadable entry is never an empty one: head_says leaves it
+    undecided), None when the entry has no metadata address or icat cannot
+    start or passes its deadline. No trace entry: Atlas's own look at a
+    name's format, no read of the file. Never raises."""
+    import select
+    import subprocess
+    inode = str(entry.get("inode") or "")
+    if not inode:
+        return None
+    volume = int(entry.get("volume") or 0)
+    try:
+        proc = subprocess.Popen(["icat", *(["-o", str(volume)] if volume else []), readable, inode],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=utc_env())
+    except OSError:
+        return None
+    got, end = b"", time.monotonic() + timeout
+    try:
+        while len(got) < n:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                return None
+            chunk = os.read(proc.stdout.fileno(), n - len(got))
+            if not chunk:
+                break
+            got += chunk
+        return got
+    except OSError:
+        return None
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+
+
+def _heads_form(root: Path, image: str) -> str:
+    """The form a head is read through when no mounted volume holds the
+    file: the readable form the listing used (_readable), "" when there is
+    none or it is the EWF container itself (libewf opens every segment per
+    icat call: a head each would be the listing's cost again; such files
+    wait for a mount or a raw view and are asked again then)."""
+    abs_image = image if os.path.isabs(image) else str(root / image)
+    readable, _why = _readable(root, abs_image)
+    if not readable:
+        return ""
+    try:
+        from core.mount_plan import is_ewf_image
+        if os.path.realpath(readable) == os.path.realpath(abs_image) and is_ewf_image(abs_image):
+            return ""
+    except Exception:  # noqa: BLE001
+        pass
+    return readable
+
+
+def _mounted_head(root: Path, mounts: list[tuple[str, str, Optional[int]]], c: dict[str, Any],
+                  n: int) -> Optional[bytes]:
+    """The head of a listed file through a filesystem the access plan
+    mounted from its image (core.provenance.plan_mounts), when the file at
+    the entry's path there is a regular file of the listed size (a mount
+    of another volume of the image holds another file or none); None
+    otherwise."""
+    image = os.path.realpath(str(root / str(c["image"])))
+    for point, img, vol in mounts:
+        if os.path.realpath(img) != image or (vol is not None and int(vol) != int(c.get("volume") or 0)):
+            continue
+        p = os.path.join(point, str(c["path"]).lstrip("/"))
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) == int(c.get("size") or -1):
+                with open(p, "rb") as fh:
+                    return fh.read(n)
+        except OSError:
+            continue
+    return None
+
+
+def _check_formats(root: Path, progress: Any = None) -> dict[str, Any]:
+    """Read the first bytes of each live image entry named as a capture or a
+    mail store (core.evidence_profile.HEAD_CHECKED, size above 0) that has
+    no verdict yet, and store head_says' verdict: format_checks(entry_id,
+    ok 1 member / 0 text under the name / NULL undecided, libmagic's short
+    name). Candidates come in one query; heads are read with no lock held
+    (a mounted volume first, else icat on the readable form, _heads_form);
+    the rows go in with one short write. Every verdict is kept, so a second
+    build reads nothing; an entry whose image has no form to read a head
+    through has no row and is asked at a later build. Orphan rows of an
+    image listed again are harmless: entry ids are never reused
+    (_next_ids). The pass is skipped while the listing generation it last
+    finished at stands and nothing was left unasked."""
+    from core.evidence_profile import HEAD_BYTES, HEAD_CHECKED, head_says
+    con = _connect(root)
+    if con is None:
+        return {}
+    sufs = sorted(HEAD_CHECKED)
+    with closing(con):
+        gen = int(_meta_get(con, "listing_generation").get("n") or 0)
+        if _meta_get(con, "format_checks").get("generation") == gen:
+            return {"checked": 0}
+        cands = [dict(r) for r in con.execute(
+            "SELECT id, image, volume, path, name, inode, size FROM entries WHERE origin = 'image' AND is_dir = 0 "
+            f"AND deleted = 0 AND version_of IS NULL AND size > 0 AND ({' OR '.join('name LIKE ?' for _ in sufs)}) "
+            "AND id NOT IN (SELECT entry_id FROM format_checks)", [f"%{x}" for x in sufs])]
+    out: dict[str, Any] = {"checked": 0, "refuted": 0, "unasked": 0}
+    if cands:
+        _tell(progress, f"reading the first bytes of {len(cands)} files named as captures or mail stores")
+    try:
+        from core.provenance import plan_mounts
+        mounts = plan_mounts(str(root))
+    except Exception:  # noqa: BLE001
+        mounts = []
+    forms: dict[str, str] = {}
+    rows: list[tuple[int, Optional[int], str]] = []
+    began = time.monotonic()
+    for c in cands:
+        head = _mounted_head(root, mounts, c, HEAD_BYTES)
+        if head is None:
+            if c["image"] not in forms:
+                forms[c["image"]] = _heads_form(root, str(c["image"]))
+            if not forms[c["image"]]:
+                out["unasked"] += 1
+                continue
+            head = entry_head(forms[c["image"]], c, HEAD_BYTES)
+        verdict, said = head_says(os.path.splitext(str(c["name"]))[1].lower(), head)
+        rows.append((int(c["id"]), None if verdict is None else int(verdict), said))
+    out["seconds"] = round(time.monotonic() - began, 3)
+    out["checked"], out["refuted"] = len(rows), sum(1 for r in rows if r[1] == 0)
+    with _WRITE_LOCK, closing(_connect(root)) as con:
+        con.executemany("INSERT OR IGNORE INTO format_checks VALUES (?,?,?)", rows)
+        if out["refuted"]:
+            # The members changed: what is keyed by the listing (the
+            # profile's stale check) is built again.
+            gen = int(_meta_get(con, "listing_generation").get("n") or 0) + 1
+            _meta_set(con, "listing_generation", {"n": gen})
+        if not out["unasked"]:
+            _meta_set(con, "format_checks", {"generation": gen})
+        con.commit()
+    return out
+
+
 def fold_versions(rows: list[dict[str, Any]]) -> None:
     """Mark mirror trees: a top-level directory of a volume whose files
     repeat, at the same relative paths, at least half of the files under a
@@ -331,7 +752,11 @@ def _volume_offsets(root: Path, image: str, readable: str, timeout: int) -> tupl
     if known is not None:
         return [int(known)], "", False
     from tools.sleuthkit import _MMLS_ROW_RE, _NOT_A_VOLUME_RE
-    res = _run(["mmls", readable], timeout)
+    res = _run_view(root, image, readable, ["mmls", readable], timeout)
+    if res.get("failure_class") == "view_lost":
+        # No volume is listed from a partition table the view did not serve:
+        # offset 0 of a partitioned disk would read as "no filesystem".
+        return [], _VIEW_CHANGED, False
     offsets = []
     for line in str(res.get("stdout") or "").splitlines():
         m = _MMLS_ROW_RE.match(line)
@@ -346,11 +771,16 @@ def _volume_offsets(root: Path, image: str, readable: str, timeout: int) -> tupl
     return offsets or [0], note, bool(res.get("success")) or no_table
 
 
-# The one listing failure kept until the image or its view changes: the
-# filesystem itself is not one the Sleuth Kit opens. Anything else (a view
-# that stopped, a timeout, a spill, an image not yet readable) is listed
-# again on the next intake.
-_SETTLED_REASONS = ("no filesystem The Sleuth Kit can open",)
+# The listing failures kept until the image or its view changes: the
+# filesystem itself is not one the Sleuth Kit opens, or the volume is
+# encrypted by its signature (_settled: that class carries the program's
+# line after its words). Anything else (a view that stopped, a timeout, a
+# spill, an image not yet readable) is listed again on the next intake.
+_SETTLED_REASONS = (_NO_FILESYSTEM,)
+
+
+def _settled(reason: str) -> bool:
+    return reason in _SETTLED_REASONS or reason.startswith(_ENCRYPTION_FOUND + " (")
 
 
 def _readable(root: Path, image: str) -> tuple[str, str]:
@@ -391,16 +821,22 @@ def _tell(progress: Any, text: str) -> None:
 
 def _list_image(root: Path, image: str, readable: Optional[str] = None,
                 reason: str = "", progress: Any = None) -> dict[str, Any]:
-    out: dict[str, Any] = {"rows": [], "listed": False, "complete": False, "reason": "",
-                           "call_ids": [], "volumes": [], "settled": False, "volumes_all": False}
+    out: dict[str, Any] = {"rows": [], "listed": False, "complete": False, "reason": "", "hint": "",
+                           "call_ids": [], "volumes": [], "settled": False, "volumes_all": False,
+                           "tool": "tsk.fls"}
     if readable is None:
         readable, reason = _readable(root, image)
     if not readable:
         out["reason"] = reason
         return out
+    from core.artifact_kind import optical_volume_at
     from tools.sleuthkit import _metadata_timeout
     timeout = _metadata_timeout(image)
     offsets, note, out["volumes_all"] = _volume_offsets(root, image, readable, timeout)
+    # An optical volume (no partition table) whose recognition sequence
+    # names UDF is listed by 7-Zip; a volume 7-Zip lists nothing of goes to
+    # fls, which reads the ISO 9660 side of a bridge disc.
+    udf = offsets == [0] and optical_volume_at(readable, 0) == "udf"
     reasons: list[str] = []
     complete = True
     for n, off in enumerate(offsets, 1):
@@ -410,7 +846,33 @@ def _list_image(root: Path, image: str, readable: Optional[str] = None,
         # when it has no partition table).
         _tell(progress, f"indexing the contents of {Path(image).name}, "
                         f"volume {n} of {len(offsets)}")
-        res = _run(["fls", "-r", "-m", "/", "-o", str(off), readable], timeout)
+        from core.raw_views import repair_pending
+        pending = repair_pending(root, image, off * 512)
+        if pending:
+            # The view without the volume's repair is still up (a job reads
+            # it): a listing there would end as "no filesystem", settled.
+            # Not run; the next intake lists the image again.
+            complete = False
+            reasons.append(_REPAIR_PENDING)
+            out["hint"] = out["hint"] or pending
+            continue
+        if udf:
+            res = _run_view(root, image, readable, udf_list_cmd(readable), timeout, env=utc_env())
+            if res.get("_atlas_call_id"):
+                out["call_ids"].append(int(res["_atlas_call_id"]))
+            lines, spill = _listing_lines(res)
+            rows = parse_7z_listing(lines, off)
+            if rows or (res.get("success") and not spill):
+                out["rows"] += rows
+                out["volumes"] += [off] if rows else []
+                out["tool"] = "7z"
+                if spill or not _7z_ok(res):
+                    complete = False
+                    reasons.append(spill or _7z_failure_reason(res, lines=lines))
+                continue
+            complete = False
+            reasons.append(spill or _7z_failure_reason(res, lines=lines))
+        res = _run_view(root, image, readable, ["fls", "-r", "-m", "/", "-o", str(off), readable], timeout)
         if res.get("_atlas_call_id"):
             out["call_ids"].append(int(res["_atlas_call_id"]))
         lines, spill = _listing_lines(res)
@@ -424,10 +886,17 @@ def _list_image(root: Path, image: str, readable: Optional[str] = None,
         elif not res.get("success"):
             complete = False
             reasons.append(_failure_reason(res))
+            if not out["hint"] and reasons[-1] != _VIEW_CHANGED:
+                # Beside the reason class, never in it (the class decides
+                # whether the failure is settled): what the volume's boot
+                # sector shows when the Sleuth Kit opens nothing there (a
+                # read the view did not serve shows nothing of it).
+                from core.raw_views import repair_hint
+                out["hint"] = repair_hint(root, image, readable, off * 512)
     out["listed"] = bool(out["rows"])
     out["complete"] = out["listed"] and complete
     # Settled: every failure is the filesystem's own, the same on any retry.
-    out["settled"] = bool(reasons) and all(r in _SETTLED_REASONS for r in reasons)
+    out["settled"] = bool(reasons) and all(_settled(r) for r in reasons)
     if note and not out["listed"]:
         reasons.insert(0, note)
     out["reason"] = "; ".join(dict.fromkeys(reasons))
@@ -442,8 +911,13 @@ def _source_fp(root: Path, image: str) -> str:
         entry = _container_entry(root, image)
     except Exception:  # noqa: BLE001
         entry = None
-    files = ((entry or {}).get("container") or {}).get("files") or {}
-    return json.dumps(sorted(files.items())) if files else ""
+    c = (entry or {}).get("container") or {}
+    files = c.get("files") or {}
+    if not files:
+        return ""
+    # A repair found on the view, or its failure, changes what the view
+    # shows: a listing settled on the plain view is listed again.
+    return json.dumps([sorted(files.items()), c.get("repair") or [], str(c.get("repair_error") or "")])
 
 
 def _next_ids(con: sqlite3.Connection, n: int) -> int:
@@ -504,20 +978,30 @@ def _build_images(con: sqlite3.Connection, root: Path, out: dict[str, Any],
                    and prior.get("source_fp", "") == source_fp)
         if (prior and prior.get("fingerprint") == fp and ids and ids <= trace_ids
                 and ((prior.get("listed") and prior.get("complete")) or settled)):
+            # A kept listing takes the host the links give now (a table
+            # added, or the layout's derived hosts), without a relist.
+            host = host_for_image(rel, root) if host_for_image else ""
+            if str(prior.get("host") or "") != host:
+                con.execute("UPDATE entries SET host = ? WHERE image = ? AND origin = 'image'", (host, rel))
+                prior["host"] = host
+                _meta_set(con, key, prior)
+                changed = True
             out["kept"].append(rel)
             continue
         listing = _list_image(root, abs_path, readable, why, progress=progress)
         host = host_for_image(rel, root) if host_for_image else ""
         meta = {"fingerprint": fp, "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "listed": int(listing["listed"]), "complete": int(listing["complete"]),
-                "reason": listing["reason"], "call_ids": listing["call_ids"],
+                "reason": listing["reason"], "hint": listing.get("hint") or "",
+                "call_ids": listing["call_ids"],
                 "volumes": listing["volumes"], "host": host, "readable": readable_rel,
                 "source_fp": source_fp, "settled": int(listing["settled"]),
                 "volumes_all": int(bool(listing.get("volumes_all")))}
         if not listing["listed"] and prior.get("listed"):
             # The relist failed: the prior entries stand, marked as from a
             # listing the current trace does not hold.
-            prior.update(stale_trace=1, reason=listing["reason"], call_ids=listing["call_ids"])
+            prior.update(stale_trace=1, reason=listing["reason"], hint=listing.get("hint") or "",
+                         call_ids=listing["call_ids"])
             _meta_set(con, key, prior)
             out["failed"].append((rel, listing["reason"]))
             continue
@@ -532,7 +1016,14 @@ def _build_images(con: sqlite3.Connection, root: Path, out: dict[str, Any],
             # listing leaves the image planned and never access_failed.
             try:
                 from core.mount_plan import mark_image_opened
-                mark_image_opened(root, abs_path, tool="tsk.fls")
+                mark_image_opened(root, abs_path, tool=listing.get("tool") or "tsk.fls")
+            except Exception:  # noqa: BLE001
+                pass
+            # The listed image is disk media: a file both tool families
+            # could have read is settled (core.evidence_profile).
+            try:
+                from core.evidence_profile import settle_kind
+                settle_kind(root, abs_path, "disk", tool=listing.get("tool") or "tsk.fls")
             except Exception:  # noqa: BLE001
                 pass
         (out["listed"] if listing["listed"] else out["failed"]).append(
@@ -561,16 +1052,82 @@ def listing_generation(case_dir: str | os.PathLike) -> int:
 #
 # Formats recognised by the column names their tools publish (public format
 # knowledge, not case data): plaso's l2tcsv and dynamic output, EvtxECmd's
-# CSV, MFTECmd's $MFT CSV and The Sleuth Kit's mactime CSV.
+# CSV, MFTECmd's $MFT CSV, The Sleuth Kit's mactime CSV and the PECmd,
+# LECmd/JLECmd, RBCmd and RECmd CSVs.
 
-_FORMATS: tuple[tuple[str, frozenset[str]], ...] = (
-    ("l2tcsv", frozenset({"date", "time", "source", "sourcetype", "desc", "filename", "format", "host"})),
-    ("dynamic", frozenset({"display_name", "parser", "datetime"})),
-    ("evtxecmd", frozenset({"channel", "eventid", "timecreated", "sourcefile"})),
-    ("mftecmd", frozenset({"parentpath", "filename", "filesize", "entrynumber"})),
-    ("mactime", frozenset({"file name", "size", "meta"})),
-)
+# Each row: the format's name, the header columns that identify it (the
+# needed sets are pairwise disjoint, so the order only settles a header
+# holding two), the column that names a row's source file, the column that
+# dates the row (l2tcsv dates by date and time, the volume listings date
+# nothing) and the columns that name the row's host, first present wins
+# (none: the host of the file the table is about). Public column names of
+# the parsers' own CSVs; one name means different things in different
+# tables, so each format names its own.
 _HOST_COLS = ("host", "hostname", "computer", "_host")
+_FORMATS: tuple[tuple[str, frozenset[str], str, str, tuple[str, ...]], ...] = (
+    ("l2tcsv", frozenset({"date", "time", "source", "sourcetype", "desc", "filename", "format", "host"}),
+     "filename", "", _HOST_COLS),
+    ("dynamic", frozenset({"display_name", "parser", "datetime"}), "display_name", "datetime", _HOST_COLS),
+    ("evtxecmd", frozenset({"channel", "eventid", "timecreated", "sourcefile"}), "sourcefile", "timecreated",
+     _HOST_COLS),
+    ("mftecmd", frozenset({"parentpath", "filename", "filesize", "entrynumber"}), "", "", _HOST_COLS),
+    ("mactime", frozenset({"file name", "size", "meta"}), "", "", _HOST_COLS),
+    ("pecmd", frozenset({"sourcefilename", "executablename", "runcount"}), "sourcefilename", "lastrun", ()),
+    # LECmd and both JLECmd tables. Undated: the Source* times are the
+    # shortcut's filesystem times as the parser saw the file (on a copy that
+    # did not keep them, the moment of the copy) and the Target* times are
+    # the target file's; the rows' times are read through table queries.
+    # No host column: JLECmd's Hostname is the machine the target was on.
+    ("lnk", frozenset({"sourcefile", "targetcreated", "localpath"}), "sourcefile", "", ()),
+    # The source is the $I record; FileName is the deleted file it describes.
+    ("rbcmd", frozenset({"sourcename", "deletedon", "filetype"}), "sourcename", "deletedon", ()),
+    ("recmd", frozenset({"hivepath", "keypath", "valuename"}), "hivepath", "lastwritetimestamp", ()),
+)
+_FORMAT_COLS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    fmt: (source, when, hosts) for fmt, _needed, source, when, hosts in _FORMATS}
+# What the columns of a published format mean, where the name alone does not
+# say it: the writing tools' own definitions (plaso's l2tcsv output
+# documentation, the EvtxECmd readme, MFTECmd's record writer). Definitions
+# only, nothing about what to look for; shown with a table's schema
+# (tools.tabular.table_schema), so each is one short paragraph.
+FORMAT_NOTES: dict[str, str] = {
+    "l2tcsv": (
+        "plaso l2tcsv: date is MM/DD/YYYY and time HH:MM:SS in the zone the timezone column names (UTC "
+        "unless the export chose another); 00/00/0000 means no time. One row can stand for several "
+        "equal times: MACB holds their letters (M content modified, A accessed, C metadata changed, "
+        "B created) and type their names joined by '; '. filename is the file that held the entry (a "
+        "log, a hive, a listed file), not always the file the entry is about. desc is the full "
+        "description, short its head; format is the parser, extra its further fields."),
+    "evtxecmd": (
+        "EvtxECmd: TimeCreated is UTC. EventId with Channel and Provider identifies the event; "
+        "MapDescription is the map's name for it. UserName, RemoteHost, ExecutableInfo and "
+        "PayloadData1-6 hold what that event's map picks out, so their meaning changes per event and "
+        "they are empty where no map exists; Payload is the event's data as JSON either way. "
+        "RecordNumber and EventRecordId count records. HiddenRecord marks a record found in another "
+        "record's slack. SourceFile is the log the record came from."),
+    "mftecmd": (
+        "MFTECmd: times are UTC. *0x10 columns are the $STANDARD_INFORMATION times, *0x30 the "
+        "$FILE_NAME times; a 0x30 cell is empty when it equals its 0x10 time (every cell is written "
+        "only when MFTECmd ran with --at). InUse False is a record not in use (a deleted file or a "
+        "freed record). SI<FN is Created0x10 earlier than Created0x30; uSecZeros is Created0x10 or "
+        "LastModified0x10 with a zero millisecond part; Copied is LastModified0x10 earlier than "
+        "Created0x10. ParentPath is rebuilt from the parent records."),
+}
+
+
+def published_format(columns) -> str:
+    """The published format whose identifying columns a header holds (the
+    first of _FORMATS), "" for any other header. The header is read as a
+    reader of the file gets it: a byte-order mark and blanks around a name
+    dropped, any case."""
+    cols = {str(c).strip().lstrip("\ufeff").strip().lower() for c in columns or ()}
+    for fmt, needed, _source, _when, _hosts in _FORMATS:
+        if needed <= cols:
+            return fmt
+    return ""
+# A listing of a whole volume: its rows are files, not events, and are tied
+# to the volume the producing call read (_export_volume).
+_VOLUME_FORMATS = frozenset({"mftecmd", "mactime"})
 _TYPE_PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,7}:(?=/|\\)")
 _DRIVE_RE = re.compile(r"^/?[A-Za-z]:(?=/|$)")
 _EID_RE = re.compile(r"^\[(\d+) /")
@@ -592,10 +1149,7 @@ def _sniff(path: Path) -> tuple[str, dict[str, int]]:
     except (OSError, csv.Error):
         return "", {}
     cols = {str(c).strip().lstrip("﻿").lower(): n for n, c in enumerate(header)}
-    for fmt, needed in _FORMATS:
-        if needed <= cols.keys():
-            return fmt, cols
-    return "", cols
+    return published_format(cols), cols
 
 
 def _tabular_files(root: Path) -> list[tuple[str, Path]]:
@@ -618,11 +1172,17 @@ def _iso_cell(value: str, date: str = "") -> str:
 
 
 class _HostMap:
-    """An export's host cell as the case's own host label, when one label
-    names it; the cell as written otherwise."""
+    """A host cell (an export's, a listing's) as the case's own host label:
+    the host any name an argument may give it maps onto (core.evidence_links
+    .case_host_for: a label, the operator's alias, an image's names, a
+    computer name the baseline read; with ``root``), else the one label
+    whose name forms spell it; the cell as written when neither names it
+    (a cell two labels spell among them). The one rule for both readers of
+    a listing, so a row keyed by its host meets the index's entry."""
 
-    def __init__(self, labels: list[str]):
+    def __init__(self, labels: list[str], root=None):
         self.labels = labels
+        self.root = root
         self.seen: dict[str, str] = {}
 
     def __call__(self, value: str) -> str:
@@ -630,9 +1190,13 @@ class _HostMap:
         if value not in self.seen:
             hit = ""
             try:
-                from core.forensic_citation import host_mentioned
-                found = [h for h in self.labels if host_mentioned(h, value)]
-                hit = found[0] if len(found) == 1 else ""
+                if self.root is not None:
+                    from core.evidence_links import case_host_for
+                    hit = case_host_for(self.root, value)
+                if not hit:
+                    from core.forensic_citation import host_mentioned
+                    found = [h for h in self.labels if host_mentioned(h, value)]
+                    hit = found[0] if len(found) == 1 else ""
             except Exception:  # noqa: BLE001
                 pass
             self.seen[value] = hit or value
@@ -653,7 +1217,8 @@ def _scan_export(rel: str, path: Path, fmt: str, cols: dict[str, int], file_host
         n = cols.get(name)
         return row[n] if n is not None and n < len(row) else ""
 
-    host_col = next((c for c in _HOST_COLS if c in cols), "")
+    src_col, when_col, host_cols = _FORMAT_COLS.get(fmt, ("", "", ()))
+    host_col = next((c for c in host_cols if c in cols), "")
     with path.open(encoding="utf-8", errors="replace", newline="") as fh:
         reader = csv.reader(fh)
         next(reader, None)
@@ -685,9 +1250,15 @@ def _scan_export(rel: str, path: Path, fmt: str, cols: dict[str, int], file_host
             elif fmt == "dynamic":
                 src, kind = col(row, "display_name"), col(row, "parser")
                 when, eid, channel = _iso_cell(col(row, "datetime")), "", ""
-            else:  # evtxecmd
-                src, kind = col(row, "sourcefile"), "evtx"
-                when, eid, channel = _iso_cell(col(row, "timecreated")), col(row, "eventid").strip(), col(row, "channel")
+            else:
+                # The format's own source and time columns (_FORMATS); the
+                # event-log table alone carries ids and channels.
+                src = col(row, src_col) if src_col else ""
+                when = _iso_cell(col(row, when_col)) if when_col else ""
+                if fmt == "evtxecmd":
+                    kind, eid, channel = "evtx", col(row, "eventid").strip(), col(row, "channel")
+                else:
+                    kind, eid, channel = fmt, "", ""
             cell, src = src, norm_source(src)
             if not src:
                 continue
@@ -805,7 +1376,7 @@ def _build_exports(con: sqlite3.Connection, root: Path, images_changed: bool, ou
         labels = list(dict.fromkeys(known_case_hosts(root)))
     except Exception:  # noqa: BLE001
         labels, host_mentioned = [], None  # type: ignore[assignment]
-    hostmap = _HostMap(labels)
+    hostmap = _HostMap(labels, root)
     join = _SuffixJoin(con)
     from core.evidence_identity import Resolver
     resolver = Resolver(root, con)
@@ -821,6 +1392,14 @@ def _build_exports(con: sqlite3.Connection, root: Path, images_changed: bool, ou
         if not fmt:
             _meta_set(con, key, {"fingerprint": fp, "format": "", "join": _JOIN_RULE})
             continue
+        source = _export_volume(root, rel, resolver) if fmt in _VOLUME_FORMATS else None
+        if only is not None and fmt in _VOLUME_FORMATS and source is None:
+            # A volume listing registered at result time without its volume
+            # (no ledger: the IOC flags off) would tie its rows by the
+            # suffix join alone and list a collected image's files as
+            # uncollected, mid-run. Left for the start build, which treats
+            # it as today; no fingerprint, so that build scans it.
+            continue
         from core.evidence_links import host_of_path, host_of_path_on
         if host_of_path_on():
             one = host_of_path(root, rel, labels)
@@ -828,7 +1407,10 @@ def _build_exports(con: sqlite3.Connection, root: Path, images_changed: bool, ou
         else:
             named = [h for h in labels if host_mentioned and host_mentioned(h, path.name)]
         try:
-            summary, volume = _scan_export(rel, path, fmt, cols, named[0] if len(named) == 1 else "", hostmap)
+            # The file name's host by the host cells' rule: an alias it
+            # spells keys its rows under the label.
+            summary, volume = _scan_export(rel, path, fmt, cols, hostmap(named[0]) if len(named) == 1 else "",
+                                           hostmap)
         except (OSError, csv.Error):
             continue
         # What a table view showed of this file's sources stays shown when
@@ -853,7 +1435,9 @@ def _build_exports(con: sqlite3.Connection, root: Path, images_changed: bool, ou
                               "ORDER BY host IS ? DESC LIMIT 1", (rel, src, host)).fetchone()
             if sid is not None:
                 con.execute("INSERT INTO partial VALUES (?,?,?)", (sid[0], call_id, shown))
-        _store_volume_rows(con, rel, volume, join, _export_volume(root, rel, resolver) if volume else None)
+        if volume and source is None and fmt not in _VOLUME_FORMATS:
+            source = _export_volume(root, rel, resolver)
+        _store_volume_rows(con, rel, volume, join, source)
         con.execute("INSERT OR REPLACE INTO exports VALUES (?,?,?,?,?,?,?)",
                     (rel, fmt, summary["rows"], summary["first"], summary["last"],
                      json.dumps(summary["hosts"]), json.dumps(summary["kinds"])))
@@ -963,18 +1547,24 @@ def _store_volume_rows(con: sqlite3.Connection, export: str, rows: list[dict[str
     volume) the listing was parsed from (_export_volume); a row at a path
     that volume's own entries hold is that entry, whatever its length (the
     suffix join needs three components, so root and second-level files were
-    never tied); without a source only the suffix join ties a row."""
+    never tied); without a source only the suffix join ties a row. The
+    volume's entry is looked up by the image's host first (_live_entry_at,
+    one indexed probe a row; keyed by the image alone each lookup visits
+    every row of the image), before the row is scored: a listing of a
+    listed volume is mostly that volume's own files, and the probe costs a
+    fraction of the score (a result-time registration waits for both)."""
     from core.artifact_value import artifact_score
+    one = con.execute("SELECT host FROM entries WHERE image = ? LIMIT 1", (source[0],)).fetchone() if source else None
     for r in rows:
+        if not r["path"]:
+            continue
+        if one is not None and _live_entry_at(con, one[0], source[0], source[1], r["path"]) is not None:
+            continue
         try:
             size = int(str(r.get("size") or "").strip() or 0)
         except ValueError:
             size = None
-        if not r["path"] or artifact_score(r["path"], size, is_dir=bool(r.get("is_dir")))[0] <= 0:
-            continue
-        if source is not None and con.execute(
-                "SELECT 1 FROM entries WHERE origin = 'image' AND image = ? AND volume IS ? AND version_of IS NULL "
-                "AND path = ? COLLATE NOCASE LIMIT 1", (source[0], source[1], r["path"])).fetchone():
+        if artifact_score(r["path"], size, is_dir=bool(r.get("is_dir")))[0] <= 0:
             continue
         if join(r["host"], r["path"]) is not None:
             continue
@@ -986,7 +1576,9 @@ def _export_volume(root: Path, rel: str, resolver) -> Optional[tuple[str, Any]]:
     """(image, volume) the call that wrote the export (the attribution
     ledger, core.provenance) read its content from, when that is one volume
     of one image; None otherwise (no producing call known, a read listed
-    only, several volumes)."""
+    only, several volumes). What its parser processed is its source as much
+    as what it read by name (a single file parsed into an output with a
+    summary console is processed, core.evidence_identity._call_reads)."""
     try:
         from core.evidence_identity import call_reads
         from core.execution_log import trace_entries
@@ -999,7 +1591,7 @@ def _export_volume(root: Path, rel: str, resolver) -> Optional[tuple[str, Any]]:
         if entry is None:
             return None
         reads = call_reads(root, entry, resolver=resolver)
-        ids = [x[1] for x in reads["content"] if x[0] == "entry"]
+        ids = [x[1] for x in reads["content"] | reads["processed"] if x[0] == "entry"]
         pairs = {(img, vol) for _h, img, vol, _p in resolver.where(ids).values()}
         return next(iter(pairs)) if len(pairs) == 1 else None
     except Exception:  # noqa: BLE001 - no source: the suffix join alone
@@ -1092,6 +1684,10 @@ def build(case_dir: str | os.PathLike, progress: Any = None) -> dict[str, Any]:
         _build_exports(con, root, changed, out)
         con.commit()
     try:
+        out["formats"] = _check_formats(root, progress)
+    except Exception as exc:  # noqa: BLE001 - a name with no verdict stays a member
+        out["formats_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    try:
         from core.export_profile import profile_on, write_profiles
         if profile_on():
             write_profiles(root)
@@ -1122,12 +1718,18 @@ def register_exports(case_dir: str | os.PathLike, paths: Iterable[str]) -> list[
 
 def reset_run_scoped(case_dir: str | os.PathLike) -> int:
     """Empty ``copies`` and ``partial`` (they cite the trace a fresh start
-    archives); the entries, sources, exports and meta stand."""
+    archives) and raise the ``copies_generation`` mark; the entries, sources,
+    exports and the other meta stand. The copies' implicit rowid restarts at
+    one after the delete, so their count and highest rowid can repeat a value
+    they held before it; readers in other processes (the dashboard's
+    resolvers, which outlive the run) key their memos on this mark too."""
     con = _connect(case_dir)
     if con is None:
         return 0
     with _WRITE_LOCK, closing(con):
         n = (con.execute("DELETE FROM copies").rowcount or 0) + (con.execute("DELETE FROM partial").rowcount or 0)
+        con.execute("DELETE FROM copy_stamps")
+        _meta_set(con, "copies_generation", {"n": int(_meta_get(con, "copies_generation").get("n") or 0) + 1})
         con.commit()
     return n
 
@@ -1178,11 +1780,11 @@ def class_handles(case_dir: str | os.PathLike, host: str, label: str, limit: int
     con = _connect(case_dir)
     if con is None or not (host or image) or not label:
         return [], 0
-    lab = str(label).strip().casefold()
+    from core.evidence_disposition import class_member_where
+    clause, more = class_member_where(str(label).strip())
     who = "host = ? COLLATE NOCASE" if host else "image = ? COLLATE NOCASE"
-    where = (f"origin = 'image' AND {who} AND is_dir = 0 AND deleted = 0 "
-             "AND version_of IS NULL AND (lower(class) = ? OR lower(class) = ?)")
-    args = (host or image, lab, lab + " (appears empty)")
+    where = f"origin = 'image' AND {who} AND is_dir = 0 AND deleted = 0 AND version_of IS NULL AND {clause}"
+    args = (host or image, *more)
     with closing(con):
         multi = _multi_volume(con)
         total = int(con.execute(f"SELECT COUNT(*) FROM entries WHERE {where}", args).fetchone()[0])
@@ -1191,32 +1793,88 @@ def class_handles(case_dir: str | os.PathLike, host: str, label: str, limit: int
     return [handle_for(r[0], r[1] or 0, r[2], r[0] in multi) for r in rows], total
 
 
-def holds_path(case_dir: str | os.PathLike, host: str, path: str, image: str = "") -> Optional[bool]:
-    """Whether a host's listed images hold ``path`` (an inner path, either
-    separator, case-insensitive, whole or as a trailing part); None when no
-    listing of the host's images is indexed (nothing to check against).
-    With no host, ``image`` names the image whose own listing is checked (an
-    image no evidence link ties to a host is still listed)."""
+def listed_paths(case_dir: str | os.PathLike, host: str, path: str, image: str = "",
+                 limit: int = 4) -> Optional[list[str]]:
+    """The listed paths (as listed) of a host's images that are ``path``
+    whole or end in it (the form an in-image identity holds,
+    core.evidence_identity.norm_inner: either separator, no drive or source
+    label, case-insensitive), the whole one first, at most ``limit``; None
+    when no listing of the host's images is indexed (nothing to check
+    against). With no host, ``image`` names the image whose own listing is
+    asked (an image no evidence link ties to a host is still listed)."""
     con = _connect(case_dir)
     if con is None:
         return None
-    p = str(path or "").replace("\\", "/").strip().strip("/").casefold()
+    from core.evidence_identity import norm_inner
+    p = norm_inner(path)
     who, key = ("host = ? COLLATE NOCASE", host) if host or not image else ("image = ? COLLATE NOCASE", image)
     with closing(con):
         if not con.execute(f"SELECT 1 FROM entries WHERE origin = 'image' AND {who} LIMIT 1",
                            (key,)).fetchone():
             return None
-        row = con.execute(f"SELECT 1 FROM entries WHERE origin = 'image' AND {who} "
-                          "AND (lower(path) = ? OR lower(path) LIKE ? ESCAPE '\\') LIMIT 1",
-                          (key, p, "%/" + _like_escape(p))).fetchone()
-    return bool(row)
+        rows = con.execute(f"SELECT path FROM entries WHERE origin = 'image' AND {who} "
+                           "AND (lower(path) = ? OR lower(path) LIKE ? ESCAPE '\\') "
+                           "GROUP BY lower(path) ORDER BY lower(path) = ? DESC, path LIMIT ?",
+                           (key, p, "%/" + _like_escape(p), p, int(limit))).fetchall()
+    return [r[0] for r in rows]
+
+
+def holds_path(case_dir: str | os.PathLike, host: str, path: str, image: str = "") -> Optional[bool]:
+    """Whether a host's listed images hold ``path`` whole or as a trailing
+    part (listed_paths); None when no listing is indexed. The same form a
+    call's read is matched by, so a path a read can reach is never called
+    absent for the way it was written. A trailing part alone is no target
+    (a read meets a target by its path, exact or below): a door that
+    stores a typed path completes it first (core.work_order._complete_inner)."""
+    found = listed_paths(case_dir, host, path, image=image, limit=1)
+    return None if found is None else bool(found)
+
+
+def listed_entry(case_dir: str | os.PathLike, host: str, path: str,
+                 image: str = "") -> Optional[tuple[bool, Optional[list[tuple[str, bool]]]]]:
+    """(is a folder, its top-level live entries as (path, is a folder),
+    highest value first, then by path) of the listed entry ``path`` names
+    (listed_paths' match, the whole one first); None when no listing is
+    indexed or it lists no such path. A folder's entries are None unless
+    every image listing it is listed whole (listed, complete, every volume:
+    evidence_identity.listing_complete's rule): a listing in part may not
+    hold its files yet. What a pair check judges an inner path by
+    (core.input_kind.target_verdict)."""
+    con = _connect(case_dir)
+    if con is None:
+        return None
+    from core.evidence_identity import norm_inner
+    p = norm_inner(path)
+    who, key = ("host = ? COLLATE NOCASE", host) if host or not image else ("image = ? COLLATE NOCASE", image)
+    with closing(con):
+        row = con.execute(f"SELECT path, max(is_dir) FROM entries WHERE origin = 'image' AND {who} "
+                          "AND (lower(path) = ? OR lower(path) LIKE ? ESCAPE '\\') "
+                          "GROUP BY lower(path) ORDER BY lower(path) = ? DESC, path LIMIT 1",
+                          (key, p, "%/" + _like_escape(p), p)).fetchone()
+        if row is None:
+            return None
+        if not row[1]:
+            return False, []
+        images = [r[0] for r in con.execute(f"SELECT DISTINCT image FROM entries WHERE origin = 'image' AND {who} "
+                                            "AND lower(path) = lower(?)", (key, str(row[0])))]
+        if not all((m := _meta_get(con, f"image:{i}")).get("listed") and m.get("complete") and m.get("volumes_all")
+                   for i in images):
+            return True, None
+        base = str(row[0]).rstrip("/").casefold()
+        kids = con.execute(f"SELECT path, max(is_dir) FROM entries WHERE origin = 'image' AND {who} "
+                           "AND deleted = 0 AND version_of IS NULL AND lower(path) LIKE ? ESCAPE '\\' "
+                           "AND instr(substr(lower(path), ?), '/') = 0 "
+                           "GROUP BY lower(path) ORDER BY max(score) DESC, path",
+                           (key, _like_escape(base) + "/%", len(base) + 2)).fetchall()
+    return True, [(str(k[0]), bool(k[1])) for k in kids]
 
 
 def input_entries(case_dir: str | os.PathLike, image: str,
                   names: Iterable[str]) -> Optional[list[tuple[int, str, bool]]]:
     """(volume, path, deleted) of the entries of ``image`` whose name is one
-    of ``names`` (case-insensitive; "*" stands for any run of characters; a
-    name holding "/" is matched as the path's tail), deleted ones included;
+    of ``names`` (case-insensitive; "*" stands for any run of characters and
+    "?" for any one, as the name route's shell patterns read them; a name
+    holding "/" is matched as the path's tail), deleted ones included;
     None when the index cannot say that a name is absent: no listing of the
     image, a listing that is not complete, or one that did not read the
     partition table (volumes_all), so that a volume may be unlisted."""
@@ -1232,7 +1890,7 @@ def input_entries(case_dir: str | os.PathLike, image: str,
             n = str(n).replace("\\", "/").strip("/").casefold()
             if not n:
                 continue
-            pat = _like_escape(n).replace("*", "%")
+            pat = _like_escape(n).replace("*", "%").replace("?", "_")
             if "/" in n:
                 conds.append("(lower(path) LIKE ? ESCAPE '\\' OR lower(path) LIKE ? ESCAPE '\\')")
                 args += [pat, "%/" + pat]
@@ -1308,7 +1966,10 @@ def failed_images(case_dir: str | os.PathLike) -> list[tuple[str, str]]:
             except ValueError:
                 continue
             if not m.get("listed"):
-                out.append((key[6:], str(m.get("reason") or "not listed")))
+                why = str(m.get("reason") or "not listed")
+                if m.get("hint"):
+                    why += f"; {m['hint']}"
+                out.append((key[6:], why))
         return out
 
 
@@ -1426,8 +2087,52 @@ def summary_lines(summary: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _find_where(pattern: str = "", host: str = "", under: str = "", name: str = "") -> tuple[str, list]:
+# A changed-time window over the index (find, find_summary, window_counts):
+# a bound is an ISO time or a date, normalised to the one form the index
+# stores times in ("%Y-%m-%dT%H:%M:%SZ", _iso), so the range is a string
+# comparison. Ceiling: a row whose time a listing gave as written (a 7z
+# listing, an export cell: _iso_cell) carries that local time with "Z", so
+# the window compares it as UTC; the window reads times as the index
+# stores them.
+_WINDOW_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_WINDOW_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:Z|[+-]\d{2}:?\d{2})?")
+WINDOW_FORM = ("changed_from and changed_to take an ISO time (YYYY-MM-DDTHH:MM:SSZ) or a date (YYYY-MM-DD, its "
+               "whole day); a time without a zone is read as UTC")
+
+
+def window_bound(text: str, end: bool = False) -> str:
+    """One bound of a changed-time window in the index's stored form; ""
+    for none given. A date covers its whole day (``end``: its last second),
+    an offset is converted, a time with no zone is read as UTC. A text in
+    neither form raises ValueError(WINDOW_FORM)."""
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    if _WINDOW_DAY_RE.fullmatch(t):
+        t += "T23:59:59Z" if end else "T00:00:00Z"
+    if _WINDOW_TIME_RE.fullmatch(t):
+        from core.evidence_index import _parse_timestamp
+        iso = _parse_timestamp(t)
+        if iso:
+            return iso[:19] + "Z"
+    raise ValueError(WINDOW_FORM)
+
+
+def _find_where(pattern: str = "", host: str = "", under: str = "", name: str = "",
+                changed_from: str = "", changed_to: str = "") -> tuple[str, list]:
+    """``changed_from`` / ``changed_to`` (window_bound forms, inclusive):
+    the entries created or modified inside the window; either bound alone
+    is an open side. Without one the clause is as it was."""
     where, args = ["1=1"], []
+    if changed_from and changed_to:
+        where.append("((mtime BETWEEN ? AND ?) OR (crtime BETWEEN ? AND ?))")
+        args += [changed_from, changed_to, changed_from, changed_to]
+    elif changed_from:
+        where.append("(mtime >= ? OR crtime >= ?)")
+        args += [changed_from, changed_from]
+    elif changed_to:
+        where.append("((mtime != '' AND mtime <= ?) OR (crtime != '' AND crtime <= ?))")
+        args += [changed_to, changed_to]
     if host:
         where.append("(host = ? COLLATE NOCASE OR image = ? OR image LIKE ?)")
         args += [host, host.strip("/"), "%/" + host.strip("/").rsplit("/", 1)[-1]]
@@ -1450,13 +2155,18 @@ def _find_where(pattern: str = "", host: str = "", under: str = "", name: str = 
 
 
 def find_summary(case_dir: str | os.PathLike, pattern: str = "", host: str = "", under: str = "",
-                 bound: int = SUMMARY_DIRS) -> dict[str, Any]:
+                 bound: int = SUMMARY_DIRS, changed_from: str = "", changed_to: str = "") -> dict[str, Any]:
     """``find``'s matches as a directory_summary (one pass over the index,
     the matching files only)."""
+    changed_from, changed_to = window_bound(changed_from), window_bound(changed_to, end=True)
+    if host:
+        host, unknown = find_target(case_dir, host)
+        if unknown:
+            return {"total_files": 0, "total_dirs": 0, "dirs": [], "unknown": unknown}
     con = _connect(case_dir)
     if con is None:
         return {"total_files": 0, "total_dirs": 0, "dirs": []}
-    sql, args = _find_where(pattern, host, under)
+    sql, args = _find_where(pattern, host, under, changed_from=changed_from, changed_to=changed_to)
     with closing(con):
         multi = _multi_volume(con)
         rows = con.execute(f"SELECT host, image, volume, path, mtime, is_dir FROM entries WHERE {sql} "
@@ -1541,18 +2251,26 @@ def _digest_per_host(case_dir: str | os.PathLike) -> dict[str, dict[str, Any]]:
 
 
 def find(case_dir: str | os.PathLike, pattern: str = "", host: str = "", under: str = "", name: str = "",
-         state: str = "", limit: int = 40, offset: int = 0) -> dict[str, Any]:
+         state: str = "", limit: int = 40, offset: int = 0, changed_from: str = "",
+         changed_to: str = "") -> dict[str, Any]:
     """Rows of the index: ``pattern`` a case-insensitive substring or glob
     over the path (or the name), ``host`` a host label or an image path (a
     host-less image is found by its path), ``under`` a directory prefix,
     ``name`` an exact file name, ``state`` one of unread (not read, not
     shown: skipped ones included), partial (timeline rows shown), read, or
-    skipped (no export covers it and no read). ``total`` is exact and
-    ``offset`` pages through it."""
+    skipped (no export covers it and no read), ``changed_from`` /
+    ``changed_to`` the entries created or modified inside that window
+    (window_bound; a text in neither form raises ValueError). ``total`` is
+    exact and ``offset`` pages through it."""
+    changed_from, changed_to = window_bound(changed_from), window_bound(changed_to, end=True)
+    if host:
+        host, unknown = find_target(case_dir, host)
+        if unknown:
+            return {"total": 0, "rows": [], "unknown": unknown}
     con = _connect(case_dir)
     if con is None:
         return {"total": 0, "rows": []}
-    sql, args = _find_where(pattern, host, under, name)
+    sql, args = _find_where(pattern, host, under, name, changed_from, changed_to)
     with closing(con):
         multi = _multi_volume(con)
         order = " ORDER BY version_of IS NOT NULL, score DESC, size DESC, id"
@@ -1571,20 +2289,146 @@ def find(case_dir: str | os.PathLike, pattern: str = "", host: str = "", under: 
     return {"total": total, "rows": rows}
 
 
+def window_counts(case_dir: str | os.PathLike, host: str, changed_from: str,
+                  changed_to: str) -> Optional[dict[str, int]]:
+    """{"changed": entries of ``host`` created or modified inside the
+    window, "unread": those of them not read or shown} as ``find`` counts
+    them; None when the index does not know the host (a host with logs or
+    memory only) or holds no listing. "changed" is counted by the database;
+    the entries are read state-annotated _WINDOW_CHUNK at a time against
+    the trace's reads taken once, so memory holds one chunk whatever the
+    window spans. Called once per window, never per render."""
+    try:
+        target, unknown = find_target(case_dir, host)
+        con = None if unknown or not target else _connect(case_dir)
+        if con is None:
+            return None
+        sql, args = _find_where("", target, changed_from=window_bound(changed_from),
+                                changed_to=window_bound(changed_to, end=True))
+        with closing(con):
+            held, held_args = _find_where("", target)
+            if not con.execute(f"SELECT 1 FROM entries WHERE {held} LIMIT 1", held_args).fetchone():
+                return None                     # a case host the index lists no file of
+            per_host = dict(con.execute(f"SELECT host, COUNT(*) FROM entries WHERE {sql} GROUP BY host", args)
+                            .fetchall())
+            changed, unread = sum(per_host.values()), 0
+            if changed:
+                from core.artifact_value import read_calls
+                multi = _multi_volume(con)
+                reads, partly = read_calls(case_dir, [str(h or "") for h in per_host])
+                memo: dict[str, Any] = {}
+                cur = con.execute(f"SELECT * FROM entries WHERE {sql}", args)
+                while chunk := cur.fetchmany(_WINDOW_CHUNK):
+                    rows = [_row_dict(r, multi) for r in chunk]
+                    _annotate(con, case_dir, rows, multi, reads, partly, memo=memo)
+                    unread += sum(1 for r in rows if r["state"] in ("unread", "skipped"))
+    except (ValueError, sqlite3.Error, OSError):
+        return None
+    return {"changed": changed, "unread": unread}
+
+
+_WINDOW_CHUNK = 2000             # entries annotated at a time by window_counts (memory, not a cap)
+
+
+def hidden_mount_handle(case_dir: str | os.PathLike, value: str) -> tuple[str, str]:
+    """``(handle, inner path)`` for a path under a mounted filesystem of the
+    case that the mount does not show (a named data stream, a metadata file
+    the filesystem driver hides) when the index lists exactly one live entry
+    of that image's volume there; ("", "") otherwise, also for a path that
+    exists on disk. One entry or nothing, never a guess."""
+    v = str(value or "").strip()
+    if not v or "::" in v:
+        return "", ""
+    root = Path(case_dir)
+    full = v if os.path.isabs(v) else str(root / v)
+    if os.path.lexists(full):
+        return "", ""
+    from core.evidence_identity import Resolver
+    with Resolver(root) as r:
+        hit = r.by_readable_form(v)
+        if not hit or not hit[1] or not hit[3]:
+            return "", ""
+        image, inner, volume, _mounted = hit
+        rows = r.at(image, inner, volume, live_only=True)
+        if len(rows) != 1 or r.con is None:
+            return "", ""
+        row = r.con.execute("SELECT path, volume FROM entries WHERE id = ?", (rows[0][0],)).fetchone()
+        if row is None:
+            return "", ""
+        multi = _multi_volume(r.con)
+    return handle_for(image, int(row[1] or 0), str(row[0]), image in multi), str(row[0])
+
+
+def find_target(case_dir: str | os.PathLike, value: str) -> tuple[str, str]:
+    """``(the value a host filter matches by, refusal)`` for a host or image
+    argument (find and find_summary, so the row and the summary path read
+    one rule): a host the index holds; else an image of the case
+    (_match_image: its path, file name, stem or host label); else a case
+    host by any name an argument may give it (core.evidence_links
+    .case_host_for: an alias, a mount folder, a computer name), as its one
+    image when it has one. A value that names none of these is refused,
+    naming the hosts and the images: a filter that cannot match answers no
+    "0 files" as if it were a fact."""
+    v = str(value or "").strip()
+    if not v:
+        return "", ""
+    root = Path(case_dir)
+    con = _connect(case_dir)
+    if con is not None:
+        with closing(con):
+            if con.execute("SELECT 1 FROM entries WHERE host = ? COLLATE NOCASE LIMIT 1", (v,)).fetchone():
+                return v, ""
+    img, _why = _match_image(root, v)
+    if img:
+        return img["rel"], ""
+    images = _case_images(root)
+    try:
+        from core.evidence_links import _fold, case_host_for
+        label = case_host_for(case_dir, v)
+    except Exception:  # noqa: BLE001
+        label, _fold = "", None
+    if label:
+        own = [i for i in images if (i["host"] or "").casefold() == label.casefold()]
+        return (own[0]["rel"] if len(own) == 1 else label), ""
+    if _fold is not None:
+        # An image no host names, by the forms a model writes it in: its
+        # stem with "_" for a space, its mount folder.
+        from core.mount_plan import mount_dir_for
+        want = _fold(v)
+        forms = [i for i in images if want in {_fold(Path(i["rel"]).name), _fold(Path(i["rel"]).stem),
+                                                _fold(Path(mount_dir_for(root, i["abs"])).name)}]
+        if len(forms) == 1:
+            return forms[0]["rel"], ""
+    hosts = sorted({i["host"] for i in images if i["host"]})
+    return "", (f"{v!r} names no host or image of this case. Hosts: {', '.join(hosts) or 'none named'}; "
+                f"images: {', '.join(i['rel'] for i in images[:12]) or 'none'}"
+                + (", ..." if len(images) > 12 else "") + ". Pass one of them as host or image.")
+
+
 def _like_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _annotate(con: sqlite3.Connection, case_dir: str | os.PathLike, rows: list[dict[str, Any]],
-              multi: set[str], reads: Optional[list[dict[str, Any]]] = None) -> None:
+              multi: set[str], reads: Optional[list[dict[str, Any]]] = None,
+              partly: Optional[list[dict[str, Any]]] = None, memo: Optional[dict[str, Any]] = None) -> None:
     """Each row's export coverage, version count, live handle and read
-    state (read, partial, skipped, unread) from the trace (``reads``:
-    examined_items' reading calls, taken once for several row lists)."""
+    state (read, partial, skipped, unread) from the trace (``reads`` and
+    ``partly``: core.artifact_value.read_calls' whole reads and reads in
+    part, taken once for several row lists; ``memo``: what
+    examined_items derives from them, kept across those lists). Partial:
+    its rows shown through a joined table, or a page, a cut or a filter's
+    scan read it in part. A partial row also carries what says how:
+    ``part_mark`` (the farthest read in part that named the entry by its
+    identity, core.artifact_value.part_reads; None when none did) and
+    ``part_exports`` (the tables its shown rows came from), for
+    _part_phrase."""
     if not rows:
         return
+    memo = {} if memo is None else memo
     ids = [r["id"] for r in rows]
     cover: dict[int, dict[str, Any]] = {}
-    partial: set[int] = set()
+    partial: dict[int, set[str]] = {}
     versions: Counter = Counter()
     live: dict[int, str] = {}
     for chunk in (ids[i:i + 500] for i in range(0, len(ids), 500)):
@@ -1592,9 +2436,9 @@ def _annotate(con: sqlite3.Connection, case_dir: str | os.PathLike, rows: list[d
         for s in con.execute(f"SELECT * FROM sources WHERE entry_id IN ({q})", chunk):
             cover.setdefault(s["entry_id"], {"in": s["export"], "rows": s["rows"], "first": s["first"],
                                              "last": s["last"]})
-        for p in con.execute(f"SELECT DISTINCT s.entry_id FROM partial p JOIN sources s ON s.id = p.source_id "
-                             f"WHERE s.entry_id IN ({q})", chunk):
-            partial.add(p[0])
+        for p in con.execute(f"SELECT DISTINCT s.entry_id, s.export FROM partial p JOIN sources s "
+                             f"ON s.id = p.source_id WHERE s.entry_id IN ({q})", chunk):
+            partial.setdefault(p[0], set()).add(str(p[1] or ""))
         for v in con.execute(f"SELECT version_of, COUNT(*) FROM entries WHERE version_of IN ({q}) "
                              f"GROUP BY version_of", chunk):
             versions[v[0]] = v[1]
@@ -1607,14 +2451,19 @@ def _annotate(con: sqlite3.Connection, case_dir: str | os.PathLike, rows: list[d
     read = examined_items(case_dir, [{"name": r["name"], "lpath": r["path"], "host": r["host"],
                                       "handle": r["handle"], "index_id": r["id"],
                                       "kind": "directory" if r["is_dir"] else "file"}
-                                     for r in rows], reads)
-    for r, was_read in zip(rows, read):
+                                     for r in rows], reads, partly=partly, states=True, memo=memo)
+    for r, seen in zip(rows, read):
         r["export"] = cover.get(r["id"])
         r["versions"] = versions.get(r["id"], 0)
         if r.get("version_of"):
             r["version_of"] = live.get(r["version_of"], r["version_of"])
-        r["state"] = ("read" if was_read else "partial" if r["id"] in partial
+        r["state"] = ("read" if seen == "read" else "partial" if seen == "partial" or r["id"] in partial
                       else "unread" if r["id"] in cover else "skipped")
+        if r["state"] == "partial":
+            by = (memo.get("farthest") or {}).get(("entry", int(r["id"]))) if seen == "partial" else None
+            r["part_mark"] = by["extent"] if by else None
+            r["part_seen"] = seen == "partial"
+            r["part_exports"] = sorted(partial.get(r["id"]) or ())
 
 
 def processed_entries(case_dir: str | os.PathLike) -> dict[int, tuple[str, str, Optional[int]]]:
@@ -1667,8 +2516,11 @@ def _parse_stamp_idents(case_dir: str | os.PathLike) -> tuple[dict[tuple, tuple[
                     gone[ident] = (output, over)
                     continue
                 prior = out.get(ident)
-                if prior is None or rows != 0 or prior[2] == 0:
-                    out[ident] = (output, str(stamp.get("filter") or ""), rows)
+                filt = str(stamp.get("filter") or "")
+                # The latest parse that kept rows of it, but one under no
+                # filter outranks a filtered one: its output holds every row.
+                if prior is None or prior[2] == 0 or (rows != 0 and not (filt and not prior[1])):
+                    out[ident] = (output, filt, rows)
     return out, {i: g for i, g in gone.items() if i not in out}
 
 
@@ -1701,27 +2553,28 @@ def read_state_by_class(case_dir: str | os.PathLike, images: list[str],
     "outputs", "filters"}}}, labels without the empty mark. ``files``: case
     files outside the images by class ({key: {label: [case paths]}}, a
     collected tree's or a loose file's members), counted by the same rule
-    under their key: read when a successful content read named the file
-    (core.evidence_identity), parsed when only a parser's own report did; a
-    case file has no partly read state (no joined table holds its rows).
-    One pass over the trace serves every image and file; the rows are taken
-    one image at a time."""
+    under their key: read when a whole read named the file
+    (core.evidence_identity), partly read when only a page or a cut did
+    (core.coverage_ledger.read_extent), parsed when only a parser's own
+    report did. One pass over the trace serves every image and file; the
+    rows are taken one image at a time."""
     files = {k: v for k, v in (files or {}).items() if any(v.values())}
     con = _connect(case_dir) if images else None
     if con is None and not files:
         return {}
-    from core.artifact_value import _first_reads, reading_calls
+    from core.artifact_value import _first_reads, part_reads, read_calls
     try:
         parses, gone = _parse_stamp_idents(case_dir)
     except Exception:  # noqa: BLE001
         parses, gone = {}, {}
     out: dict[str, dict[str, dict[str, Any]]] = {}
-    reads = None
+    reads = partly = None
     if con is not None:
         with closing(con):
             multi = _multi_volume(con)
-            reads = reading_calls(case_dir, [str(_meta_get(con, f"image:{i}").get("host") or "") for i in images])
-            from core.evidence_disposition import suffix_classes
+            reads, partly = read_calls(case_dir, [str(_meta_get(con, f"image:{i}").get("host") or "")
+                                                  for i in images])
+            from core.evidence_disposition import NOT_REFUTED, suffix_classes
             for image in images:
                 rows = [_row_dict(r, multi) for r in con.execute(
                     "SELECT * FROM entries WHERE origin = 'image' AND image = ? AND is_dir = 0 AND deleted = 0 "
@@ -1734,42 +2587,95 @@ def read_state_by_class(case_dir: str | os.PathLike, images: list[str],
                 for label, sufs in suffix_classes().items():
                     if label in present:
                         continue
-                    like = " OR ".join("lower(name) LIKE ?" for _ in sufs)
+                    like = " OR ".join("name LIKE ?" for _ in sufs)       # LIKE folds the case itself
                     extra = [_row_dict(r, multi) for r in con.execute(
                         "SELECT * FROM entries WHERE origin = 'image' AND image = ? AND is_dir = 0 AND deleted = 0 "
-                        f"AND version_of IS NULL AND ({like})", (image, *[f"%{s}" for s in sufs]))]
+                        f"AND version_of IS NULL AND ({like}) AND {NOT_REFUTED}", (image, *[f"%{s}" for s in sufs]))]
                     rows += extra
                     labelled += [(label, r) for r in extra]
-                _annotate(con, case_dir, rows, multi, reads)
+                _annotate(con, case_dir, rows, multi, reads, partly)
                 for label, r in labelled:
                     ident = ("entry", int(r["id"]))
                     _tally(out.setdefault(image, {}), label,
                            r.get("state") or "", parses.get(ident),
                            (r.get("export") or {}).get("in") if r.get("state") == "unread" else "",
-                           (gone.get(ident) or ("",))[0])
+                           (gone.get(ident) or ("",))[0], r.get("handle") or f"{image}::{r['path']}",
+                           _part_phrase(r.get("part_seen", False), r.get("part_mark"), r.get("part_exports") or [],
+                                        parses.get(ident)) if r.get("state") == "partial" else None)
     if files:
-        first = _first_reads(reads if reads is not None else reading_calls(case_dir, []))
+        if reads is None:
+            reads, partly = read_calls(case_dir, [])
+        first, farthest = _first_reads(reads), part_reads(partly or [])
         for key, labels in files.items():
             for label, rels in labels.items():
                 for rel in rels:
                     ident = ("file", rel)
-                    _tally(out.setdefault(key, {}), label, "read" if ident in first else "", parses.get(ident), "",
-                           (gone.get(ident) or ("",))[0])
+                    part = farthest.get(ident) if ident not in first else None
+                    _tally(out.setdefault(key, {}), label,
+                           "read" if ident in first else "partial" if part else "",
+                           parses.get(ident), "", (gone.get(ident) or ("",))[0], rel,
+                           _part_phrase(True, part["extent"], [], parses.get(ident)) if part else None)
     return out
 
 
+def _part_phrase(seen: bool, mark: Optional[dict[str, Any]], exports: list[str],
+                 parse: Optional[tuple[str, str, Optional[int]]]) -> Optional[str]:
+    """What a partly read file's reads kept, when only filters stand between
+    it and a whole read: "read with <filters>" when the call that read it
+    farthest was a filter's scan (core.coverage_ledger.read_part), "parsed
+    with <filter>" when every table its shown rows came from is the output
+    of its live parse and that parse ran under a filter, both joined when
+    both hold. None (the counts say no more) when a page or a cut read it,
+    when the trace named it only by text (``seen`` with no mark), or when a
+    shown row came from another table or an unfiltered parse: the share of
+    the file it saw is then not what a filter kept."""
+    said: list[str] = []
+    if seen:
+        if not mark or mark.get("kind") != "filter":
+            return None
+        from core.evidence_disposition import only_clause
+        said.append("read with " + only_clause(mark.get("filters") or [], "").removesuffix(" only"))
+    if exports:
+        if not (parse and parse[1] and all(e == parse[0] for e in exports)):
+            return None
+        said.append(f"parsed with {parse[1]}")
+    return " and ".join(said) or None
+
+
+# How many files of a class its counts name with no read (``not_read``) and
+# read in part (``partly_read``): the next reads a text can point at, the
+# files no read has opened before those already paged; the count of the rest
+# is total - read.
+NOT_READ_NAMED = 3
+
+
 def _tally(by_label: dict[str, dict[str, Any]], label: str, state: str,
-           parse: Optional[tuple[str, str, Optional[int]]], export: str, gone_output: str) -> None:
+           parse: Optional[tuple[str, str, Optional[int]]], export: str, gone_output: str, ref: str = "",
+           phrase: Optional[str] = None) -> None:
     """Count one file of a class into read_state_by_class's counts: its
     read state (read, partial), else a parse of it (the parser's report:
     no row kept under a filter, or parsed into an output; rows in a joined
-    table), else an output a later parse wrote over."""
+    table), else an output a later parse wrote over. ``ref``: the file as
+    a reader takes it (an image entry's handle, a case path); the first
+    NOT_READ_NAMED files with no read are kept under ``not_read``, the
+    first NOT_READ_NAMED read in part under ``partly_read``. ``phrase``:
+    what a partly read file's reads kept (_part_phrase): the distinct
+    phrases under ``part_phrases``, the files that have one counted in
+    ``part_phrased``."""
     acc = by_label.setdefault(label, {"total": 0, "read": 0, "partial": 0, "parsed": 0, "outputs": [],
                                       "filters": [], "no_rows": 0, "no_rows_filters": [], "overwritten": 0,
-                                      "overwritten_outputs": []})
+                                      "overwritten_outputs": [], "not_read": [], "partly_read": [],
+                                      "part_phrases": [], "part_phrased": 0})
+    if state == "partial" and phrase:
+        acc["part_phrased"] += 1
+        if phrase not in acc["part_phrases"]:
+            acc["part_phrases"].append(phrase)
     acc["total"] += 1
     acc["read"] += state == "read"
     acc["partial"] += state == "partial"
+    kept = acc["partly_read"] if state == "partial" else acc["not_read"]
+    if state != "read" and ref and len(kept) < NOT_READ_NAMED:
+        kept.append(ref)
     if state in ("read", "partial"):
         return
     if parse and parse[2] == 0 and not export:
@@ -1803,7 +2709,8 @@ def find_rows(case_dir: str | os.PathLike, **kw: Any) -> list[dict[str, Any]]:
 def _public_row(r: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "handle": r["handle"] or f"{r['image']}::{r['path']}", "host": r["host"] or "",
-        "size": r["size"], "modified": r["mtime"] or "", "deleted": bool(r["deleted"]),
+        "size": r["size"], "modified": r["mtime"] or "", "created": r.get("crtime") or "",
+        "deleted": bool(r["deleted"]),
         "is_dir": bool(r["is_dir"]), "image": r["image"], "offset_sectors": r["volume"] or 0,
         "inode": r["inode"], "origin": r["origin"],
         "versions": r.get("versions", 0), "class": r["class"] or "",
@@ -1868,74 +2775,136 @@ def class_absence_candidates(case_dir: str | os.PathLike, host: str, words: Iter
 
 # ── copies and partial views ─────────────────────────────────────────────
 
+# The copies with the file time each was registered at (copy_stamps). Its
+# own table: CREATE TABLE IF NOT EXISTS adds no column to the copies of an
+# index built before it, and a writer of an earlier version puts five
+# values in a copies row.
+_COPIES = "copies c LEFT JOIN copy_stamps s ON s.copy_path = c.copy_path"
+# The slowest common tick of the clock a kernel stamps files with (100 Hz).
+# A file written within one tick before its registration can be written
+# again in that tick without its mtime moving, so no stamp vouches for it.
+_FILE_CLOCK_NS = 10_000_000
+
+
 def record_copy(case_dir: str | os.PathLike, copy_path: str, entry_id: int, call_id: Optional[int],
                 size: Optional[int], sha256: str = "") -> None:
-    """Tie an extracted copy (case-relative path) to the entry it came from."""
+    """Tie an extracted copy (case-relative path) to the entry it came from.
+    A file of the given size that comes without a sha256 (a caller that
+    wrote it and did not hash it) is hashed here, within
+    core.input_scale.MAX_FILE_BYTES; above it the copy is registered by its
+    size alone and the record says so (SIZE_ONLY): the hash is a read of
+    the whole file inside the tool call. One rule for every registrar of a
+    file copy. A hashed copy's mtime is kept beside the row (copy_stamps)
+    when it lies at least a file-clock tick back: copy_state takes a file
+    still at that size and time as the copy without reading it."""
     con = _connect(case_dir, create=True)
     if con is None:
         return
+    rel = _rel(Path(case_dir), copy_path)
+    stamp = None
+    try:
+        st = os.stat(Path(case_dir) / rel)
+        if size is not None and st.st_size == int(size):
+            if not sha256:
+                from core.input_scale import MAX_FILE_BYTES
+                sha256 = file_sha256(Path(case_dir) / rel) if st.st_size <= MAX_FILE_BYTES else SIZE_ONLY
+            if _SHA256_RE.fullmatch(sha256) and time.time_ns() - st.st_mtime_ns >= _FILE_CLOCK_NS:
+                stamp = st.st_mtime_ns
+    except OSError:
+        pass
     with _WRITE_LOCK, closing(con):
-        con.execute("INSERT OR REPLACE INTO copies VALUES (?,?,?,?,?)",
-                    (_rel(Path(case_dir), copy_path), int(entry_id), call_id, size, sha256))
+        con.execute("INSERT OR REPLACE INTO copies VALUES (?,?,?,?,?)", (rel, int(entry_id), call_id, size, sha256))
+        con.execute("INSERT OR REPLACE INTO copy_stamps VALUES (?,?)", (rel, stamp))
         con.commit()
 
 
 def copy_source(case_dir: str | os.PathLike, path: str) -> Optional[dict[str, Any]]:
     """Provenance of an extracted copy: ``{entry_id, host, image,
-    inner_path, call_id, size, sha256}``, None when the index knows no such
-    copy."""
+    inner_path, call_id, size, sha256, mtime_ns}``, None when the index
+    knows no such copy."""
     con = _connect(case_dir)
     if con is None:
         return None
     with closing(con):
         row = con.execute(
-            "SELECT c.entry_id, c.call_id, c.size, c.sha256, e.host, e.image, e.path FROM copies c "
+            f"SELECT c.entry_id, c.call_id, c.size, c.sha256, s.mtime_ns, e.host, e.image, e.path FROM {_COPIES} "
             "JOIN entries e ON e.id = c.entry_id WHERE c.copy_path = ?", (_rel(Path(case_dir), path),)).fetchone()
     if row is None:
         return None
     return {"entry_id": row["entry_id"], "host": row["host"] or "", "image": row["image"],
-            "inner_path": row["path"], "call_id": row["call_id"], "size": row["size"], "sha256": row["sha256"]}
+            "inner_path": row["path"], "call_id": row["call_id"], "size": row["size"], "sha256": row["sha256"],
+            "mtime_ns": row["mtime_ns"]}
 
 
-_COPY_SHA: dict[tuple[str, int, int], str] = {}
+# {path: (size, mtime_ns, sha256)}: one row per hashed path, replaced when
+# the file's version moves; bounded by the paths hashed (the copies table),
+# never emptied wholesale (a cap below a folder's copy count rehashed every
+# copy of it per lookup).
+_COPY_SHA: dict[str, tuple[int, int, str]] = {}
 # A copy's sha256 field when the copy was registered by its size alone.
 SIZE_ONLY = "size-only"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def file_sha256(path: str | os.PathLike) -> str:
-    """The sha256 of a file, remembered per version (path, size, mtime) for
-    the process: a copy is hashed once, not at every lookup."""
+    """The sha256 of a file, remembered per path for the process and read
+    again when the file's version (size, mtime) moves: a copy is hashed
+    once, not at every lookup."""
     import hashlib
     st = os.stat(path)
-    key = (str(path), st.st_size, st.st_mtime_ns)
+    key = str(path)
     hit = _COPY_SHA.get(key)
-    if hit is None:
+    if hit is None or hit[0] != st.st_size or hit[1] != st.st_mtime_ns:
         h = hashlib.sha256()
         with open(path, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
-        hit = h.hexdigest()
-        if len(_COPY_SHA) > 10_000:
-            _COPY_SHA.clear()
+        hit = (st.st_size, st.st_mtime_ns, h.hexdigest())
         _COPY_SHA[key] = hit
-    return hit
+    return hit[2]
+
+
+def copy_state(case_dir: str | os.PathLike, record: dict[str, Any], path: str) -> str:
+    """What the disk holds at ``path`` against the copy ``record``
+    registered (a copies row as copy_source, copy_map or a Resolver query
+    gives it): "same" (still that copy), "changed" (another file: a later
+    writer of the path) or "absent" (no file: removed, moved away, or a case
+    read without its copies; nothing there contradicts the row). The one
+    check every reader of the copies table applies before taking a row as a
+    fact about the path: the row says a call once wrote the entry there,
+    the disk says what is there now (no writer retires a row).
+
+    Same: the size, and the sha256 when a hex one is stored and the file is
+    within core.input_scale.MAX_FILE_BYTES, the bound record_copy hashes
+    under; above it the size alone decides (a job stores a sha for a copy of
+    any size, and a reader polling the case would hash it whole). A copy
+    registered by its size alone carries SIZE_ONLY. A file still at the
+    mtime its row was registered at (``mtime_ns``) is not read again: a
+    reader of every copy of a case (a process that registered none of them)
+    pays one stat a copy, and the hash only for a file written since."""
+    full = Path(case_dir) / _rel(Path(case_dir), path)
+    try:
+        st = full.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except OSError:
+        return "changed"
+    if record.get("size") is not None and st.st_size != int(record["size"]):
+        return "changed"
+    sha = str(record.get("sha256") or "")
+    from core.input_scale import MAX_FILE_BYTES
+    if not _SHA256_RE.fullmatch(sha) or st.st_size > MAX_FILE_BYTES or record.get("mtime_ns") == st.st_mtime_ns:
+        return "same"
+    try:
+        return "same" if file_sha256(full) == sha else "changed"
+    except OSError:
+        return "changed"
 
 
 def copy_unchanged(case_dir: str | os.PathLike, record: dict[str, Any], path: str) -> bool:
-    """Whether the file at ``path`` is still the copy ``record`` (copy_source)
-    registered: its size, and its sha256 when one was stored (a copy
-    registered by its size alone carries SIZE_ONLY). A later writer of the
-    same path makes it another file."""
-    try:
-        full = Path(case_dir) / _rel(Path(case_dir), path)
-        size = full.stat().st_size
-        if record.get("size") is not None and size != int(record["size"]):
-            return False
-        sha = str(record.get("sha256") or "")
-        return not _SHA256_RE.fullmatch(sha) or file_sha256(full) == sha
-    except OSError:
-        return False
+    """Whether the file at ``path`` is still the copy ``record`` registered
+    (copy_state "same"; a removed copy is not)."""
+    return copy_state(case_dir, record, path) == "same"
 
 
 _COPY_MAP: dict[str, tuple[tuple, dict[str, dict[str, str]]]] = {}
@@ -1954,8 +2923,10 @@ def _index_version(case_dir: str | os.PathLike) -> tuple:
 
 def copy_map(case_dir: str | os.PathLike) -> dict[str, dict[str, str]]:
     """Every registered copy by its case-relative path (case-folded): the
-    image, inner path and host it came from. Remembered while the index
-    files are unchanged (the work-order matcher reads it per trace call)."""
+    image, inner path and host it came from, and the size, sha256 and file
+    time it was registered with (what copy_state checks the file against).
+    Remembered while the index files are unchanged (the work-order matcher reads it per
+    trace call)."""
     p = db_path(case_dir)
     sig = _index_version(case_dir)
     key = str(p)
@@ -1966,10 +2937,11 @@ def copy_map(case_dir: str | os.PathLike) -> dict[str, dict[str, str]]:
     con = _connect(case_dir)
     if con is not None:
         with closing(con):
-            for r in con.execute("SELECT c.copy_path, e.image, e.path, e.host FROM copies c "
-                                 "JOIN entries e ON e.id = c.entry_id"):
+            for r in con.execute(f"SELECT c.copy_path, e.image, e.path, e.host, c.size, c.sha256, s.mtime_ns "
+                                 f"FROM {_COPIES} JOIN entries e ON e.id = c.entry_id"):
                 out[str(r[0]).casefold()] = {"image": r[1], "inner_path": r[2], "host": r[3] or "",
-                                             "copy_path": str(r[0])}
+                                             "copy_path": str(r[0]), "size": r[4], "sha256": r[5] or "",
+                                             "mtime_ns": r[6]}
     _COPY_MAP[key] = (sig, out)
     return out
 
@@ -2040,19 +3012,28 @@ def entry_id_of(case_dir: str | os.PathLike, image: str, volume: int, path: str,
         return _live_entry_at(con, host, image, volume, path)
 
 
-def record_folder_copy(case_dir: str | os.PathLike, folder_copy: str, entry_id: int, call_id: Optional[int]) -> int:
+def record_folder_copy(case_dir: str | os.PathLike, folder_copy: str, entry_id: int, call_id: Optional[int], *,
+                       whole: bool = True) -> int:
     """Tie a folder copy to its entry and every file inside it to its own
     entry (the folder's path in the image joined with the file's path in
-    the copy), so a read of one file in the copy credits that file. One
-    connection: the walk and the lookups are reads and run outside the
-    write lock; the rows go in with one statement and one commit. Returns
-    the number of files tied; the folder itself is tied either way."""
+    the copy), so a read of one file in the copy credits that file. The
+    copy holds the directory's allocated files (tsk_recover -a): a file is
+    tied to the live entry at its path, which a deleted file's bytes at
+    that path are not, so no caller hands in a copy with deleted files.
+    ``whole`` says the folder holds this copy and nothing else (a path laid
+    out for the entry, copy_target): the folder is tied to the directory
+    entry, names it and serves a later read of it (reusable_copy). A folder
+    its caller chose can hold other files and receive more, so without
+    ``whole`` the files are tied and the folder is no copy. One connection:
+    the walk and the lookups are reads and run outside the write lock; the
+    rows go in with one statement and one commit. Returns the number of
+    files tied."""
     con = _connect(case_dir)
     if con is None:
         return 0
     case = Path(case_dir)
     root = Path(folder_copy)
-    rows = [(_rel(case, folder_copy), int(entry_id), call_id, None, "")]
+    rows = [(_rel(case, folder_copy), int(entry_id), call_id, None, "")] if whole else []
     with closing(con):
         folder = con.execute("SELECT host, image, volume, path FROM entries WHERE id = ?",
                              (int(entry_id),)).fetchone()
@@ -2067,10 +3048,11 @@ def record_folder_copy(case_dir: str | os.PathLike, folder_copy: str, entry_id: 
                 except OSError:
                     size = None
                 rows.append((_rel(case, str(f)), eid, call_id, size, ""))
-        with _WRITE_LOCK:
-            con.executemany("INSERT OR REPLACE INTO copies VALUES (?,?,?,?,?)", rows)
-            con.commit()
-    return len(rows) - 1
+        if rows:
+            with _WRITE_LOCK:
+                con.executemany("INSERT OR REPLACE INTO copies VALUES (?,?,?,?,?)", rows)
+                con.commit()
+    return len(rows) - bool(whole)
 
 
 def handle_parts(case_dir: str | os.PathLike, value: str) -> Optional[dict[str, str]]:
@@ -2094,17 +3076,29 @@ def copy_paths(case_dir: str | os.PathLike) -> set[str]:
         return {r[0] for r in con.execute("SELECT copy_path FROM copies")}
 
 
-# The column a parsed timeline row names its source file in, by format
-# (plaso l2tcsv, plaso dynamic, EvtxECmd): public column names.
+# The columns a timeline row may name its source file in (plaso l2tcsv,
+# plaso dynamic, EvtxECmd: public column names): the fallback for a table
+# the index holds no format row for; a registered table's source column is
+# its format's (_source_cols), since one column name means different things
+# in different tables (RBCmd's FileName is the deleted file, not the record).
 _SOURCE_COLS = ("filename", "display_name", "sourcefile")
 _ROW_KEYS = ("rows", "hits", "matches", "results")
 
 
-def _sources_at(path: Path, ordinals: list[int]) -> list[str]:
+def _source_cols(con: sqlite3.Connection, rel: str) -> tuple[str, ...]:
+    """The source column of a registered table (its format's), else the
+    timeline columns for a table with no exports row."""
+    row = con.execute("SELECT format FROM exports WHERE path = ?", (rel,)).fetchone()
+    source = _FORMAT_COLS.get(str(row["format"]) if row else "", ("", "", ()))[0]
+    return (source,) if source else _SOURCE_COLS
+
+
+def _sources_at(path: Path, ordinals: list[int], cols: tuple[str, ...] = _SOURCE_COLS) -> list[str]:
     """The source column's value at each data-row ordinal (1-based, the
     table tools' ``_row``) of a CSV: one pass, stopping at the highest
     ordinal asked for; "" for a row without one, [] when the table names
-    no source column or cannot be read."""
+    no source column or cannot be read. ``cols``: the column names that
+    may hold the source, first present wins."""
     if not ordinals:
         return []
     want = set(ordinals)
@@ -2114,7 +3108,7 @@ def _sources_at(path: Path, ordinals: list[int]) -> list[str]:
         with path.open(encoding="utf-8", errors="replace", newline="") as fh:
             reader = csv.reader(fh)
             header = [str(c).strip().lstrip("\ufeff").lower() for c in next(reader, [])]
-            col = next((header.index(c) for c in _SOURCE_COLS if c in header), None)
+            col = next((header.index(c) for c in cols if c in header), None)
             if col is None:
                 return []
             for n, cells in enumerate(reader, start=1):
@@ -2154,12 +3148,13 @@ def observe_result(case_dir: str | os.PathLike, tool: str, result: Any, shown_ro
             by_path[str(s["source_path"]).casefold()].append(s["id"])
         if not by_path:
             return 0
+        cols = _source_cols(con, rel)
         missing: list[int] = []
         for i, row in enumerate(rows):
             if not isinstance(row, dict) or (wanted is not None and row.get("_row", i) not in wanted):
                 continue
             low = {str(k).lower(): v for k, v in row.items()}
-            src = next((low[c] for c in _SOURCE_COLS if c in low and low[c]), "")
+            src = next((low[c] for c in cols if c in low and low[c]), "")
             if not src and isinstance(row.get("_row"), int):
                 # The view chose its columns and left the source out: the
                 # row's own ordinal names it in the table.
@@ -2167,7 +3162,7 @@ def observe_result(case_dir: str | os.PathLike, tool: str, result: Any, shown_ro
                 continue
             for sid in by_path.get(norm_source(str(src)).casefold(), ()):
                 counts[sid] += 1
-        for src in _sources_at(Path(case_dir) / rel, missing):
+        for src in _sources_at(Path(case_dir) / rel, missing, cols):
             for sid in by_path.get(norm_source(str(src)).casefold(), ()):
                 counts[sid] += 1
         con.executemany("INSERT INTO partial VALUES (?,?,?)", [(sid, call_id, n) for sid, n in counts.items()])
@@ -2323,6 +3318,10 @@ def _item_text(name: str, group: list[dict[str, Any]]) -> str:
         notes.append(f"{len(group)} places")
     if any(i.get("partial") for i in group):
         notes.append("timeline rows only")
+    part = next((i["read_in_part"] for i in group if i.get("read_in_part")), None)
+    if part:
+        from core.coverage_ledger import extent_text
+        notes.append(extent_text(part, short=True))
     folders = sorted({f for i in group for f in i.get("version_folders") or []})
     copies = sum(int(i.get("versions") or 0) for i in group)
     if copies:
@@ -2419,24 +3418,34 @@ def _skipped_by_host(case_dir) -> dict[str, list[dict[str, Any]]]:
 
 def view_digest(case_dir: str | os.PathLike) -> list[str]:
     """The view as small values for the director's state signature: each
-    host in view with its unread count, and the images not listed."""
+    host in view with its unread count, each item read in part with its
+    cursor, and the images not listed."""
     model = _view_model(case_dir)
     if not model:
         return []
     return ([f"{h}:{len(model['items'][h])}" for h in model["order"]]
             + [f"rest:{sum(len(model['items'][h]) for h in model['rest'])}"]
+            + sorted("part:{}:{}:{}".format(i.get("key"), *i["read_in_part"]["to"])
+                     for h in model["order"] for i in model["items"][h] if i.get("read_in_part"))
             + [f"unlisted:{img}" for img, _why in model["failed"]])
 
 
-def view_items(case_dir: str | os.PathLike, limit: int = 12) -> list[dict[str, Any]]:
+def view_items(case_dir: str | os.PathLike, limit: int = 12, keep=None) -> list[dict[str, Any]]:
     """The unread index items in view order (hosts in order, richest
-    first on each), for the director's proposals."""
+    first on each), for the director's proposals. ``keep``: a predicate
+    applied before each host's cut, so a row it drops makes room for the
+    host's next one; it runs down a host's rows in rank order until three
+    are kept, and on no host past ``limit``."""
+    from itertools import islice
     model = _view_model(case_dir)
     if not model:
         return []
     out: list[dict[str, Any]] = []
     for h in model["order"]:
-        out += sorted(model["items"][h], key=lambda i: (-int(i.get("score") or 0), -int(i.get("size") or 0)))[:3]
+        rows = sorted(model["items"][h], key=lambda i: (-int(i.get("score") or 0), -int(i.get("size") or 0)))
+        out += islice((i for i in rows if keep is None or keep(i)), 3)
+        if len(out) >= limit:
+            break
     return out[:limit]
 
 
@@ -2454,6 +3463,26 @@ HANDLE_CLAUSE_OFF = "tsk.resolve_path on the image, tsk.icat to a copy, then the
 HANDLES_OFF_REFUSAL = ("image handles are off in this run; read the file with tsk_resolve_path "
                        "and tsk_icat")
 EXTRACT_ROOT = "analysis/extracted"
+
+# The handle door's word for an entry the image does not hold: a complete
+# listing of the image, or a walk of its directories (gate path_not_found),
+# answered that the path is not there. The lookup's answer, not a failed
+# call: no failure debt (agent.tool_investigate), as path_not_found from the
+# walk tool itself.
+ABSENT_CLAUSE = "is not in the contents of"
+
+
+def absence_refusal(inner: str, image: str) -> str:
+    """The opening of the absence refusal; callers append what helps next."""
+    return f"'{inner}' {ABSENT_CLAUSE} {image}"
+
+
+def is_absence_refusal(text: str) -> bool:
+    """Whether a tool result is the handle door's absence refusal: its first
+    line is "ERROR: '<path>' " + ABSENT_CLAUSE. Another error that quotes the
+    clause later in its text (an extraction failure's own message) is not."""
+    first = (text or "").split("\n", 1)[0]
+    return first.startswith("ERROR: '") and f"' {ABSENT_CLAUSE} " in first
 
 # The image part may hold spaces (an image path as stored, handle_for), never
 # a colon (a drive letter is no image); whether it names an image of the case
@@ -2620,24 +3649,23 @@ def resolve(case_dir: str | os.PathLike, handle: str) -> dict[str, Any]:
         if not meta.get("listed") or not meta.get("complete"):
             refusal = _live_read_refusal(root, img)
             return {"error": refusal} if refusal else {**base, "walk": True, "offset": offset}
-        return {"error": f"'{inner}' is not in the contents of {img['rel']}."
+        return {"error": absence_refusal(inner, img["rel"]) + "."
                 + (" Near: " + ", ".join(near) if near else " tsk_index_find(host, pattern) lists what it holds.")}
     r = live[0]
     out = {**base, "path": r["path"], "offset": r["volume"] or 0, "inode": r["inode"], "size": r["size"],
            "is_dir": bool(r["is_dir"]), "entry_id": r["id"], "mounted_path": ""}
     try:
-        from core.mount_plan import load_mount_plan, mounted_volumes
+        from core.mount_plan import live_mounted_volume, load_mount_plan, mounted_volumes
         mounted = [v for v in mounted_volumes(root) if v.get("mount_point")
                    and os.path.realpath(str(v.get("path") or "")) == os.path.realpath(img["abs"])]
         if mounted and len({x["volume"] for x in rows} | set(_image_volumes(root, img["rel"]))) > 1:
             # Several filesystems in the image: the mount is in place only for
-            # the partition it was mounted from.
-            plan = {os.path.realpath(str(i.get("path") or "")): i.get("mount_result") or {}
+            # the partition it holds now (the kernel's word over the plan's
+            # record: core.mount_plan.live_mounted_volume).
+            plan = {os.path.realpath(str(i.get("path") or "")): i
                     for i in load_mount_plan(root).get("images") or [] if isinstance(i, dict)}
-            mr = plan.get(os.path.realpath(img["abs"])) or {}
-            at = mr.get("ntfs_offset_sectors")
-            if at is None and mr.get("volume_offset_bytes") is not None:
-                at = int(mr["volume_offset_bytes"]) // 512
+            entry = plan.get(os.path.realpath(img["abs"]))
+            at = live_mounted_volume(root, entry) if entry else None
             mounted = mounted if at is not None and int(at) == int(r["volume"] or 0) else []
         for v in mounted:
             cand = os.path.join(v["mount_point"], r["path"])
@@ -2688,25 +3716,52 @@ def _live_read_refusal(root: Path, img: dict[str, Any]) -> str:
             "handle again")
 
 
+def _extract_dir(case_dir: str | os.PathLike, image: str) -> Path:
+    return Path(case_dir) / EXTRACT_ROOT / Path(image).stem
+
+
+# A listed name is the volume's own text (fls prints a directory entry's
+# name, 7-Zip a UDF name, as written): one with a ".." part, joined to a
+# folder, names a place outside it. Such an entry stays listed with its
+# size and times and is never copied or read by its path: every route that
+# makes a host path of an entry's path asks has_parent_part first.
+PARENT_PART = "its name has a '..' part, which would place a copy outside the image's extraction folder"
+
+
+def has_parent_part(path: Any) -> bool:
+    return ".." in str(path or "").replace("\\", "/").split("/")
+
+
+def parent_part_refusal(image: str, path: str) -> str:
+    return (f"'{path}' in {image} is not read through a handle: {PARENT_PART}. The listing keeps the entry "
+            "with its size and times (tsk_index_find); the handle gives this answer on every read.")
+
+
 def copy_target(case_dir: str | os.PathLike, resolved: dict[str, Any]) -> str:
     """Where an extraction puts its copy: under the extraction root, by the
     image's stem and the path inside the image, so the copy keeps its source
-    name and scores as its source by construction."""
-    stem = Path(resolved["image"]).stem
-    return str(Path(case_dir) / EXTRACT_ROOT / stem / resolved["path"])
+    name and scores as its source by construction. Never asked for a path
+    with a ".." part (has_parent_part; the callers refuse it first)."""
+    if has_parent_part(resolved["path"]):
+        raise ValueError(f"no copy target for a path with a '..' part: {resolved['path']!r}")
+    return str(_extract_dir(case_dir, resolved["image"]) / resolved["path"])
 
 
 def reusable_copy(case_dir: str | os.PathLike, entry_id: int, size: Optional[int]) -> Optional[dict[str, Any]]:
-    """A copy already made of this entry that still exists with its size."""
+    """A copy already made of this entry that still exists with its size and
+    is still that copy (copy_unchanged: its stored sha256 too), or a folder
+    copy."""
     con = _connect(case_dir)
     if con is None:
         return None
     with closing(con):
-        rows = con.execute("SELECT * FROM copies WHERE entry_id = ?", (entry_id,)).fetchall()
+        rows = [dict(r) for r in con.execute(f"SELECT c.*, s.mtime_ns FROM {_COPIES} WHERE c.entry_id = ?",
+                                             (entry_id,))]
     for r in rows:
         p = Path(case_dir) / r["copy_path"]
         try:
-            if p.is_dir() or (p.is_file() and (size is None or p.stat().st_size == size)):
+            if p.is_dir() or (p.is_file() and (size is None or p.stat().st_size == size)
+                              and copy_unchanged(case_dir, r, r["copy_path"])):
                 return {"copy_path": r["copy_path"], "call_id": r["call_id"]}
         except OSError:
             continue
@@ -2729,8 +3784,10 @@ def entries_matching(case_dir: str | os.PathLike, image: str, pattern: str) -> l
     folder when it ends in "/", else the exact path; either separator, any
     case. When nothing matches, the same pattern under one root folder the
     image carries. Per volume and path the allocated entry stands before a
-    deleted one. Each row: ``{entry_id, path, volume, inode, size, is_dir}``,
-    a folder's size the sum of the files under it."""
+    deleted one. Each row: ``{entry_id, path, volume, inode, size, is_dir,
+    deleted}``, a folder's size the sum of the files under it; ``deleted``
+    is a path only a deleted entry holds (its address may hold other data
+    now: the caller decides whether that is a reading)."""
     p = str(pattern or "").replace("\\", "/").strip()
     want_dir = p.endswith("/")
     p = p.strip("/")
@@ -2766,7 +3823,7 @@ def entries_matching(case_dir: str | os.PathLike, image: str, pattern: str) -> l
                                        "AND origin = 'image' AND version_of IS NULL AND is_dir = 0",
                                        args).fetchone()[0])
             out.append({"entry_id": r["id"], "path": r["path"], "volume": r["volume"] or 0, "inode": r["inode"],
-                        "size": size, "is_dir": bool(r["is_dir"])})
+                        "size": size, "is_dir": bool(r["is_dir"]), "deleted": bool(r["deleted"])})
     return out
 
 
@@ -2792,15 +3849,15 @@ def inside_counts(case_dir: str | os.PathLike) -> dict[str, Any]:
     rows = [r for r in scored_rows(case_dir, HIGH_VALUE_THRESHOLD) if r["origin"] == "image"]
     read = examined_items(case_dir, [{"name": r["name"], "lpath": r["path"], "host": r["host"], "handle": r["handle"],
                                       "index_id": r["id"], "kind": "directory" if r["is_dir"] else "file"}
-                                     for r in rows])
+                                     for r in rows], states=True)
     out["high_value"] = len(rows)
-    for r, was_read in zip(rows, read):
-        state = ("read" if was_read else "partial" if r["partial"] else "untouched" if r["id"] in covered
-                 else "skipped")
+    for r, seen in zip(rows, read):
+        state = ("read" if seen == "read" else "partial" if seen == "partial" or r["partial"]
+                 else "untouched" if r["id"] in covered else "skipped")
         out[state] += 1
         img = out["per_image"].setdefault(r["image"], {"high_value": 0, "read": 0})
         img["high_value"] += 1
-        img["read"] += int(was_read)
+        img["read"] += int(seen == "read")
     return out
 
 

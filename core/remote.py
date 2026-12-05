@@ -32,7 +32,7 @@ import subprocess
 import time
 from typing import Any, Optional
 
-from core.executor import _apply_line_cap, _parse_stderr, _spill_target_dir
+from core.executor import _apply_line_cap, _parse_stderr, _spill_target_dir, command_line
 from core.paths import (OUTPUT_CAP, MAX_TOOL_OUTPUT_LINES, DEFAULT_TIMEOUT,
                         spill_file_path)
 from core.ssh import _SSH_OPTS, _resolve_host, SSHConfigError
@@ -144,7 +144,8 @@ def build_remote_argv(cmd: list[str], cfg: dict, resolved: dict,
     inner = (f"cd {shlex.quote(rcwd)} && exec "
              + " ".join(shlex.quote(a) for a in rargv))
     ssh_argv = _ssh_prefix(resolved) + ["sh", "-lc", inner]
-    pretty = f"[remote:{cfg['host']}] (cd {rcwd}) " + " ".join(rargv)
+    pretty = (f"[remote:{cfg['host']}] (cd {command_line([rcwd])}) "
+              + command_line(rargv))
     return ssh_argv, pretty
 
 
@@ -170,7 +171,7 @@ def run_remote(
     cfg = remote_config()
     result: dict[str, Any] = {
         "success": False, "stdout": "", "stderr": "", "exit_code": -1,
-        "elapsed_seconds": 0.0, "truncated": False, "cmd": " ".join(cmd),
+        "elapsed_seconds": 0.0, "truncated": False, "cmd": command_line(cmd),
         "retries": 0, "progress_lines": [], "source": "remote_sift",
     }
     if cfg is None:

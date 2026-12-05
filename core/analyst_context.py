@@ -346,55 +346,167 @@ def find_matching_node_ids(
 _RT = {
     "en": {
         "title": "Analyst's prior knowledge",
-        "lead": ("the analyst's statements from CASE.md ('What you already know'), "
-                 "not evidence. For each, the findings that name an address, "
-                 "account or host it names:"),
+        "head": "the analyst's statements from CASE.md ('What you already know'), not evidence.",
+        "each": (" For each, the findings or dispositions that cite it by its id, or the "
+                 "findings that name an address, account or host it names:"),
+        "cited": "cited in {fids}",
+        "cited_call": "cited in disposition call {n}",
         "named": "named in {fids}",
-        "none": "named in no finding",
-        "nothing": "names no address, account or host",
+        "rest": "No finding in this report cites or names:",
+        "rest_ruled": "No finding in this report cites or names, and no review ruled:",
+        "fold": ("{n} further statement(s) no finding in this report cites or names ({ids}): "
+                 "their text is in the case report."),
         "more": "... and {n} more statement(s)",
+        "lead_ruled": (" A review ruled each against the findings: supported or contradicted by the "
+                       "findings it names, not determined, or context (a statement about the "
+                       "environment no finding bears on)."),
+        "supported": "supported by {fids}",
+        "contradicted": "contradicted by {fids}",
+        "supported_bare": "supported",
+        "contradicted_bare": "contradicted",
+        "not determined": "not determined",
+        "context": "context: describes the environment, no finding bears on it",
+        "review": "(review, call {n})",
+        "unruled": "not ruled by a review",
     },
     "de": {
         "title": "Vorwissen",
-        "lead": ("Aussagen aus CASE.md ('What you already know'), keine Belege. "
-                 "Je Aussage die Befunde, die eine darin genannte Adresse, ein "
-                 "Konto oder einen Host nennen:"),
+        "head": "Aussagen aus CASE.md ('What you already know'), keine Belege.",
+        "each": (" Je Aussage die Befunde oder Dispositionen, die sie mit ihrer Kennung zitieren, "
+                 "oder die Befunde, die eine darin genannte Adresse, ein Konto oder einen Host "
+                 "nennen:"),
+        "cited": "zitiert in {fids}",
+        "cited_call": "zitiert in Disposition, Aufruf {n}",
         "named": "genannt in {fids}",
-        "none": "in keinem Befund genannt",
-        "nothing": "nennt keine Adresse, kein Konto und keinen Host",
+        "rest": "Kein Befund dieses Berichts zitiert oder nennt:",
+        "rest_ruled": "Kein Befund dieses Berichts zitiert oder nennt, und kein Review hat bewertet:",
+        "fold": ("{n} weitere Aussage(n), die kein Befund dieses Berichts zitiert oder nennt ({ids}): "
+                 "ihr Text steht im Fallbericht."),
         "more": "... und {n} weitere Aussage(n)",
+        "lead_ruled": (" Ein Review hat jede gegen die Befunde bewertet: gestützt durch oder im "
+                       "Widerspruch zu den genannten Befunden, nicht geklärt, oder Kontext (eine "
+                       "Aussage über die Umgebung, die kein Befund betrifft)."),
+        "supported": "gestützt durch {fids}",
+        "contradicted": "im Widerspruch zu {fids}",
+        "supported_bare": "gestützt",
+        "contradicted_bare": "im Widerspruch zu den Befunden",
+        "not determined": "nicht geklärt",
+        "context": "Kontext: beschreibt die Umgebung, kein Befund betrifft sie",
+        "review": "(Review, Aufruf {n})",
+        "unruled": "von keinem Review bewertet",
     },
 }
 _REPORT_MAX = 20
 
 
+def citing(sid: str, texts: dict[Any, str]) -> list[Any]:
+    """The keys of ``texts`` whose text holds the statement id ``sid`` as a
+    whole token, in any case (ac-0001 is not in ac-00012): the brief asks
+    the model to write the id of a statement it acts on into the finding
+    or the disposition."""
+    rx = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(sid), re.IGNORECASE)
+    return [key for key, text in texts.items() if rx.search(text)]
+
+
 def report_lines(case_dir: str | os.PathLike, findings: list[dict[str, Any]] | None = None,
-                 language: str = "en") -> list[str]:
-    """The Scope and Evidence block on the analyst's prior knowledge: each
-    standing statement with the report's findings that name what it names,
-    by the matcher that re-opens findings when a statement changes. A
-    statement that names no address, account or host says so; no match is
-    no verdict on it."""
+                 language: str = "en", verdicts: dict[str, dict[str, Any]] | None = None,
+                 scope: str = "case") -> list[str]:
+    """The Scope and Evidence block on the analyst's prior knowledge. A
+    standing statement gets a line with a tail when the run made a link to
+    it: the report's findings that cite its id (statement or reasoning),
+    the dispositions that cite it (a disposition is kept out of the report,
+    so its call is named), and the report's findings that name what it
+    names, by the matcher that re-opens findings when a statement changes.
+    The statements with no link follow under one lead with their text and
+    no tail; a host's report (``scope`` "host") counts them in one line
+    with their ids, their text being in the case report. No link is no
+    verdict on a statement.
+
+    ``verdicts`` (core.review_rulings.standing; None when no review ruled
+    statements, the block is then as above): a statement a review ruled
+    ends with its ruling, the report's findings behind it and the review
+    call, and is never among the unlinked; one a review did not rule says
+    so. A note of the evidence table
+    (en-...) is listed with its label when it was ruled supported,
+    contradicted or not determined. The contradicted and the not
+    determined come first. A claim the report does not show is not named:
+    the ruling then stands with its review call alone."""
     active = list_context(case_dir, active_only=True)
-    if not active:
+    rows = [{"id": str(e.get("id")), "text": " ".join(str(e.get("text") or "").split()), "label": "",
+             "entities": e.get("entities")} for e in active]
+    if verdicts is not None:
+        from core.review_rulings import statements
+        rows += [{"id": s["id"], "text": s["text"], "label": s["label"], "entities": None}
+                 for s in statements(case_dir) if s["id"].startswith("en-")
+                 and (verdicts.get(s["id"]) or {}).get("verdict") in ("supported", "contradicted", "not determined")]
+        order = {"contradicted": 0, "not determined": 1}
+        rows.sort(key=lambda r: order.get((verdicts.get(r["id"]) or {}).get("verdict"), 2))
+    if not rows:
         return []
     tx = _RT["de" if language == "de" else "en"]
     shown = {str(f.get("id")): str(f.get("finding_id") or f.get("id"))
              for f in findings or [] if f.get("id")}
-    lines = [f"**{tx['title']}:** {tx['lead']}", ""]
-    for e in active[:_REPORT_MAX]:
-        text = " ".join(str(e.get("text") or "").split())
-        tokens = list(e.get("entities") or extract_entities(text))
-        if not tokens:
-            tail = tx["nothing"]
+    try:
+        from core.claim_graph import load_graph
+        by_node = {str(nid): f"{n.get('statement') or ''}\n{n.get('reasoning') or ''}"
+                   for nid, n in (load_graph(case_dir).get("nodes") or {}).items()
+                   if str(nid) in shown and isinstance(n, dict)}
+    except Exception:  # noqa: BLE001 - the block stands without the citations
+        by_node = {}
+    try:
+        from core.execution_log import live_dispositions, trace_entries
+        # A withdrawn disposition is no citation (live_dispositions).
+        by_call = {e.get("call_id"): str(e.get("description") or e.get("content") or "")
+                   for e in live_dispositions(trace_entries(case_dir) or [])}
+    except Exception:  # noqa: BLE001
+        by_call = {}
+    linked: list[tuple[dict[str, Any], str]] = []
+    rest: list[dict[str, Any]] = []
+    for e in rows:
+        ruling = (verdicts or {}).get(e["id"])
+        if ruling:
+            verdict = str(ruling.get("verdict"))
+            fids = list(dict.fromkeys(shown[c] for c in ruling.get("claims") or [] if c in shown))
+            if verdict in ("supported", "contradicted"):
+                tail = tx[verdict].format(fids=", ".join(fids)) if fids else tx[verdict + "_bare"]
+            else:
+                tail = tx[verdict if verdict in tx else "not determined"]
+            tail += " " + tx["review"].format(n=ruling.get("call_id"))
         else:
-            fids = list(dict.fromkeys(shown[n] for n in find_matching_node_ids(
-                case_dir, entities=tokens) if n in shown))
-            tail = tx["named"].format(fids=", ".join(fids)) if fids else tx["none"]
-        shown_text = text if len(text) <= 300 else text[:299].rstrip() + "…"
-        lines.append(f"- `{e.get('id')}`: {shown_text} — {tail}")
-    if len(active) > _REPORT_MAX:
-        lines.append(tx["more"].format(n=len(active) - _REPORT_MAX))
+            cited = list(dict.fromkeys(shown[n] for n in citing(e["id"], by_node)))
+            calls = [str(c) for c in citing(e["id"], by_call)]
+            named = [f for f in dict.fromkeys(shown[n] for n in find_matching_node_ids(
+                case_dir, entities=list(e["entities"] or extract_entities(e["text"]))) if n in shown)
+                if f not in cited]
+            tail = "; ".join(tx[key].format(fids=", ".join(ids), n=", ".join(ids))
+                             for key, ids in (("cited", cited), ("cited_call", calls), ("named", named)) if ids)
+            if not tail:
+                rest.append(e)
+                continue
+            if verdicts is not None:
+                tail += "; " + tx["unruled"]
+        linked.append((e, tail))
+
+    def row(e: dict[str, Any], tail: str = "") -> str:
+        text = e["text"] if len(e["text"]) <= 300 else e["text"][:299].rstrip() + "…"
+        return f"- `{e['id']}`" + (f" ({e['label']})" if e["label"] else "") + f": {text}" + (f" — {tail}" if tail else "")
+
+    lines = [f"**{tx['title']}:** {tx['head']}" + (tx["each"] if linked else "")
+             + (tx["lead_ruled"] if verdicts is not None else ""), ""]
+    lines += [row(e, tail) for e, tail in linked[:_REPORT_MAX]]
+    more = max(0, len(linked) - _REPORT_MAX)
+    if rest:
+        if linked:
+            lines.append("")
+        if scope == "host":
+            ids = ", ".join(f"`{e['id']}`" for e in rest[:_REPORT_MAX]) + (", ..." if len(rest) > _REPORT_MAX else "")
+            lines.append(tx["fold"].format(n=len(rest), ids=ids))
+        else:
+            room = max(0, _REPORT_MAX - len(linked))
+            lines += [tx["rest_ruled" if verdicts is not None else "rest"], ""] + [row(e) for e in rest[:room]]
+            more += len(rest) - len(rest[:room])
+    if more:
+        lines.append(tx["more"].format(n=more))
     return lines
 
 

@@ -132,9 +132,10 @@ def run_stats_from_disk(case_dir: Path, entries: list[dict]) -> dict:
         status = {}
     if not isinstance(status, dict):
         status = {}
+    from core.execution_log import is_result_record
     calls = [{"name": str(e.get("mcp_tool") or (str(e.get("cmd") or "?").split() or ["?"])[0]),
               "error": e.get("success") is False}
-             for e in entries if e.get("type") == "tool_call"]
+             for e in entries if e.get("type") == "tool_call" and not is_result_record(e)]
     return {
         "stopped_reason": status.get("stopped_reason") or "(not recorded)",
         "finish_status": status.get("finish_status"),
@@ -201,13 +202,17 @@ def recorded_question(case_dir: Path | str | None, trace_path: Path | str | None
     (.atlas/run_objective.json: the brief's requests as the analyst got
     them), "" when none is recorded or the record names another trace
     than ``trace_path``. The review never grades a run against "(not
-    provided)" while the case itself holds the questions."""
+    provided)" while the case itself holds the questions. The answers to
+    confirm that follow the questions in the objective are the analyst's
+    work list with its tool how-to, no question to grade against: cut at
+    their header."""
     try:
+        from core.investigation_tasks import strip_weak_block
         from core.run_state import read_objective
         data = read_objective(case_dir, trace_path=str(trace_path) if trace_path else None)
+        return strip_weak_block(str((data or {}).get("text") or ""))
     except Exception:  # noqa: BLE001
         return ""
-    return str((data or {}).get("text") or "").strip()
 
 
 def active_trace_path() -> Path | None:
@@ -358,7 +363,10 @@ def detect_stall(entries: list[dict]) -> dict:
     """Score an execution trace for stall signatures. Pure function, no LLM.
     Returns per-signal dicts with observed vs threshold, an overall
     `stalled` bool, and a `severity` in {none, low, medium, high}."""
-    tool_calls = [e for e in entries if e.get("type") == "tool_call"]
+    # A call's result record is its second entry, never a second call: the
+    # rate, the loop window, the raw-shell share and the age count calls.
+    from core.execution_log import is_result_record
+    tool_calls = [e for e in entries if e.get("type") == "tool_call" and not is_result_record(e)]
     n = len(tool_calls)
     findings = [e for e in entries if e.get("type") == "finding"]
     dair_calls = [e for e in entries if e.get("type") == "dair_call"]
@@ -366,10 +374,10 @@ def detect_stall(entries: list[dict]) -> dict:
     # Gate refusals are the protections working as designed, not tool failures;
     # counting them tripped high_failure_rate on a healthy run. expected_nonzero is a
     # comparison/search verb exiting 1 (differ / no-match) — a result, not a
-    # failure. analyst_error
-    # and tool_error still count. Traces without a failure_class count
-    # every failure.
-    _NON_FAILURES = {"gate_refusal", "expected_nonzero", "disk_floor"}
+    # failure. view_lost is a raw view's daemon stopping under a read: the
+    # output is refused, the image untouched. analyst_error and tool_error
+    # still count. Traces without a failure_class count every failure.
+    _NON_FAILURES = {"gate_refusal", "expected_nonzero", "disk_floor", "view_lost"}
     failures = sum(1 for e in tool_calls
                    if not e.get("success", True)
                    and e.get("failure_class") not in _NON_FAILURES)
@@ -614,11 +622,12 @@ class Reviewer:
         unsuccessful = [e for e in entries if e.get("type") == "tool_call"
                         and not e.get("success", True)]
         # expected_nonzero (cmp/diff/grep exit 1 = differ/no-match) is a result;
-        # disk_floor is a disk-space fail-safe refusal — neither is a tool
-        # failure, so drop both from the digest.
+        # disk_floor is a disk-space fail-safe refusal; view_lost a raw view
+        # changing under a read — none is a tool failure, so drop them from
+        # the digest.
         tool_errors = [e for e in unsuccessful
                        if e.get("failure_class") not in
-                       ("gate_refusal", "expected_nonzero", "disk_floor")]
+                       ("gate_refusal", "expected_nonzero", "disk_floor", "view_lost")]
         gate_refusals = [e for e in unsuccessful
                          if e.get("failure_class") == "gate_refusal"]
 

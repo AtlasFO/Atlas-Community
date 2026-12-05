@@ -408,6 +408,81 @@ STEP_OBJECTS: dict[tuple[str, int], str] = {
     ("universal", 0): "estate_hosts",
 }
 
+# One act, whichever class asks for it: class steps that tell the responder
+# to do the same thing to the same kind of object are one row of the plan
+# (core.recommendations.sync_class_plan). A step not listed is its own act,
+# "class:index" (act_id).
+STEP_ACTS: dict[tuple[str, int], str] = {
+    ("ransomware", 0): "isolate",
+    ("malware", 0): "isolate",
+    ("exfiltration", 0): "block",
+    ("malware", 1): "block",
+}
+# The one step of an act that is not a single class step: (phase, scope,
+# urgency, {lang: action} or None, object selector). A merged act's wording
+# keeps every clause of the class steps it joins and names no role: its
+# objects come from the whole case, so a destination is blocked whatever it
+# served as. "eradicate" is worded by no class: it exists where the case's
+# typed rows name attacker-side persistence, and its text names the hosts
+# (core.recommendations).
+ACTS: dict[str, tuple[str, str, str, dict[str, str] | None, str]] = {
+    "isolate": ("contain", "estate", "now", {
+        "en": "Isolate affected systems from the network without powering them off and preserve their memory before any shutdown",
+        "de": "Betroffene Systeme vom Netz trennen, ohne sie auszuschalten, und ihren Arbeitsspeicher vor jedem Herunterfahren sichern",
+    }, "hosts"),
+    "block": ("contain", "network", "now", {
+        "en": "Block the identified destinations at the perimeter and the resolver and review outbound traffic to them",
+        "de": "Erkannte Ziele am Perimeter und am Resolver sperren und den ausgehenden Verkehr zu ihnen prüfen",
+    }, "block"),
+    "eradicate": ("eradicate", "host", "soon", None, "eradicate"),
+}
+
+
+def act_id(cls: str, index: int) -> str:
+    """The act of a class step: the merged act it belongs to, else itself."""
+    return STEP_ACTS.get((cls, index)) or f"{cls}:{index}"
+
+
+_ACT_TEXTS: dict[str, tuple[str, str]] = {}
+
+
+def _act_texts() -> dict[str, tuple[str, str]]:
+    """{canned step text: (act, its fingerprint without a scope)} for every
+    class step that is not a mandatory escalation and every merged act, in
+    each language the table words."""
+    if not _ACT_TEXTS:
+        from core.claim_graph import recommendation_fingerprint
+        steps = [(act_id(name, i), phase, actions) for name, spec in CLASSES.items() if not spec.get("mandatory")
+                 for i, (phase, _scope, _urgency, actions) in enumerate(spec["steps"])]
+        steps += [(act, phase, actions) for act, (phase, _s, _u, actions, _sel) in ACTS.items() if actions]
+        for act, phase, actions in steps:
+            for text in actions.values():
+                _ACT_TEXTS.setdefault(text, (act, recommendation_fingerprint(phase, "*", text)))
+    return _ACT_TEXTS
+
+
+def act_of(row: dict[str, Any]) -> str:
+    """The act of a recommendation node: the one the plan wrote it as
+    (``plan_act``), else the canned step its verb is, else the canned step
+    its fingerprint's words mostly are (an older wording of the table), so a
+    row recorded before acts existed is still one of its act's rows. "" for
+    a row that is no class step: a mandatory escalation, a mitigation, a
+    provider request, a step somebody worded."""
+    if row.get("plan_act"):
+        return str(row["plan_act"])
+    if row.get("mandatory"):
+        return ""
+    table = _act_texts()
+    verb = " ".join(str(row.get("verb") or "").split())
+    if verb in table:
+        return table[verb][0]
+    from core.claim_graph import _same_recommendation, _scopeless
+    fp = _scopeless(str(row.get("fingerprint") or ""))
+    if fp.count("|") != 2:
+        return ""
+    return next((act for act, canned in table.values() if _same_recommendation(fp, canned)), "")
+
+
 MANDATORY_CLASSES = tuple(n for n, spec in CLASSES.items() if spec.get("mandatory"))
 MANDATORY_RATIONALE_PREFIX = "mandatory escalation"
 
@@ -465,6 +540,7 @@ def baseline_steps(text: str, language: str = "en", *,
             out.append({"class": name, "phase": phase, "scope": scope,
                         "urgency": urgency, "action": action,
                         "mandatory": bool(spec.get("mandatory")),
+                        "act": act_id(name, i) if own_steps and not spec.get("mandatory") else "",
                         "objects": STEP_OBJECTS.get((name, i)) if own_steps else None})
     for i, (phase, scope, urgency, actions) in enumerate(UNIVERSAL):
         action = actions.get(lang) or actions["en"]
@@ -475,26 +551,47 @@ def baseline_steps(text: str, language: str = "en", *,
     return out
 
 
+def class_precautions_apply(case_dir: str | os.PathLike | None) -> tuple[bool, str]:
+    """``(applies, why not)``: whether a threat class's first-hour steps
+    (isolate, block, reset) have an owner they protect. Only the incident
+    frame has one: a victim's estate, live or examined after the fact, since
+    its owner's duties outlive the image. In the subject frame the device is
+    the investigated person's (the owner stated, or no owner and a named
+    subject: core.indicators.frame_for); in the neutral frame no owner is
+    named. The intake and the finding path read this one rule."""
+    try:
+        from core.indicators import frame_for
+        frame = frame_for(case_dir)
+    except Exception:  # noqa: BLE001 - no frame known: no owner to advise
+        frame = "neutral"
+    if frame == "incident":
+        return True, ""
+    return False, ("suspect's device: no remediation to its owner" if frame == "subject"
+                   else "no system owner named: no first-hour precautions")
+
+
 # The rationale every playbook precaution is recorded with, whichever
 # path recorded it; the prefix is how such a row is told from a
 # recommendation the investigation or the analyst recorded.
 PRECAUTION_RATIONALE_PREFIXES = ("precaution for a suspected", "precaution every incident shares",
-                                 "precaution for a seized")
+                                 "precaution for a seized", "precaution for attacker-side")
 
 
-def dismiss_first_hour_rows(case_dir: str | os.PathLike, actor: str = "system owner: suspect") -> list[str]:
+def dismiss_first_hour_rows(case_dir: str | os.PathLike, actor: str = "system owner: suspect",
+                            keep: Iterable[str] = ()) -> list[str]:
     """Dismiss the open remediation rows Atlas itself derived (the intake's
     prior-knowledge precautions, the playbook rows derived from findings
     and the ATT&CK mitigations) on a case whose evidence is the device of
-    the person under investigation, examined after the fact, or whose brief
-    names no system owner (``actor`` says which). Returns the ids
-    dismissed."""
+    the person under investigation or whose brief names no system owner
+    (``actor`` says which). ``keep``: the rows the caller's frame records
+    itself, left as they are. Returns the ids dismissed."""
+    kept = set(keep)
     from core.claim_graph import load_graph, set_recommendation_state
     out: list[str] = []
     for nid, n in (load_graph(case_dir).get("nodes") or {}).items():
         if not isinstance(n, dict) or n.get("kind") != "recommendation":
             continue
-        if n.get("status") in ("superseded", "withdrawn") or n.get("response_state") != "open":
+        if n.get("status") in ("superseded", "withdrawn") or n.get("response_state") != "open" or nid in kept:
             continue
         rationale = str(n.get("reasoning") or "")
         # A mandatory escalation is owed whoever owns the device.
@@ -506,8 +603,11 @@ def dismiss_first_hour_rows(case_dir: str | os.PathLike, actor: str = "system ow
         # they may be investigative steps, which the prompt asks for.
         if (n.get("source") == "prior_knowledge"
                 or rationale.startswith(PRECAUTION_RATIONALE_PREFIXES)
+                # A mitigation row's rationale opens with the mitigation's
+                # own summary (recommendations.derive_from_claim): the mark
+                # follows it.
                 or (n.get("source") == "derived"
-                    and rationale.startswith("MITRE ATT&CK mitigation"))):
+                    and "MITRE ATT&CK mitigation" in rationale)):
             r = set_recommendation_state(case_dir, nid, "dismissed", actor=actor)
             if r.get("success"):
                 out.append(nid)
@@ -526,7 +626,7 @@ def seed_from_intake(case_dir: str | os.PathLike) -> dict[str, Any]:
     precaution is not an investigative shortcut, so this reads the intake
     text either way.
     """
-    from core.case_config import get_report_language, get_system_owner, is_examination
+    from core.case_config import get_report_language, get_system_owner, is_examination, is_suspect_device
     from core.case_knowledge import read
     from core.claim_graph import add_recommendation
 
@@ -535,7 +635,8 @@ def seed_from_intake(case_dir: str | os.PathLike) -> dict[str, Any]:
     language = get_report_language(case_dir)
     seeded: list[str] = []
     classes = classify(text)
-    suspect = get_system_owner(case_dir) == "suspect"
+    # The subject frame, by either way in (case_config.is_suspect_device).
+    suspect = is_suspect_device(case_dir)
     # A mandatory escalation the brief warrants is recorded first, whatever
     # the owner and the engagement: harm to people is not a first-hour
     # precaution that a seized device can waive. The whole brief is read
@@ -573,16 +674,21 @@ def seed_from_intake(case_dir: str | os.PathLike) -> dict[str, Any]:
     # so (the graph outlives a run) are dismissed, so the report and the
     # Response tab stop showing them. A victim's system keeps every step:
     # its owner's live estate and logs are what the precautions protect.
-    if suspect and is_examination(case_dir):
-        return {"present": bool(info.get("present")), "classes": classes,
-                "seeded": seeded, "dismissed": dismiss_first_hour_rows(case_dir),
-                "skipped": "suspect's device examined after the fact: "
-                "no first-hour precautions"}
     try:
         from core.indicators import frame_for
         frame = frame_for(case_dir)
     except Exception:  # noqa: BLE001
         frame = "neutral"
+    # The subject frame is the investigated person's device, whether the
+    # brief states the owner or names a subject and no owner (frame_for).
+    # Which way in, for the record of who dismissed a row.
+    subject_actor = ("system owner: suspect" if get_system_owner(case_dir) == "suspect"
+                     else "subject named, no system owner")
+    if frame == "subject" and is_examination(case_dir):
+        return {"present": bool(info.get("present")), "classes": classes,
+                "seeded": seeded, "dismissed": dismiss_first_hour_rows(case_dir, actor=subject_actor),
+                "skipped": "suspect's device examined after the fact: "
+                "no first-hour precautions"}
     if frame == "neutral":
         # No owner named: a first-hour precaution protects an owner's live
         # estate the brief does not name. The brief's mandatory steps (a
@@ -590,7 +696,7 @@ def seed_from_intake(case_dir: str | os.PathLike) -> dict[str, Any]:
         return {"present": bool(info.get("present")), "classes": classes,
                 "seeded": seeded, "dismissed": dismiss_first_hour_rows(case_dir, actor="no system owner named"),
                 "skipped": "no system owner named: no first-hour precautions"}
-    if suspect:
+    if frame == "subject":
         # Seized running: acquisition steps only, no class precaution. The
         # seizure step applies to a device that arrived live (a live
         # evidence entry), never to an image.
@@ -601,6 +707,7 @@ def seed_from_intake(case_dir: str | os.PathLike) -> dict[str, Any]:
     else:
         steps = [st for st in baseline_steps(text, language) if not st.get("mandatory")]
     hosts = _system_hosts(case_dir) if any(st.get("objects") == "estate_hosts" for st in steps) else []
+    own: set[str] = set()
     for step in steps:
         objects: list[str] = []
         if step.get("objects") == "estate_hosts":
@@ -629,10 +736,21 @@ def seed_from_intake(case_dir: str | os.PathLike) -> dict[str, Any]:
             indicators=objects, fingerprint_action=step["action"],
             replace_objects=step.get("objects") == "estate_hosts", language=language,
         )
-        if r.get("success") and not r.get("duplicate"):
-            seeded.append(r["node_id"])
-    return {"present": bool(info.get("present")), "classes": classes,
-            "seeded": seeded, "skipped": ""}
+        if r.get("success"):
+            own.add(r["node_id"])
+            if not r.get("duplicate"):
+                seeded.append(r["node_id"])
+    out = {"present": bool(info.get("present")), "classes": classes,
+           "seeded": seeded, "skipped": ""}
+    if frame == "subject":
+        # The owner rows an earlier frame left open (the brief named a
+        # victim, or read as one, at an earlier start) have no owner to
+        # advise here either. The rows this branch records are kept by
+        # their ids, never dismissed and recorded again: a dismissed row
+        # does not block a restatement, so that would add one at every
+        # start.
+        out["dismissed"] = dismiss_first_hour_rows(case_dir, actor=subject_actor, keep=own)
+    return out
 
 
 def _system_hosts(case_dir: str | os.PathLike) -> list[str]:

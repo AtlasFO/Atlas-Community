@@ -191,6 +191,139 @@ def test_a_package_nested_below_the_unit(unit):
 def test_an_attacker_entity_in_a_parts_name_still_blocks_the_leave(unit, monkeypatch):
     _root, _log, write = unit
     from core import evidence_leave
+    from core import work_order as W
     monkeypatch.setattr(evidence_leave, "attacker_entities", lambda c: ["document.xml.rels"])
-    out = write(PARTS)
+    # a second internal-only rels part that sorts before the entity-named one
+    out = write({**PARTS, "word/_rels/comments.xml.rels": _rels(("image", "media/image1.png", False))})
     assert "rels" in out["open"] and out["left"]["no extension"]["kind"] == "package_structure"
+    # The block asks for a read: the class of wiring alone is offered the
+    # entity-named part, kept by the per-turn block, named as the next read,
+    # and no line says its reads failed (none happened).
+    assert out["sample"]["rels"] == f"{UNIT}/word/_rels/document.xml.rels"
+    (kept,) = cl.offered_open([out])
+    assert "rels" in kept["open"]
+    assert W.next_read({"derived": [out]}) == (f"{UNIT}/word/_rels/document.xml.rels", "")
+    (line,) = cl.extracted_lines([out], only_open=True)
+    assert f'read "{UNIT}/word/_rels/document.xml.rels" (rels, 0 of 2 read)' in line
+    assert "every read of it failed" not in line
+
+
+def test_the_opc_basis_text_is_pinned(unit):
+    _root, _log, write = unit
+    out = write(PARTS)
+    assert out["left"]["rels"]["basis"] == out["left"]["no extension"]["basis"] == (
+        "every file is its package's own wiring (the content-types stream, relationships with "
+        "no external target), declared in [Content_Types].xml")
+
+
+def test_a_mixed_class_whose_content_failed_twice_is_never_offered_its_wiring(unit):
+    _root, log, write = unit
+    out = write(PARTS)
+    assert out["sample"]["xml"] == f"{UNIT}/word/document.xml"
+    for _ in range(2):
+        cid = log.record_tool_call("<py>:strings_read_text", False, False, 0, 1, stderr="cannot parse")
+        log.annotate_tool_call(cid, args=json.dumps({"file_path": f"{UNIT}/word/document.xml"}),
+                               mcp_tool="strings_read_text")
+    (out,) = cl.extracted_outputs(unit[0])
+    assert "xml" in out["open"] and "xml" not in out["left"] and "xml" not in out["sample"]
+    (line,) = cl.extracted_lines([out], only_open=True)
+    assert "xml 0 of 2 read, every read of it failed" in line and f'read "{UNIT}/[Content_Types].xml"' not in line
+
+
+# An OpenDocument package (OASIS ODF 1.2 Part 3): the manifest lists the
+# parts, its "/" entry names the package type, the mimetype file repeats it.
+ODF_NS = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"
+ODT = "application/vnd.oasis.opendocument.text"
+
+
+def _manifest(package=ODT, ns=ODF_NS, dtd=""):
+    entries = "".join(f'<manifest:file-entry manifest:full-path="{p}" manifest:media-type="{t}"/>' for p, t in (
+        ("/", package), ("content.xml", "text/xml"), ("meta.xml", "text/xml"), ("styles.xml", "text/xml"),
+        ("Pictures/x.png", "image/png")) if t)
+    return (f'<?xml version="1.0" encoding="UTF-8"?>{dtd}<manifest:manifest xmlns:manifest="{ns}" '
+            f'manifest:version="1.2">{entries}</manifest:manifest>')
+
+
+ODF_PARTS = {
+    "mimetype": ODT,
+    "META-INF/manifest.xml": _manifest(),
+    "content.xml": ("<office:document-content xmlns:office='urn:example'>jane.doe on CORP-WS01"
+                    "</office:document-content>"),
+    "meta.xml": ("<office:document-meta xmlns:office='urn:example' xmlns:dc='urn:example:dc'>"
+                 "<dc:creator>jane.doe</dc:creator></office:document-meta>"),
+    "styles.xml": "<office:document-styles xmlns:office='urn:example'/>",
+    "Pictures/x.png": "\x89PNG-invented",
+}
+ODF_BASIS = ("every file is its package's own wiring (the manifest and the mimetype file that repeats the "
+             "package type it declares), declared in META-INF/manifest.xml")
+
+
+def test_an_odf_manifest_and_mimetype_are_wiring_and_the_content_is_offered(unit):
+    _root, _log, write = unit
+    out = write(ODF_PARTS)
+    assert out["left"] == {"no extension": {"kind": "package_structure", "basis": ODF_BASIS}}
+    assert out["open"] == ["xml", "png"]
+    assert out["sample"]["xml"] == f"{UNIT}/content.xml"                 # never the manifest, which sorts first
+    assert list(out["classes"]) == ["xml", "png", "no extension"]        # listed in path order, as without a package
+    assert set(cl._package_structure(str(_root / UNIT), [str(_root / UNIT / n) for n in ODF_PARTS])) == {
+        str(_root / UNIT / "mimetype"), str(_root / UNIT / "META-INF" / "manifest.xml")}
+
+
+def test_a_read_of_the_manifest_reads_no_content_of_its_class(unit):
+    _root, log, write = unit
+    write(ODF_PARTS)
+    _read(log, "META-INF/manifest.xml")
+    (out,) = cl.extracted_outputs(unit[0])
+    assert "xml" in out["open"] and out["classes"]["xml"] == [1, 4]
+    assert out["sample"]["xml"] == f"{UNIT}/content.xml"
+
+
+# The mimetype file is wiring only as a media type: small, ASCII, its text the
+# declared type. The last two cases would compare equal to the declared type
+# without the reader's own refusals (the size a media type has; ASCII). A NUL
+# is refused there too, but no XML attribute holds one, so the comparison
+# alone already keeps that file content.
+@pytest.mark.parametrize("declared, mimetype", [
+    (ODT, "application/vnd.oasis.opendocument.spreadsheet"),         # another type
+    (ODT, "\x00" + ODT),                                             # a NUL
+    (ODT + "\u00e9", ODT + "\u00e9"),                                # the declared text, which is no ASCII
+    (ODT, ODT + " " * 600)])                                         # the declared type, padded past the cap
+def test_a_mimetype_that_is_not_the_declared_package_type_is_content(unit, declared, mimetype):
+    _root, _log, write = unit
+    out = write({**ODF_PARTS, "META-INF/manifest.xml": _manifest(package=declared), "mimetype": mimetype})
+    assert out["left"] == {} and "no extension" in out["open"]
+    assert out["sample"]["no extension"] == f"{UNIT}/mimetype"
+
+
+@pytest.mark.parametrize("manifest", [_manifest(ns="urn:example:manifest"),
+                                      _manifest(dtd='<!DOCTYPE manifest [<!ENTITY a "x">]>'),
+                                      _manifest(dtd='<!DOCTYPE manifest:manifest PUBLIC '      # no subset either
+                                                    '"-//OpenOffice.org//DTD Manifest 1.0//EN" "Manifest.dtd">'),
+                                      _manifest(package=""),                     # no "/" entry: no package declared
+                                      '<manifest xmlns="urn:example"/>'])
+def test_a_manifest_of_another_root_or_namespace_or_with_a_dtd_leaves_nothing(unit, manifest):
+    _root, _log, write = unit
+    out = write({**ODF_PARTS, "META-INF/manifest.xml": manifest})
+    assert out["left"] == {} and "no extension" in out["open"]
+    assert out["sample"]["xml"] == f"{UNIT}/META-INF/manifest.xml"       # unrecognised: content, and it sorts first
+
+
+def test_a_manifest_outside_meta_inf_starts_no_package_walk(tmp_path, monkeypatch):
+    # only the manifest's own part name (META-INF/manifest.xml) or a content-types stream asks for a root
+    seen: list[str] = []
+    monkeypatch.setattr(cl, "_opc_part", lambda p, *a: seen.append(p))
+    files = [str(tmp_path / "notes" / "manifest.xml"), str(tmp_path / "notes" / "a.txt")]
+    assert cl._package_structure(str(tmp_path), files) == {} and seen == []
+    assert cl._package_structure(str(tmp_path), [str(tmp_path / "META-INF" / "manifest.xml")]) == {} and seen
+
+
+def test_an_odf_package_nested_below_the_unit(unit):
+    _root, _log, write = unit
+    out = write({f"inner/doc/{k}": v for k, v in ODF_PARTS.items()} | {"inner/mimetype": ODT})
+    # the package's own parts are wiring; a mimetype beside it, outside any package, is content
+    assert out["left"] == {} and out["sample"]["no extension"] == f"{UNIT}/inner/mimetype"
+    assert out["sample"]["xml"] == f"{UNIT}/inner/doc/content.xml"
+    doc = _root / UNIT / "inner" / "doc"
+    files = [str(doc / n) for n in ODF_PARTS] + [str(_root / UNIT / "inner" / "mimetype")]
+    assert set(cl._package_structure(str(_root / UNIT), files)) == {str(doc / "mimetype"),
+                                                                   str(doc / "META-INF" / "manifest.xml")}

@@ -269,11 +269,13 @@ def test_a_quotation_does_not_outrank_a_located_status(case, log):
     statement another call shows by its rows (its name, its time and its
     host in one row) stays "located" however its quotation, time included,
     is shown by the call it cites; cited together, it is cited by the rows.
-    (In a case of one host the host label binds nothing: the next test.)"""
+    The cited call read no case host's evidence, so its row needs the
+    label. (In a case of one host, or for a call that read the named host,
+    the label binds nothing: the next test.)"""
     shows = _grep(log, [{"TimeCreated": "2031-03-04 09:30:05", "Computer": "CORP-WS01", "EventId": 4624,
                          "Message": "An account was successfully logged on: jane.doe"}])
     own = _lines(log, ["2031-03-04 09:30:02 jane.doe: reset the password", "tonight to the usual share"],
-                 path="evidence/ws01/chat.log")
+                 path="evidence/shared/chat.log")
     statement = ('A chat line by jane.doe on CORP-WS01 (2031-03-04 09:30) reads "reset the password tonight to '
                  'the usual share"')
     two = ("CORP-WS01", "CORP-WS02")
@@ -283,13 +285,18 @@ def test_a_quotation_does_not_outrank_a_located_status(case, log):
 
 def test_in_a_case_of_one_host_a_row_with_the_name_and_the_time_cites_without_the_host_label(case, log):
     """The fallback's host label is vacuous when the case holds one host:
-    tool rows of single-host evidence never print it. With two hosts it is
-    still required (above)."""
-    own = _lines(log, ["2031-03-04 09:30:02 jane.doe: reset the password", "tonight to the usual share"],
-                 path="evidence/ws01/chat.log")
+    tool rows of single-host evidence never print it; and so it is for a
+    call that read only the named host's evidence. With two hosts, a call
+    that read no case host still needs it (above)."""
+    lines = ["2031-03-04 09:30:02 jane.doe: reset the password", "tonight to the usual share"]
+    own = _lines(log, lines, path="evidence/ws01/chat.log")
+    shared = _lines(log, lines, path="evidence/shared/chat.log")
     statement = "A chat line by jane.doe on CORP-WS01 at 2031-03-04 09:30"
+    two = ("CORP-WS01", "CORP-WS02")
     assert _status(log, case, statement, [own]) == "cited"
-    assert _status(log, case, statement, [own], hosts=("CORP-WS01", "CORP-WS02")) == "not_shown"
+    assert _status(log, case, statement, [own], hosts=two) == "cited"
+    # The shared call's row binds nothing; the call that read CORP-WS01 is located.
+    assert _status(log, case, statement, [shared], hosts=two) == "located"
 
 
 def test_an_absence_sentence_without_its_search_lowers_the_finding(case, log):

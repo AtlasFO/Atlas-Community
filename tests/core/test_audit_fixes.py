@@ -230,6 +230,7 @@ def test_no_text_file_is_refused_by_both_gates(tmp_path):
         "c.out": "k|v|w\n1|2|3\n",
         "d.txt": "one line only\n",
         "e.log": "",
+        **_DIRECTIVE_LOGS,
     }
     for name, text in samples.items():
         path = _write(tmp_path, name, text)
@@ -244,6 +245,58 @@ def test_profile_tabular_verdict_matches_table_tool(tmp_path):
     log = _write(tmp_path, "export.log", "a;b;c;d;e\n1;2;3;4;5\n6;7;8;9;0\n")
     assert classify_path(Path(log)) == "tabular"
     assert _kind(log) == "csv"
+
+
+# A W3C extended or a Zeek log names its columns in a fields directive, after
+# other "#" lines; its records may be separated by single spaces.
+_DIRECTIVE_LOGS = {
+    "u_ex310101.log": ("#Software: Microsoft Internet Information Services 10.0\r\n#Version: 1.0\r\n"
+                       "#Date: 2031-01-01 00:00:00\r\n#Fields: date time s-ip cs-method cs-uri-stem c-ip\r\n"
+                       "2031-01-01 00:00:01 10.0.0.5 GET /index.htm 203.0.113.7\r\n"),
+    "MSGTRK2031010100-1.LOG": ("#Software: Microsoft Exchange Server\n#Log-type: Message Tracking Log\n"
+                               "#Fields: date-time,client-ip,event-id,recipient-address\n"
+                               "2031-01-01T00:00:01.123Z,10.0.0.8,RECEIVE,jane.doe@example.com\n"),
+    "pfirewall.log": ("#Version: 1.5\n#Software: Microsoft Windows Firewall\n#Time Format: Local\n"
+                      "#Fields: date time action protocol src-ip dst-ip\n\n"
+                      "2031-01-01 00:00:01 DROP TCP 203.0.113.7 10.0.0.5\n"),
+    "conn.log": ("#separator \\x09\n#path\tconn\n#fields\tts\tuid\tid.orig_h\tid.resp_h\n"
+                 "#types\ttime\tstring\taddr\taddr\n1924992001.000000\tC1\t10.0.0.5\t203.0.113.7\n"),
+}
+
+
+def test_a_log_whose_columns_a_fields_directive_names_is_a_table_to_every_gate(tmp_path):
+    from core.evidence_profile import classify_path
+    from core.input_kind import directive_fields, looks_delimited, refuse_raw_scan_of_structured_text
+    from tools.tabular import _kind, _refuse_nontabular
+    for name, text in _DIRECTIVE_LOGS.items():
+        path = _write(tmp_path, name, text)
+        assert looks_delimited(path) and _kind(path) == "csv", name
+        assert _refuse_nontabular(path) is None, name
+        assert refuse_raw_scan_of_structured_text(path) is not None, name
+        assert classify_path(Path(path)) == "tabular", name
+    assert directive_fields(_DIRECTIVE_LOGS["u_ex310101.log"]) == (
+        ["date", "time", "s-ip", "cs-method", "cs-uri-stem", "c-ip"], " ")
+    assert directive_fields(_DIRECTIVE_LOGS["conn.log"]) == (["ts", "uid", "id.orig_h", "id.resp_h"], "\t")
+    assert directive_fields(_DIRECTIVE_LOGS["MSGTRK2031010100-1.LOG"])[1] == ","
+
+
+def test_a_hash_led_file_without_a_fields_directive_is_read_as_before(tmp_path):
+    from core.input_kind import directive_fields, looks_delimited
+    from tools.tabular import table_schema
+    # A header whose first cell is "#": a plain table, its header on line 1.
+    numbered = _write(tmp_path, "numbered.csv", "#,Time,Source\n1,2031-01-01 00:00:01,CORP-DC01\n"
+                                                "2,2031-01-01 00:00:02,CORP-DC01\n")
+    assert directive_fields(open(numbered, encoding="utf-8").read()) is None
+    r = _fn(table_schema)(numbered)
+    assert r["sheets"]["-"]["columns"] == ["#", "Time", "Source"] and r["sheets"]["-"]["rows"] == 2
+    assert "directives" not in r
+    # A comment that mentions fields, and a directive naming one column: prose.
+    for name, text in (("notes.log", "# fields: a b c\nthe service was restarted twice\nnothing else of note\n"),
+                       ("one.log", "#Fields: message\nthe service was restarted twice\nnothing else of note\n")):
+        path = _write(tmp_path, name, text)
+        assert directive_fields(text) is None and not looks_delimited(path), name
+    # A record before the directive: the directive is not the header.
+    assert directive_fields("a b c\n#Fields: x y z\n1 2 3\n") is None
 
 
 def test_binary_is_never_sniffed_as_delimited(tmp_path):
@@ -347,12 +400,14 @@ def active_case(tmp_path):
 
 
 def test_output_param_outside_the_case_is_refused(active_case):
-    from core.paths import assert_output_safe
+    from core.paths import active_case_dir, assert_output_safe
     assert_output_safe(str(active_case / "analysis" / "out.csv"))
     assert_output_safe("analysis/rel.csv")
-    # (the temp dir is an allowed scratch root, so aim past it)
+    # The temp dir is an allowed scratch root. The relative escape is counted
+    # from the base this gate joins with, so it clears that root at any depth.
+    up = os.path.relpath(os.sep, active_case_dir())
     for bad in ("/home/someone/.bashrc", "/etc/cron.d/x", "~/x.csv",
-                "../../../../../../../var/escape.csv"):
+                os.path.join(up, "var", "escape.csv")):
         with pytest.raises(ValueError, match="outside the case"):
             assert_output_safe(bad)
 
@@ -370,7 +425,7 @@ def test_output_param_through_symlink_out_of_the_case_is_refused(active_case, tm
 
 @pytest.mark.parametrize("cmd,refused", [
     (["tee", "/home/someone/.bashrc"], True),
-    (["cp", "evidence/a.csv", "../../../../../../../var/leak.csv"], True),
+    (["cp", "evidence/a.csv", "<up>/var/leak.csv"], True),
     (["cp", "-t", "/var/leak", "evidence/a.csv"], True),
     (["cp", "-t", "analysis/", "evidence/a.csv"], False),
     (["touch", "analysis/new.txt"], False),
@@ -392,6 +447,11 @@ def test_output_param_through_symlink_out_of_the_case_is_refused(active_case, tm
 ])
 def test_batch_run_writes_stay_inside_the_case(active_case, cmd, refused):
     from core.evidence_guard import refuse_outside_case_write
+    # "<up>" stands for the way from the working directory, the base this
+    # gate joins with, up to the filesystem root, so the relative escape
+    # clears the allowed temp root at any depth.
+    up = os.path.relpath(os.sep, os.getcwd())
+    cmd = [a.replace("<up>", up) for a in cmd]
     r = refuse_outside_case_write(cmd)
     assert (r is not None) == refused, (cmd, r)
     if r:
@@ -1288,7 +1348,9 @@ def test_answered_task_needs_a_claim_about_the_question(tmp_path):
     # an umbrella question takes any claim as related, but it is answered
     # only when its standard sub-questions are answered or limited
     r = update_task(case, "task-0002", status="answered", related_claim_ids=["C0001"])
-    assert not r["success"] and r["gate"] == "task_parts_open" and "affected" in r["error"]
+    assert not r["success"] and r["gate"] == "task_parts_open" and " open (the first " in r["error"] \
+        and " under parts; " in r["error"]
+    assert any(line.split()[1] == "affected" and line.endswith(" open") for line in r["parts"])
     assert update_task(case, "task-0002", status="partial", related_claim_ids=["C0001"])["success"]
 
 
@@ -1419,7 +1481,189 @@ def test_unsupported_host_is_dropped_from_a_finding(tmp_path):
     host, note = _drop_unsupported_host("CORP-DC01", "RDP logon on DC01 from 10.0.1.50.", "", [8], 8, log)
     assert host == "CORP-DC01" and note == ""              # the description names it
     host, note = _drop_unsupported_host("workstation-9", "Firewall log shows drops.", "", [8], 8, log)
-    assert host == "workstation-9" and note == ""         # unknown host: not this check's job
+    # A label that is none of the case's hosts, on a call that read no case host and prints no such name.
+    assert host == "" and "'workstation-9' dropped" in note and "CORP-SRV01, CORP-DC01" in note
+    # The note a record carries ends with the host it has: none, or the one its description names.
+    from tools.misc import _settle_host
+    host, note = _settle_host("CORP-SRV01", "Firewall log shows 600 drops.", "", [8], 8, log, [8])
+    assert host == "" and "'CORP-SRV01' dropped" in note and note.endswith("to attribute it. The finding takes no host.")
+    host, note = _settle_host("CORP-SRV01", "Firewall log shows 600 drops towards CORP-DC01.", "", [8], 8, log, [8])
+    assert host == "CORP-DC01" and "'CORP-SRV01' dropped" in note and "no host" not in note
+    assert note.endswith("to attribute it. The finding takes host='CORP-DC01', the one case host its description names.")
+    assert _settle_host("", "Firewall log shows 600 drops towards CORP-DC01.", "", [8], 8, log, [8]) == (
+        "CORP-DC01", "host='CORP-DC01' taken from the description")
+
+
+def _host_case(tmp_path, labels, entries):
+    """A case with one disk image per label and a trace of ``entries``."""
+    case = tmp_path / "case"
+    for d in (".atlas", "analysis", "evidence/disk", "evidence/firewall"):
+        (case / d).mkdir(parents=True, exist_ok=True)
+    for h in labels:
+        (case / "evidence" / "disk" / f"{h.lower()}.raw").write_bytes(b"\0")
+    (case / ".atlas" / "evidence_links.json").write_text(json.dumps({"entries": [
+        {"label": h, "kind": "disk", "path": f"evidence/disk/{h.lower()}.raw"} for h in labels]}), encoding="utf-8")
+
+    class Log:
+        _entries = list(entries)
+
+        def case_dir(self):
+            return str(case)
+    return case, Log()
+
+
+def _host_call(cid, out="", tool="table_table_grep", **args):
+    """A call on the firewall export (no case host's evidence) unless ``image`` names a host's disk."""
+    args = args or {"path": "evidence/firewall/2031-02-04.log"}
+    return {"call_id": cid, "type": "tool_call", "cmd": f"<py>:{tool}", "mcp_tool": tool,
+            "args": json.dumps(args), "stdout_excerpt": out}
+
+
+def _on(host, **more):
+    return {"image": f"evidence/disk/{host.lower()}.raw", **more}
+
+
+def test_a_label_no_case_host_carries_is_kept_only_when_a_cited_row_prints_it(tmp_path):
+    from tools.misc import _drop_unsupported_host
+    fw = "evidence/firewall/2031-02-04.log"
+    case, log = _host_case(tmp_path, ["CORP-WS01", "CORP-DC01"], [
+        _host_call(8, "2031-02-04 10:00 allow 203.0.113.7 tcp/443"),
+        _host_call(9, json.dumps({"success": True, "path": fw, "where": "src=LAB-NETWORK", "matched_rows": 0,
+                                  "returned_rows": 0, "rows": []}), tool="table_table_query",
+                   path=fw, where=["src=LAB-NETWORK"]),
+        _host_call(10, "", path=fw, pattern="LAB-NETWORK"),
+        _host_call(11, "2031-02-04 10:00 LAB-NETWORK allow 203.0.113.7"),
+        _host_call(12, "2031-02-04 10:01 network allow 203.0.113.7"),
+        _host_call(13, "2031-02-04 10:02 lab-print01 allow 203.0.113.7"),
+        _host_call(14, "2031-02-04 10:03 count 10 rows"),
+        _host_call(15, "2031-02-04 10:04 src 10.0.0.7 allow"),
+        _host_call(16, "2031-02-04 10:05 lab network allow"),
+        _host_call(17, "2031-02-04 10:06 firewall allow 203.0.113.7"),
+        _host_call(18, "C0001 host LAB-NETWORK: an earlier finding", tool="claim_list_claims"),
+    ])
+
+    def settle(label, cid, description="The export shows allowed traffic."):
+        return _drop_unsupported_host(label, description, "", [cid], cid, log)
+    for cid in (8, 9, 10, 12, 18):   # no row; the request echoed; the pattern; a suffix; the run's own state
+        host, note = settle("LAB-NETWORK", cid)
+        assert host == "" and "'LAB-NETWORK' dropped" in note and "CORP-WS01, CORP-DC01" in note, cid
+    assert settle("LAB-NETWORK", 11) == ("LAB-NETWORK", "")
+    assert settle("lab-print01.example.com", 13) == ("lab-print01.example.com", "")   # its first DNS label
+    assert settle("10.0.0.7", 14)[0] == ""          # an octet is no name
+    assert settle("10.0.0.7", 15)[0] == ""          # printed in full: an address, no machine name
+    assert settle("lab network", 16)[0] == ""       # a phrase
+    assert settle("firewall", 17)[0] == ""          # the evidence table's word for no machine
+    # The description naming one case host is taken; the note says why the label went and ends with the
+    # host the record has, never with "no host" beside one.
+    from tools.misc import _settle_host
+    host, note = _settle_host("LAB-NETWORK", "Traffic to CORP-DC01 was allowed.", "", [8], 8, log, [8])
+    assert host == "CORP-DC01" and "'LAB-NETWORK' dropped" in note and "no host" not in note
+    assert note.endswith("neither holds here. The finding takes host='CORP-DC01', the one case host its "
+                         "description names.")
+    host, note = _settle_host("LAB-NETWORK", "Traffic was allowed.", "", [8], 8, log, [8])
+    assert host == "" and note.endswith("neither holds here. The finding takes no host.")
+    assert settle("LAB-NETWORK", 8)[1].endswith("neither holds here.")     # the drop alone ends at the reason
+    # A case that knows no host keeps whatever was given.
+    (case / ".atlas" / "evidence_links.json").write_text(json.dumps({"entries": []}), encoding="utf-8")
+    assert settle("LAB-NETWORK", 8) == ("LAB-NETWORK", "")
+
+
+def test_a_label_no_case_host_carries_takes_the_one_host_the_cited_calls_read(tmp_path):
+    from tools.misc import _drop_unsupported_host
+    case, log = _host_case(tmp_path, ["CORP-WS01", "CORP-DC01"], [
+        _host_call(5, "2031-02-04 09:12 logon type 3 from lab-ws77", **_on("CORP-WS01", pattern="4624")),
+        _host_call(6, "2031-02-04 09:13 logon type 10", **_on("CORP-DC01", pattern="4624")),
+        _host_call(7, "2031-02-04 10:00 allow 203.0.113.7"),
+    ])
+    host, note = _drop_unsupported_host("workstation-9", "A network logon at 09:12.", "", [5], 5, log)
+    assert host == "CORP-WS01" and "'workstation-9'" in note and "'CORP-WS01'" in note and "call 5" in note
+    # A name the host's own rows print is a peer of that host, not a host of the case.
+    assert _drop_unsupported_host("lab-ws77", "A network logon at 09:12.", "", [5], 5, log)[0] == "CORP-WS01"
+    # One case host named by the description wins over the host that was read.
+    host, note = _drop_unsupported_host("workstation-9", "A logon reached CORP-DC01 at 09:12.", "", [5], 5, log)
+    assert host == "CORP-DC01" and "description names" in note
+    # A cited call that read no case host, or calls on two hosts: no host is taken.
+    assert _drop_unsupported_host("workstation-9", "Logons and traffic.", "", [5, 7], 5, log)[0] == ""
+    assert _drop_unsupported_host("workstation-9", "Logons on two machines.", "", [5, 6], 5, log)[0] == ""
+    # Only the calls the analyst cited decide: one Atlas located beside them does not.
+    assert _drop_unsupported_host("workstation-9", "Traffic.", "", [5, 7], 7, log, [7])[0] == ""
+    # A case host that nothing ties to the finding is judged as before.
+    host, note = _drop_unsupported_host("CORP-DC01", "Traffic was allowed.", "", [7], 7, log)
+    assert host == "" and "dropped" in note
+
+
+def test_a_name_the_case_states_as_a_domain_or_an_account_is_no_host(tmp_path):
+    """A directory name and a principal are printed in the same rows a
+    machine name is, and have its shape. What the brief, a baseline or the
+    evidence table states as one of those is never kept as a host; what
+    only an earlier finding's words made a domain decides nothing."""
+    from core import claim_graph as G
+    from core.own_assets import FINDING_SOURCES, lookup, own_assets
+    from tools.misc import _drop_unsupported_host, _settle_host
+    row = "2031-02-04 09:12 logon jane.doe corp.example.com lab-print01.lab.test"
+    case, log = _host_case(tmp_path, ["CORP-WS01", "CORP-DC01"], [
+        _host_call(5, row, **_on("CORP-WS01", pattern="logon")),
+        _host_call(6, row, **_on("CORP-DC01", pattern="logon")),
+        _host_call(7, row),
+    ])
+
+    def settle(label, cids):
+        return _drop_unsupported_host(label, "Logons across the estate.", "", cids, cids[0], log)
+    # Not yet stated by any source: a host-shaped name a cited row prints is kept.
+    for label in ("corp.example.com", "jane.doe"):
+        assert settle(label, [5, 6]) == (label, "")
+    (case / "analysis" / "baseline").mkdir()
+    (case / "analysis" / "baseline" / "corp-dc01.json").write_text(json.dumps({
+        "host": "CORP-DC01", "identity": {"computer_name": "CORP-DC01", "domain": "corp.example.com"},
+        "accounts": [{"name": "jane.doe"}]}), encoding="utf-8")
+    assets = own_assets(case)
+    assert lookup(assets, "corp.example.com", "domain")["type"] == "domain"
+    assert lookup(assets, "jane.doe", "account")["type"] == "account"
+    for label, kind in (("corp.example.com", "a domain"), ("jane.doe", "an account")):
+        for cids in ([5, 6], [7]):                       # rows of two hosts; rows of no case host
+            host, note = settle(label, cids)
+            assert host == "" and f"{label!r} dropped" in note, (label, cids)
+            assert f"the case's sources state it as {kind}. A finding takes" in note
+        # On one host's evidence the finding still takes that host.
+        assert settle(label, [5])[0] == "CORP-WS01"
+    host, note = _settle_host("corp.example.com", "Logons across the estate.", "", [5, 6], 5, log, [5, 6])
+    assert host == "" and note.endswith("neither holds here. The finding takes no host.")
+    # A machine's full name under a directory suffix, typed a domain by a finding's statement alone
+    # (every source a finding's words feed is in FINDING_SOURCES): still a machine a row prints.
+    G.upsert_claim_from_finding(case, statement="The export lists lab-print01.lab.test in the domain lab.test.",
+                                confidence="LIKELY", host="LAB-NETWORK", finding_call_id=100_001, linked_call_id=7,
+                                input_call_ids=[7], fresh=True)
+    said = [e for e in own_assets(case)["values"].values() if e["claim_ids"]]
+    assert {(e["type"], e["value"]) for e in said} >= {("host", "LAB-NETWORK"), ("domain", "lab-print01.lab.test"),
+                                                       ("domain", "lab.test")}
+    assert all(set(e["sources"]) <= FINDING_SOURCES for e in said)
+    assert settle("lab-print01.lab.test", [7]) == ("lab-print01.lab.test", "")
+    assert settle("LAB-NETWORK", [7])[0] == ""
+
+
+def test_a_machine_name_another_source_states_is_kept(tmp_path):
+    """The image's label is the case host; the computer name its baseline
+    states is the same machine, whatever earlier findings carried."""
+    from core import claim_graph as G
+    from tools.misc import _drop_unsupported_host
+    case, log = _host_case(tmp_path, ["CASE-A-IMG"], [_host_call(3, "Users/jane.doe/NTUSER.DAT", **_on("CASE-A-IMG"))])
+    listing = _host_call(4, "2031-02-04 10:00 allow 203.0.113.7")
+    log._entries.append(listing)
+    # Stated by earlier findings alone, a label is no machine of the case.
+    for name in ("CORP-WS01", "LAB-NETWORK"):
+        G.upsert_claim_from_finding(case, statement=f"a finding filed under {name}", confidence="LIKELY", host=name,
+                                    finding_call_id=100_000 + len(name), linked_call_id=4, input_call_ids=[4],
+                                    fresh=True)
+    assert _drop_unsupported_host("LAB-NETWORK", "Traffic was allowed.", "", [4], 4, log)[0] == ""
+    assert _drop_unsupported_host("CORP-WS01", "Traffic was allowed.", "", [4], 4, log)[0] == ""
+    (case / "analysis" / "baseline").mkdir()
+    (case / "analysis" / "baseline" / "case-a-img.json").write_text(json.dumps({
+        "installation": "case-a-img", "image": "evidence/disk/case-a-img.raw",
+        "identity": {"computer_name": "CORP-WS01"}}), encoding="utf-8")
+    from core.own_assets import lookup, own_assets
+    assert set(lookup(own_assets(case), "CORP-WS01", "host")["sources"]) == {"claim_hosts", "baseline_name"}
+    assert _drop_unsupported_host("CORP-WS01", "Traffic was allowed.", "", [4], 4, log) == ("CORP-WS01", "")
+    assert _drop_unsupported_host("LAB-NETWORK", "Traffic was allowed.", "", [4], 4, log)[0] == ""
 
 
 def test_dair_window_used_counts_actions_after_the_last_assess():
@@ -1515,9 +1759,12 @@ def test_pivot_closes_on_the_search_as_the_analyst_writes_it(tmp_path):
     iocs = {p["ioc"] for p in ip.open_pivots(case)}
     assert any(i.startswith("account:") for i in iocs) and "ip:10.0.1.51" in iocs
     # regex alternation of the name parts, over the CSV parsed from the evtx
-    ip.observe_search(case, blob='table_table_grep {"path": "/c/exports/CORP-SRV01_Security.csv", "pattern": "jane|doe"}')
+    none = json.dumps({"success": True, "hits": [], "hit_cap_reached": False})    # read whole, no row
+    ip.observe_search(case, blob='table_table_grep {"path": "/c/exports/CORP-SRV01_Security.csv", "pattern": "jane|doe"}',
+                      result=none)
     # escaped IP over the firewall log
-    ip.observe_search(case, blob='table_table_grep {"path": "evidence/firewall/2031-02-04.log", "pattern": "10\\\\.0\\\\.1\\\\.51"}')
+    ip.observe_search(case, blob='table_table_grep {"path": "evidence/firewall/2031-02-04.log", "pattern": "10\\\\.0\\\\.1\\\\.51"}',
+                      result=none)
     pending = {p["ioc"]: p["pending"] for p in ip.open_pivots(case)}
     assert not any("CORP-SRV01_Security" in t for t in pending.get(next(i for i in iocs if i.startswith("account:")), []))
     assert not any("2031-02-04" in t for t in pending.get("ip:10.0.1.51", []))
@@ -1659,11 +1906,19 @@ def test_open_task_is_answered_by_the_findings_that_speak_to_it():
     assert not b["by_relevance"] and [n["id"] for n in b["supporting"]] == ["C0003"]   # a closed task keeps its answer
 
 
-def test_tabular_refusal_names_the_sqlite_parser(tmp_path):
+def test_tabular_reads_a_sqlite_store_and_sends_no_one_to_a_parser_that_cannot_run(tmp_path):
+    import sqlite3
     from tools.tabular import table_schema
-    db = tmp_path / "SyncEngineDatabase.db"; db.write_bytes(b"SQLite format 3\x00" + b"\x00" * 200)
+    db = tmp_path / "Store.db"
+    con = sqlite3.connect(db)
+    con.execute("create table accounts(name text)")
+    con.execute("insert into accounts values ('jane.doe')")
+    con.commit(); con.close()
     r = table_schema(str(db))
-    assert r["success"] is False and "ez.sqlecmd" in r["error"]
+    assert r["success"] is True and r["format"] == "sqlite" and r["sheets"]["accounts"]["rows"] == 1
+    hive = tmp_path / "SYSTEM.hve"; hive.write_bytes(b"regf" + b"\x00" * 200)
+    refused = table_schema(str(hive))              # what is no table is still refused, with no SQLECmd in it
+    assert refused["gate"] == "wrong_input_kind" and "ez.sqlecmd" not in refused["error"]
 
 
 def test_management_summary_technical_depth_is_detected():
@@ -1941,6 +2196,30 @@ class TestActionWindowCountsModelCalls:
         assert len(log.recent_actions(1)) == 1
         assert any(e.get("type") == "dair_call" for e in log.recent_actions(4))
         assert not any(e.get("type") == "dair_call" for e in log.recent_actions(3))
+
+    def test_a_tool_call_with_a_source_is_no_model_action(self):
+        """A loop's count pass (explicit source) and a lane's parse
+        (call_source context) take no window slot; a finding with its own
+        source argument stays an action."""
+        import core.execution_log as elog
+        from core.middleware import dair_window_used
+        log = elog.log
+        dair = log.record_dair_call("Triage", "", False, "", "", "stay", "")
+        self._call(log, 1)
+        count = log.record_tool_call("<py>:coverage_count_indicators", True, False, 0, 0, source="count")
+        tok = elog.call_source.set("coverage")
+        try:
+            lane = log.record_tool_call("EvtxECmd -f /cases/CASE-A/Security.evtx", True, False, 0, 0)
+        finally:
+            elog.call_source.reset(tok)
+        fid = log.record_finding("jane.doe logged on to CORP-WS01 from 203.0.113.9", "LIKELY",
+                                 source="ez.evtxecmd")
+        idx = {e.get("call_id"): e for e in log._entries}
+        assert idx[count]["source"] == "count" and idx[lane]["source"] == "coverage"
+        assert dair_window_used(log)[0] == 2
+        ids = {e.get("call_id") for e in log.recent_actions(0)}
+        assert {dair, fid} <= ids and count not in ids and lane not in ids
+        assert any(e.get("type") == "tool_call" for e in log.recent_actions(0))
 
 
 class _FakeLog:
@@ -2338,7 +2617,9 @@ class TestToolAvailabilityMarks:
         gone = reg.unavailable_tools()
         assert gone.get("misc.densityscout_scan", "").startswith("program densityscout")
         assert "tsk.fls" not in gone
-        text = reg.format_tool_manifest_for_prompt(max_tools_per_capability=100)
+        # densityscout is the eleventh tool of its capability, so this also
+        # pins that the default manifest names whole capability lists.
+        text = reg.format_tool_manifest_for_prompt()
         assert "misc.densityscout_scan (not installed)" in text
 
 
@@ -2395,7 +2676,6 @@ class TestAbsenceIsAboutTheArtifactItself:
 
 class TestRepeatedChallengeGuidance:
     def test_third_challenge_of_the_same_finding_carries_guidance(self, monkeypatch):
-        monkeypatch.setenv("ATLAS_EXTERNAL_LOOKUP_FIRST", "0")  # the guidance before the switch
         import tools.reasoning as rs
         import core.execution_log as elog
         finding = "toolx.exe at C:\\users\\public is the ransomware encryptor that wrote the .locked files"
@@ -2408,7 +2688,7 @@ class TestRepeatedChallengeGuidance:
         monkeypatch.setattr(rs, "_ask", lambda *a, **k: {"success": True, "conclusion": "VERDICT: CHALLENGED — quote the URL verbatim"})
         monkeypatch.setattr(elog.log, "record_self_correction", lambda **k: 0)
         out = rs.reason_evaluate_finding(finding, "strings output", input_call_ids=[1])
-        assert out["repeated_challenges"] == 3 and "Do not evaluate it again" in out["conclusion"]
+        assert out["repeated_challenges"] == 3 and "Do not evaluate the same wording again" in out["conclusion"]
 
     def test_first_challenge_has_no_guidance(self, monkeypatch):
         import tools.reasoning as rs

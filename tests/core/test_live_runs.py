@@ -47,6 +47,28 @@ def test_the_live_runs_are_the_beacons_whose_run_is_alive(tmp_path):
     assert sorted(run_state.live_runs()) == sorted([a, b])
 
 
+def test_a_beacon_names_its_process_by_pid_and_start(tmp_path, capsys):
+    """A beacon whose pid the kernel gave to another process holds no trace:
+    no live run, and no split-brain warning to the process that opens it."""
+    case, trace = _run(tmp_path, "CASE-A")
+    beacon = os.path.join(elog._BEACON_DIR, elog._case_key(case) + ".json")
+    other = subprocess.Popen(["sleep", "60"])
+    try:
+        start = run_state.proc_state(other.pid)[0]
+        for recorded, held in ((str(int(start) + 1), False), (start, True)):
+            with open(beacon, "w") as f:
+                json.dump({"pid": other.pid, "pid_start": recorded, "path": trace,
+                           "ts": "2031-01-02T03:04:05+00:00"}, f)
+            assert run_state.live_runs() == ([case] if held else [])
+            elog._check_and_write_beacon(case, trace)
+            assert ("split-brain" in capsys.readouterr().err) is held
+            with open(beacon) as f:                           # and the opener stamps its own
+                assert json.load(f)["pid_start"] == run_state.proc_state(os.getpid())[0]
+    finally:
+        other.kill()
+        other.wait()
+
+
 def test_review_without_a_case_names_the_live_runs(monkeypatch):
     from agent import cli
     monkeypatch.setattr(run_state, "live_runs", lambda: ["/cases/CASE-A", "/cases/CASE-B"])

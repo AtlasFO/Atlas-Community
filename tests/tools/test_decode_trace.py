@@ -154,7 +154,8 @@ def test_the_baseline_withholds_the_key_from_args_excerpt_and_spill(tmp_path):
 def test_a_self_logged_entry_is_stamped_without_the_key_material(tmp_path):
     """A tool that logs its own entry in the call's context (an executor
     program) gets the call's arguments stamped on that entry
-    (_stamp_call): never the key, IV or tag."""
+    (_stamp_call), and its own dict a result record with the same
+    arguments: never the key, IV or tag on either."""
     log = _log(tmp_path)
     key, iv = "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100"
     blob = tmp_path / "evidence" / "blob.enc"
@@ -165,8 +166,9 @@ def test_a_self_logged_entry_is_stamped_without_the_key_material(tmp_path):
         return {"success": True, "key_used": key, "preview": "x", "algo": "aes"}
     _result, entries = _run(log, "crypto_decrypt", tool,
                             {"input_path": str(blob), "algo": "aes", "key": [key], "iv": iv, "tag": iv})
-    assert len(entries) == 1 and entries[0]["cmd"] == "file -b analysis/out.dec"
-    assert json.loads(entries[0]["args"]) == {"input_path": str(blob), "algo": "aes"}
+    assert [e["cmd"] for e in entries] == ["file -b analysis/out.dec", "<py>:crypto_decrypt"]
+    assert entries[1]["result_record"] is True and "key_used" not in entries[1]["stdout_excerpt"]
+    assert all(json.loads(e["args"]) == {"input_path": str(blob), "algo": "aes"} for e in entries)
     assert key not in json.dumps(log._entries, default=str) and iv not in json.dumps(log._entries, default=str)
 
 

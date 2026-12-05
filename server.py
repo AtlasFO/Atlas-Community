@@ -12,7 +12,7 @@ _filled = _load_secrets()
 if _filled:
     print(f"[Atlas] Loaded from GNOME Keyring: {', '.join(_filled)}", file=sys.stderr)
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core.middleware import NarrationMiddleware
 
 from tools.imaging import mcp as imaging_mcp
@@ -55,8 +55,10 @@ from tools.steg import mcp as steg_mcp
 from tools.images import mcp as images_mcp
 from tools.ese import mcp as ese_mcp
 from tools.evt import mcp as evt_mcp
+from tools.thumbcache import mcp as thumbcache_mcp
+from tools.winsearch import mcp as winsearch_mcp
 
-mcp = FastMCP(
+mcp = ToolServer(
     "atlas-sift",
     instructions=(
         "Atlas SIFT MCP Server — exposes SANS SIFT Workstation forensic tools as typed MCP tools. "
@@ -111,6 +113,8 @@ mcp.mount(steg_mcp, namespace="steg")
 mcp.mount(images_mcp, namespace="images")
 mcp.mount(ese_mcp, namespace="ese")
 mcp.mount(evt_mcp, namespace="evt")
+mcp.mount(thumbcache_mcp, namespace="thumbcache")
+mcp.mount(winsearch_mcp, namespace="winsearch")
 
 
 if __name__ == "__main__":

@@ -349,6 +349,36 @@ class TestRemovableMediaVolumes:
         assert cmd[:3] == ["mount", "-t", "vfat"] and "ro,loop,offset=0" in cmd[4]
         assert r["success"] is True and r["fs_type"] == "fat"
 
+    def test_an_optical_disc_mounts_udf_or_iso9660_from_the_start(self, tmp_path):
+        """A CD or DVD image has no partition table and no boot sector; its
+        volume recognition sequence names the file system: UDF (NSR03,
+        which The Sleuth Kit does not read) or ISO 9660 (CD001), mounted
+        read-only with the kernel's driver."""
+        from core.artifact_kind import optical_volume_at
+        from tools.ewf import mount_full_image
+
+        def disc(ids):
+            raw = bytearray(2048 * 40)
+            for k, ident in enumerate(ids):
+                at = (16 + k) * 2048
+                raw[at + 1:at + 6] = ident
+            return bytes(raw)
+        for n, (ids, fs) in enumerate((([b"BEA01", b"NSR03", b"TEA01"], "udf"),
+                                        ([b"CD001", b"BEA01", b"NSR02"], "udf"), ([b"CD001"], "iso9660"))):
+            dev_dir = tmp_path / f"disc{n}"
+            dev_dir.mkdir(parents=True)
+            (dev_dir / "ewf1").write_bytes(disc(ids))
+            assert optical_volume_at(str(dev_dir / "ewf1"), 0) == fs
+            silent = {"success": False, "stdout": "", "stderr": "", "exit_code": 1, "truncated": False, "cmd": ""}
+            with patch("tools.ewf.run", side_effect=[silent, self._ok()]) as m:
+                r = mount_full_image("/fake/disc.E01", str(dev_dir), str(tmp_path / f"disc{n}-fs"))
+            cmd = m.call_args_list[-1][0][0]
+            assert cmd[:3] == ["mount", "-t", fs] and cmd[4].startswith("ro,loop,offset=0")
+            assert r["success"] is True and r["fs_type"] == fs
+        noise = tmp_path / "noise"
+        noise.write_bytes(bytes(range(256)) * 400)
+        assert optical_volume_at(str(noise), 0) is None
+
     def test_fat_is_read_from_its_parameters_not_its_label(self, tmp_path):
         from tools.ewf import _volume_type_at
         dev = tmp_path / "dev"

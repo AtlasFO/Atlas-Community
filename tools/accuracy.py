@@ -7,12 +7,12 @@ Used to produce an accuracy self-assessment against a curated ground truth.
 import json
 import os
 import re
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core.paths import assert_output_safe
 from core import entities as _entities
 from core import output_safe
 
-mcp = FastMCP("accuracy")
+mcp = ToolServer("accuracy")
 
 # Bumped whenever matching semantics change, so stored accuracy numbers are
 # comparable only within a version. v2 = canonical-entity matching on top of

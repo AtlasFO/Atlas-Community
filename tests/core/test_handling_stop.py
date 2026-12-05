@@ -46,6 +46,8 @@ def test_the_classes_follow_the_rule():
     assert H.tool_class("enrich_vt_lookup_hash") == "online"
     assert H.tool_class("hash_hash_directory") == "allowed" and H.tool_class("hash_hashdeep_compute") == "allowed"
     assert H.tool_class("misc_list_evidence_dir") == "allowed" and H.tool_class("yara_yara_scan_file") == "allowed"
+    # A member listing writes nothing and reads no member; the extraction beside it is refused.
+    assert H.tool_class("archive_archive_list_7z") == "allowed" and H.tool_class("archive_archive_extract_7z") == "refused"
 
 
 def test_a_finding_asserts_the_stop_and_a_handling_instruction_does_not(tmp_path):
@@ -255,6 +257,35 @@ def test_a_stop_asserted_in_a_mirror_also_stands_in_the_real_case(tmp_path):
     (other / ".atlas").mkdir(parents=True)
     hs.assert_stop(other, "csam", "intake", frame="subject")
     assert hs.is_stopped(other)
+
+
+def test_a_stop_in_the_real_case_refuses_a_fresh_start_of_its_mirror(tmp_path):
+    """A stop is copied from a mirror to its real case, never back, so one
+    asserted in the real case later is not in the mirror, whose exports came
+    from the same evidence. A fresh start and a clear of the mirror are
+    refused on it and name the folder that holds the stop file."""
+    import json as _json
+
+    from core import handling_stop as hs
+    from tools.misc import clear_case_run
+    real = tmp_path / "real"
+    (real / ".atlas").mkdir(parents=True)
+    mirror = tmp_path / "mirror"
+    (mirror / ".atlas").mkdir(parents=True)
+    (mirror / ".atlas" / hs.MIRROR_MARKER).write_text(
+        _json.dumps({"real_case": str(real)}), encoding="utf-8")
+    kept = mirror / "exports" / "listing.csv"
+    kept.parent.mkdir()
+    kept.write_text("name\nexample.txt\n", encoding="utf-8")
+    hs.assert_stop(real, "csam", "C0007", frame="subject")
+    assert not hs.is_stopped(mirror)
+    assert str(real / hs.STOP_FILE) in (hs.refuse_fresh_start(mirror) or "")
+    fn = getattr(clear_case_run, "fn", clear_case_run)
+    result = fn(str(mirror), clear_memory=False)
+    assert result.get("gate") == "handling_stop" and str(real / hs.STOP_FILE) in result["error"]
+    assert kept.exists()
+    # The real case's own refusal keeps its wording.
+    assert "Start with --resume" in hs.refuse_fresh_start(real)
 
 
 def test_a_stop_with_no_owner_named_ends_the_examination_as_in_the_incident_frame(tmp_path):

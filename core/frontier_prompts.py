@@ -1,5 +1,6 @@
-"""The frontier's model-read text: per item kind a constant
-system text (so the provider caches it), the item text rendered from the
+"""The frontier's model-read text: per item kind a system text that is
+constant for a case (so the provider caches it; its words follow the
+case's frame, core.incident_window.frame_words), the item text rendered from the
 work item and the incident map, the kind's tool list and its submit schema.
 
 Model-read, so live probes on both cell models check it. Nothing here
@@ -40,11 +41,11 @@ _COMMON = (
     "copied exactly from that call's output; for a numbered row (\"#n ...\"), the quote starts with its #n and "
     "holds a value only that row shows. Cite only calls named in the item or made in it. A quote that is not "
     "in the call's output drops that basis. Name an entity by its kind (host, account, file, endpoint) and its "
-    "value as the evidence writes it. Label attacker only what the evidence ties to the intrusion, benign what it "
+    "value as the evidence writes it. Label attacker only what the evidence ties to {intrusion}, benign what it "
     "shows to be normal, unknown when it does not settle. The brief tells what the user knows; it is not evidence. "
-    "An account or host the brief calls the organisation's can still be used by the attacker: judge each action's "
+    "An account or host the brief calls {owners} can still be used by {attacker}: judge each action's "
     "side from its own rows. Label such an account or host attacker with attacker_from at the attacker's first "
-    "action with it (its earlier activity stays the organisation's), label the action's other entities by their "
+    "action with it (its earlier activity stays {owners}), label the action's other entities by their "
     "own rows, and record it as a finding; a label that disagrees with the brief is kept beside the brief's "
     "statement, never refused. For an event, you say which side is the source and "
     "which the destination; code never guesses a direction. Times are UTC as the evidence states them.\n"
@@ -80,7 +81,7 @@ _SYS = {
         "a host's start, or work an earlier item left. Do what the note asks and report what the evidence says, "
         "including when it confirms the earlier reading."),
     "synthesis": (
-        "This item reads the whole incident map at once. You have no tools: name what the separate items "
+        "This item reads the whole {map} at once. You have no tools: name what the separate items "
         "could not see. Two labels or events that cannot both hold go into `contradictions`. A read that would "
         "close a gap goes into `proposals`, each with its target: the host and the source or search terms. A "
         "proposal without a target is dropped. You write no narrative."),
@@ -232,12 +233,19 @@ USE_READERS_SCHEMA = {"type": "function", "function": {
         "required": ["names"]}}}
 
 
-def system_text(kind: str) -> str:
+def system_text(kind: str, frame: str) -> str:
+    """The kind's system text in the words of the case's frame
+    (core.incident_window.frame_words: the {intrusion}, {attacker}, {owners}
+    and {map} of the texts above). Outside the incident frame no text
+    presumes an intrusion or names an organisation. Constant for a case, so
+    the provider's cache holds within a run."""
+    from core.incident_window import frame_words
+    words = frame_words(frame)
     common = _COMMON.format(submit=submit_name(kind), use_readers=USE_READERS, max_readers=MAX_READERS,
-                            max_tools=MAX_READER_TOOLS)
+                            max_tools=MAX_READER_TOOLS, **words)
     if kind == "synthesis":
         common = common.split("\nWhen the tools listed")[0]
-    return common + "\n\n" + _SYS[kind]
+    return common + "\n\n" + _SYS[kind].format(**words)
 
 
 def core_tools(kind: str) -> list[str]:
@@ -447,6 +455,13 @@ def with_case(case_dir, body: str) -> str:
     return f"{case}\n\n{body}" if case else body
 
 
+def _words(case_dir) -> dict[str, str]:
+    """The words of the case's frame (core.incident_window.frame_words)."""
+    from core.incident_window import frame_words
+    from core.indicators import frame_for
+    return frame_words(frame_for(case_dir))
+
+
 def purpose_line(case_dir, item: dict[str, Any], m) -> str:
     """What the item serves: a question part, a host's attacker activity,
     the note it follows, the whole map, or coverage of an evidence class."""
@@ -456,7 +471,8 @@ def purpose_line(case_dir, item: dict[str, Any], m) -> str:
     if kind in ("host_pass", "join_hit"):
         return f"PURPOSE: the attacker's activity on {host}, from its arrival on"
     if kind == "synthesis":
-        return "PURPOSE: the whole incident map: what cannot both hold, and what no item has read yet"
+        return (f"PURPOSE: the whole {_words(case_dir)['map']}: what cannot both hold, and what no item has "
+                "read yet")
     if kind == "followup":
         return "PURPOSE: the note below, raised on earlier work"
     task = str((item.get("task_ids") or [""])[0])
@@ -529,7 +545,9 @@ def item_text(case_dir, item: dict[str, Any], m, readers: str = "") -> str:
     except Exception:  # noqa: BLE001
         state = ""
     if state:
-        lines += ["", "THE INCIDENT MAP NOW:", state]
+        # The map states itself in the frame's words (IncidentMap.summary
+        # reads the case's frame); its header is named in them too.
+        lines += ["", f"THE {_words(case_dir)['map'].upper()} NOW:", state]
     if kind == "synthesis" and m is not None:
         try:
             open_rows = [f"- {v['task_id']} part {v['part_id']}: row {r['row_key']} open"
@@ -540,13 +558,22 @@ def item_text(case_dir, item: dict[str, Any], m, readers: str = "") -> str:
             lines += ["", "OPEN VIEW ROWS:", *open_rows[:60]]
         try:
             from core.execution_log import log
+            from core.work_order import is_point, open_points, point_line
             blockers = [str(i.get("why") or "") for i in log.work_items(statuses=("proposed",))
-                        if i.get("origin") == "blocker"]
+                        if i.get("origin") == "blocker" and not is_point(i)]
+            # A review point (what a review says is not established: a
+            # class on a host, a gap between claims, a statement no claim
+            # settles) takes no target: a later review closes it.
+            points = [point_line(p) for p in open_points(log, case_dir)]
         except Exception:  # noqa: BLE001
-            blockers = []
+            blockers, points = [], []
         if blockers:
             lines += ["", "GAPS A SYNTHESIS NAMED, WITH NO READ YET (give each a target or leave it):",
                       *[f"- {b}" for b in blockers[:30]]]
+        if points:
+            lines += ["", "REVIEW POINTS NOT ESTABLISHED (propose a read of the class a point names on its host, "
+                      "or a read that could show what a gap or a statement leaves open; the point itself takes no "
+                      "target):", *[f"- {p}" for p in points[:30]]]
     if host and kind != "synthesis":
         hl = _host_lines(case_dir, host)
         if hl:
@@ -615,5 +642,7 @@ def item_spec(case_dir, item: dict[str, Any], m, readers: str | None = None, men
         menu = []
     elif menu is None:
         menu = reader_names()
-    return ItemSpec(kind=kind, system=system_text(kind), user=item_text(case_dir, item, m, readers),
+    from core.indicators import frame_for
+    return ItemSpec(kind=kind, system=system_text(kind, frame_for(case_dir)),
+                    user=item_text(case_dir, item, m, readers),
                     core_tools=core_tools(kind), submit=submit_schema(kind), menu=list(menu))

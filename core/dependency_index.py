@@ -228,6 +228,61 @@ def coverage_corrected(node: dict[str, Any]) -> bool:
         node.get("coverage_corrected") or (node.get("invalidated_by") or {}).get("recounted"))
 
 
+def reviews_open(case_dir: str | os.PathLike) -> dict[str, list]:
+    """The claims and conclusions under review, as the report gate names
+    them. A pure read.
+
+    ``rows`` are those settled on their own, by id. Each carries ``id``,
+    ``kind``, ``statement`` and ``host`` (what a settling read is compared
+    with, and the host a re-record names), ``reason`` (the review's, else
+    the conclusion door's), what a
+    settling read reads: ``recounted`` (the images a recount corrected) and
+    ``changed`` (evidence changed or added), ``removed`` (evidence that is
+    gone), each sorted; and, for a conclusion whose basis was withdrawn or
+    replaced by other words than the ones it keeps, ``basis`` and
+    ``standing`` (core.conclusion_door.basis_moved): that one is recorded
+    again from its current basis and is never a follower.
+
+    ``followers`` are the ids marked through a base (``invalidated_via``)
+    that is still under review: they return with it
+    (core.claim_graph.revalidate) and are settled by settling the base. A
+    node whose bases all left review without it is a row; when a base was
+    replaced or withdrawn its reason says so.
+    """
+    from core.claim_graph import load_graph
+    from core.conclusion_door import basis_moved
+
+    nodes = load_graph(case_dir).get("nodes") or {}
+    under = {str(nid): n for nid, n in nodes.items()
+             if isinstance(n, dict) and n.get("kind") in ("claim", "conclusion")
+             and n.get("status") == "needs_review"}
+    rows: list[dict[str, Any]] = []
+    followers: list[str] = []
+    for nid in sorted(under):
+        node = under[nid]
+        moved, standing = basis_moved(node, nodes)
+        via = [str(v) for v in node.get("invalidated_via") or []]
+        if not moved and any(v in under for v in via):
+            followers.append(nid)
+            continue
+        by = node.get("invalidated_by") or {}
+        recounted = sorted({str(p) for p in by.get("recounted") or []})
+        changed = sorted({str(p) for k in ("changed", "added") for p in by.get(k) or []}
+                         - set(recounted))
+        gone = sorted(v for v in via
+                      if (nodes.get(v) or {}).get("status") in ("superseded", "withdrawn"))
+        reason = str(node.get("invalidation_reason") or node.get("review_reason") or "")
+        if gone and not moved:
+            reason = f"its basis {', '.join(gone)} was replaced or withdrawn"
+        rows.append({"id": nid, "kind": str(node.get("kind") or ""), "reason": reason,
+                     "statement": " ".join(str(node.get("statement") or "").split()),
+                     "host": str(node.get("host") or "").strip(),
+                     "recounted": recounted, "changed": changed,
+                     "removed": sorted({str(p) for p in by.get("removed") or []}),
+                     "basis": moved, "standing": standing})
+    return {"rows": rows, "followers": followers}
+
+
 def mark_needs_review(
     case_dir: str | os.PathLike,
     node_ids: list[str],

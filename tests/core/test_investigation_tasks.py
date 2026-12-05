@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -22,6 +23,7 @@ from core.investigation_tasks import (
     supersede_task,
 )
 from core.incremental import plane_a_scan, ensure_atlas_scaffold
+from tests import _weak_case as wc
 from tests._edition import DEVTOOLS_SHIPPED, NO_DEV_DATA
 
 
@@ -995,13 +997,13 @@ class TestTheBriefsMainQuestionIsTracked:
         assert _resolve_case_question(SimpleNamespace(question=None), case) == self.QUESTION
 
 
-def test_a_refused_part_refuses_the_whole_call_and_prints_the_saved_state(tmp_path: Path):
-    """Parts are one call, one state: a part refused refuses the whole
-    update, nothing is recorded, the refusal says per part what would have
-    held, and the parts it prints are the saved ones (never the parts
-    applied in memory before the refusal)."""
+def test_a_refused_part_refuses_only_itself_and_the_reply_prints_the_stored_state(tmp_path: Path):
+    """Each part of a call is judged on its own: a refused part is put
+    back, the parts that held are stored, the reply gives a verdict per
+    part, and the parts it prints are the stored ones. Sent again
+    unchanged the call sets nothing new; corrected, it settles the rest."""
     from core import request_parts as rp
-    from core.investigation_tasks import save_tasks, update_task
+    from core.investigation_tasks import save_tasks, tasks_path, update_task
 
     case = tmp_path / "case"
     case.mkdir()
@@ -1018,18 +1020,32 @@ def test_a_refused_part_refuses_the_whole_call_and_prints_the_saved_state(tmp_pa
     assert len(ids) == 3
     held = {"limitation": {"basis": "out_of_scope",
                            "reason": "the brief excludes the mail server, the only source for this part"}}
-    r = update_task(case, t["id"], parts={ids[0]: held, ids[1]: held,
-                                         ids[2]: {"limitation": {"basis": "guessed", "reason": "x" * 30}}})
+    sent = {ids[0]: held, ids[1]: held, ids[2]: {"limitation": {"basis": "guessed", "reason": "x" * 30}}}
+    r = update_task(case, t["id"], parts=sent)
     assert not r.get("success") and r.get("gate") == "task_part_limitation", r
-    assert r["verdicts"] == [f"{ids[0]} would hold", f"{ids[1]} would hold", f"{ids[2]} refused"]
-    assert "Nothing was recorded" in r["error"]
-    assert not any("not determined" in line for line in r["parts"])
-    after = {p["id"]: p for p in load_tasks(case)["tasks"][0]["parts"]}
-    assert all(after[i]["status"] == "open" and not after[i].get("limitation") for i in ids)
-    ok = update_task(case, t["id"], parts={ids[0]: held, ids[1]: held})
+    # Each outcome once, in the error: the verdict per part, the saved lines.
+    verdicts = [f"{ids[0]} saved", f"{ids[1]} saved", f"{ids[2]} refused (stays open)", "the task is 'partial'"]
+    saved = [f"{ids[0]} limited: out_of_scope", f"{ids[1]} limited: out_of_scope"]
+    assert r["error"].startswith("; ".join(verdicts) + "; saved by this call: " + ", ".join(saved) + ". ")
+    assert not {"verdicts", "saved", "refused"} & set(r)
+    assert f"{ids[2]}: limitation basis must be one of" in r["error"] and "Nothing was recorded" not in r["error"]
+    stored = load_tasks(case)["tasks"][0]
+    after = {p["id"]: p for p in stored["parts"]}
+    assert [after[i]["status"] for i in ids] == ["limited", "limited", "open"] and stored["status"] == "partial"
+    lines = dict(zip((p["id"] for p in stored["parts"]), rp.summary_lines(stored), strict=True))
+    assert sorted(r["parts"]) == sorted(lines.values())
+    assert r["parts"].index(lines[ids[2]]) < r["parts"].index(lines[ids[0]])      # the open part first
+    # The same call again: the two parts stand, nothing new, the file untouched.
+    before = tasks_path(case).read_bytes()
+    again = update_task(case, t["id"], parts=sent)
+    assert again["error"].startswith(f"{ids[0]} stands as stored; {ids[1]} stands as stored; {ids[2]} refused "
+                                     "(stays open); saved by this call: nothing new. ")
+    assert tasks_path(case).read_bytes() == before
+    # The whole call corrected: the stored parts are the same, the third joins them.
+    ok = update_task(case, t["id"], parts={**sent, ids[2]: held})
     assert ok.get("success"), ok
-    after = {p["id"]: p for p in load_tasks(case)["tasks"][0]["parts"]}
-    assert after[ids[0]]["status"] == "limited" and after[ids[1]]["status"] == "limited"
+    final = {p["id"]: p for p in load_tasks(case)["tasks"][0]["parts"]}
+    assert final[ids[0]] == after[ids[0]] and final[ids[1]] == after[ids[1]] and final[ids[2]]["status"] == "limited"
 
 
 def test_capitals_in_a_limitation_reason_are_sources_only_when_the_case_knows_them(tmp_path: Path):
@@ -1066,10 +1082,11 @@ def test_capitals_in_a_limitation_reason_are_sources_only_when_the_case_knows_th
     assert part["status"] == "limited" and part["limitation"]["basis"] == "examined"
 
 
-def test_a_refused_close_prints_the_saved_parts_and_records_nothing(tmp_path: Path):
-    """A close refused after the loop (open parts remain) is the same
-    refusal as one inside it: the parts printed are the saved ones, and
-    the open list is the one the call would have produced."""
+def test_a_refused_close_keeps_what_held_and_prints_the_stored_parts(tmp_path: Path):
+    """A close refused after the loop (open parts remain) keeps the part
+    the call settled: the status stored is the one the parts give, the
+    reply names what was saved, lists the open parts and prints the stored
+    ones."""
     from core import request_parts as rp
     from core.investigation_tasks import save_tasks, update_task
 
@@ -1087,11 +1104,57 @@ def test_a_refused_close_prints_the_saved_parts_and_records_nothing(tmp_path: Pa
     pid = next(p["id"] for p in std if not p.get("gate"))
     r = update_task(case, t["id"], status="blocked_missing_evidence", parts={pid: {"limitation": {
         "basis": "out_of_scope", "reason": "the brief excludes the mail server, the only source for this part"}}})
-    assert not r.get("success") and r.get("gate") == "task_parts_open" and "Nothing was recorded" in r["error"]
-    assert not any("not determined" in line for line in r["parts"])
-    assert f"{pid} would hold; the status 'blocked_missing_evidence' is refused" in r["error"]
-    assert "the refused one corrected" not in r["error"] and r["error"].count("Nothing was recorded") == 1
-    assert next(p for p in load_tasks(case)["tasks"][0]["parts"] if p["id"] == pid)["status"] == "open"
+    assert not r.get("success") and r.get("gate") == "task_parts_open" and "Nothing was recorded" not in r["error"]
+    assert r["error"].startswith(
+        f"{pid} saved; status 'blocked_missing_evidence' refused, the task is 'partial'; saved by this call: "
+        f"{pid} limited: out_of_scope. 'blocked_missing_evidence' needs every part answered or limited, and ")
+    stored = load_tasks(case)["tasks"][0]
+    n = sum(p["status"] == "open" and p.get("kind") != "umbrella" for p in stored["parts"])
+    assert n > 1 and f" {n} are open (the first {n} lines under parts; " in r["error"]
+    assert next(p for p in stored["parts"] if p["id"] == pid)["status"] == "limited" and stored["status"] == "partial"
+    assert sorted(r["parts"]) == sorted(rp.summary_lines(stored)) and sum("not determined" in line for line in r["parts"]) == 1
+    # The open parts first, then the part this call limited.
+    opened = sum(line.endswith(" open") for line in r["parts"])
+    assert all(line.endswith(" open") for line in r["parts"][:opened - 1]) and r["parts"][opened - 1].startswith(pid)
+
+
+
+def test_a_status_vetoed_before_the_parts_saves_nothing_and_says_so(tmp_path: Path):
+    """A status refused before the parts are read (no supporting belief, an
+    unrelated one) saves nothing of the call: its parts could give the very
+    status refused. The reply says so when the call carried parts or links,
+    because a refusal after the parts keeps what held."""
+    from core.claim_graph import add_claim
+    from core.investigation_tasks import tasks_path, update_task
+
+    root = tmp_path / "case"
+    (root / ".atlas").mkdir(parents=True)
+    (root / "CASE.md").write_text("**Case ID:** T\n\n## Investigation Requests\n- Was data exfiltrated?\n",
+                                  encoding="utf-8")
+    tid = reconcile_case_md(root, persist=True)["tasks"][0]["id"]
+    cid = add_claim(root, "A ransom note was dropped on CORP-SRV01 at 2031-02-04 10:00:00 UTC.",
+                    confidence="LIKELY", enforce_validation=False)["node_id"]
+    pid = load_tasks(root)["tasks"][0]["parts"][0]["id"]
+    before = tasks_path(root).read_bytes()
+    r = update_task(root, tid, status="answered", related_claim_ids=[cid], parts={pid: {"claim_ids": [cid]}})
+    assert not r["success"] and r["gate"] == "task_answer_unrelated"
+    assert r["error"].endswith("or keep the task open. Nothing of this call was saved, its parts included.")
+    r = update_task(root, tid, status="answered", related_claim_ids=[cid])
+    assert r["gate"] == "task_answer_unrelated" and r["error"].endswith("open. Nothing of this call was saved.")
+    # A current belief named for a part supports the close (the part gate
+    # judges it); an id that is no current belief does not.
+    r = update_task(root, tid, status="answered", parts={pid: {"claim_ids": ["C9999"]}})
+    assert r["gate"] == "task_answer_unsupported"
+    assert r["error"].endswith("an active belief. Nothing of this call was saved, its parts included.")
+    r = update_task(root, tid, status="answered")
+    assert r["gate"] == "task_answer_unsupported" and "Nothing of this call was saved" not in r["error"]
+    # A label that is no status is refused the same way, the statuses named.
+    r = update_task(root, tid, status="closed", parts={pid: {"claim_ids": [cid]}})
+    assert not r["success"] and "invalid status 'closed'; expected one of ['answered'," in r["error"]
+    assert r["error"].endswith("'reopened']. Nothing of this call was saved, its parts included.")
+    r = update_task(root, tid, status="closed")
+    assert r["error"].endswith("'reopened']")
+    assert tasks_path(root).read_bytes() == before
 
 
 def test_capitals_name_a_source_for_an_absence_and_a_present_file_is_not_absent(case, monkeypatch):
@@ -1144,3 +1207,618 @@ def test_an_artefact_written_in_capitals_is_still_the_source_the_cited_read_must
         "basis": "examined", "reason": "SYSTEM.EVTX was read with the 7045 filter and shows no service installs in the window.",
         "call_ids": [cid]}}})
     assert not r.get("success") and "does not name the source" in r["error"]
+
+
+class TestTheSoleQuestionFallback:
+    """A claim that speaks to no open question is linked by default only in
+    a case with one question, where every belief of the run is about it."""
+
+    NOTE = "A scheduled task on CORP-FS01 started the backup agent at 2031-03-02 02:00 UTC."
+
+    @staticmethod
+    def _case(tmp_path, *questions):
+        case = tmp_path / "case"
+        case.mkdir()
+        (case / "CASE.md").write_text(
+            "## Investigation Requests\n\n" + "".join(f"- {q}\n" for q in questions), encoding="utf-8")
+        return case, reconcile_case_md(case, persist=True)["added"]
+
+    def test_the_last_open_question_of_several_collects_nothing(self, tmp_path: Path):
+        from core.claim_graph import add_claim
+        from core.investigation_tasks import link_claim_to_tasks, update_task
+        case, (first, second) = self._case(tmp_path, "Which mailbox keyword did the intruder search for?",
+                                           "Which accounts were created on CORP-WS01?")
+        keyword = add_claim(case, "The intruder searched the mailboxes of CORP-EX01 for the keyword invoice.",
+                            confidence="LIKELY", host="CORP-EX01", enforce_validation=False)["node_id"]
+        assert update_task(case, first, status="answered", related_claim_ids=[keyword],
+                           parts={"p1": {"claim_ids": [keyword]}})["success"]
+        by_id = {t["id"]: t for t in load_tasks(case)["tasks"]}
+        assert by_id[first]["status"] == "answered" and by_id[second]["status"] == "open"
+        out = link_claim_to_tasks(case, "C0900", statement=self.NOTE, host="CORP-FS01")
+        assert out["linked"] == [] and out["skipped"]
+        after = {t["id"]: t for t in load_tasks(case)["tasks"]}
+        assert not after[second].get("related_claim_ids") and after[second]["status"] == "open"
+
+    def test_a_derived_revisit_does_not_make_a_second_question(self, tmp_path: Path):
+        from core.investigation_tasks import add_derived_task, link_claim_to_tasks
+        case, (only,) = self._case(tmp_path, "Which accounts were created on CORP-WS01?")
+        derived = add_derived_task(case, "Revisit the proxy log of CORP-GW01 for the upload window")["task"]["id"]
+        out = link_claim_to_tasks(case, "C0900", statement=self.NOTE, host="CORP-FS01")
+        assert out["linked"] == [only]
+        by_id = {t["id"]: t for t in load_tasks(case)["tasks"]}
+        assert by_id[only]["related_claim_ids"] == ["C0900"] and not by_id[derived].get("related_claim_ids")
+
+
+def test_a_finding_links_to_the_question_that_describes_its_event(tmp_path: Path):
+    """Record-time linking reads relatedness: among several open requests, a
+    finding about the event a question describes a thing by ("the RDP
+    session", "the exfiltrated archive") links to that question and to no
+    other. Only the Yes of a yes/no answer asks for more than the shared act."""
+    from core.investigation_tasks import link_claim_to_tasks
+
+    case = tmp_path / "case"
+    case.mkdir()
+    questions = ("Which IP did the RDP session come from?", "How large was the exfiltrated archive?",
+                 "What is the hash of the dropped binary?")
+    (case / "CASE.md").write_text(
+        "## Investigation Requests\n\n" + "".join(f"- {q}\n" for q in questions), encoding="utf-8")
+    reconcile_case_md(case, persist=True)
+    by_text = {t["text"]: t["id"] for t in load_tasks(case)["tasks"]}
+    assert set(by_text) == set(questions)
+    for cid, statement, host, question in (
+        ("C0001", "An RDP logon from 203.0.113.5 to CORP-DC01 succeeded at 2031-03-03 22:10 UTC.", "CORP-DC01", questions[0]),
+        ("C0002", "staging.7z (12 GB) was uploaded to 203.0.113.9 from CORP-FS01 at 2031-03-04 02:00 UTC.", "CORP-FS01",
+         questions[1]),
+        ("C0003", "u.exe was dropped to C:\\ProgramData on CORP-WS01.", "CORP-WS01", questions[2]),
+    ):
+        out = link_claim_to_tasks(case, cid, statement=statement, host=host, persist=False)
+        assert out["linked"] == [by_text[question]], question
+
+
+class TestWeakAnswersAreNamed:
+    """An answered request whose answer rests below the answer floor is
+    named to every reader of "what is left" with the belief, its tier and
+    the way out; nothing is stored, no close is refused and the binder is
+    untouched. Invented data only."""
+
+    CONTEXT: ClassVar = [
+        [(wc.WEAK, "SUSPECTED"), ("CORP-WS01 (10.0.0.5) ran the beacon svchost.exe from C:\\Users\\Public.", "CONFIRMED")],
+        [(wc.WEAK, "SUSPECTED"),
+         ("Process listing of CORP-WS01 at 10.0.0.5 shows the beacon process svchost.exe.", "CONFIRMED", True)],
+        [("The beacon on CORP-WS01 connected to 203.0.113.5.", "LIKELY"),
+         ("Firewall row: 10.0.0.5 -> 203.0.113.9:443 at 2031-03-04 10:12 from the beacon host.", "CONFIRMED", True)],
+    ]
+
+    @pytest.fixture
+    def weak_case(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ATLAS_FINDING_AUTO_EVALUATE", "0")
+        return wc.make_case(tmp_path)
+
+    @pytest.mark.parametrize("beliefs", CONTEXT)
+    @pytest.mark.parametrize("how", ["related", "parts"])
+    def test_the_first_named_belief_answers_whatever_the_tiers(self, weak_case, beliefs, how):
+        ids = [wc.belief(weak_case, b[0], b[1], obs=len(b) > 2) for b in beliefs]
+        r = (update_task(weak_case, wc.tid(weak_case), status="answered", related_claim_ids=ids) if how == "related"
+             else update_task(weak_case, wc.tid(weak_case), parts={"p1": {"claim_ids": ids}}))
+        p1 = r["task"]["parts"][0]
+        assert p1["claim_ids"] == [ids[0]] and p1["value"] == "203.0.113.5"
+        # a stronger belief about something else never hides the note
+        assert bool(wc.notes(weak_case)) is (beliefs[0][1] == "SUSPECTED")
+
+    @pytest.mark.parametrize("tier,listed", [("UNCONFIRMED", True), ("SUSPECTED", True), ("LIKELY", False),
+                                             ("CONFIRMED", False)])
+    def test_an_answer_below_the_floor_is_listed_with_its_belief_and_tier(self, weak_case, tier, listed):
+        from core.investigation_tasks import format_tasks_for_prompt
+        c = wc.close(weak_case, 0, "The beacon on CORP-WS01 connected to the IP address 203.0.113.5.", tier)
+        assert wc.notes(weak_case) == ([f"p1 203.0.113.5 by {c} ({tier})"] if listed else [])
+        assert (f"[p1 203.0.113.5 by {c} ({tier})]" in format_tasks_for_prompt(weak_case)) is listed
+
+    @pytest.mark.parametrize("how", ["related", "related+status", "parts", "supersede"])
+    def test_a_value_part_is_cleared_by_each_follow_up(self, weak_case, how):
+        from core import claim_graph as cg
+        w = wc.close(weak_case, 0, wc.WEAK, "SUSPECTED")
+        assert wc.notes(weak_case) == [f"p1 203.0.113.5 by {w} (SUSPECTED)"]
+        s = wc.belief(weak_case, wc.SAME, "CONFIRMED")
+        t = wc.tid(weak_case)
+        if how == "related":
+            assert update_task(weak_case, t, related_claim_ids=[w, s])["success"]
+        elif how == "related+status":
+            assert update_task(weak_case, t, status="answered", related_claim_ids=[s])["success"]
+        elif how == "parts":
+            assert update_task(weak_case, t, parts={"p1": {"claim_ids": [s]}})["success"]
+        else:
+            assert cg.supersede(weak_case, w, s)["success"]
+        assert wc.notes(weak_case) == []
+
+    def test_a_yes_no_part_stays_listed_until_it_is_bound_to_the_stronger_belief(self, tmp_path):
+        from core.investigation_tasks import weak_answer_block
+        asked = wc.make_case(tmp_path, ("Was data exfiltrated from CORP-WS01?", wc.Q_ACC))
+        w = wc.close(asked, 0, "Data may have been exfiltrated from CORP-WS01 to 203.0.113.5.", "SUSPECTED")
+        s = wc.belief(asked, "Data was exfiltrated from CORP-WS01 to 203.0.113.5 (2.1 GB over HTTPS).", "CONFIRMED")
+        # a second belief may say the opposite: a related-ids follow-up changes the links, not the part
+        assert update_task(asked, wc.tid(asked), status="answered", related_claim_ids=[s])["success"]
+        assert wc.notes(asked) == [f"p1 by {w} (SUSPECTED)"]
+        assert 'parts={"<part>": {"claim_ids": ["<new id>"]}}' in weak_answer_block(asked)
+        assert update_task(asked, wc.tid(asked), parts={"p1": {"claim_ids": [s]}})["success"]
+        assert wc.notes(asked) == []
+
+    @pytest.mark.parametrize("confirming", [wc.SAME, wc.BOTH, wc.PLAIN])
+    def test_every_exit_the_how_to_names_works_in_a_session_that_does_not_hold_the_weak_finding(self, weak_case,
+                                                                                               confirming):
+        """The weak finding is recorded in one trace; a later session (a run
+        after a finished run keeps the graph and the tasks, the trace is
+        new) records what the evidence shows and takes each named exit
+        through the tool functions. Each exit binds the part again: the
+        answer it prints stays, whether the new finding is worded as the
+        request (SAME), states a second address first (BOTH) or carries
+        none of the request's words (PLAIN). A record that names nothing
+        replaces nothing; one that names the weak finding in supersedes= is
+        checked, and the time the weak finding names and the record does
+        not keeps the name from being applied: said, and the weak finding
+        stands for the next exit."""
+        import tools.claim_tools as claim_tools
+        import tools.misc as misc
+        from core.investigation_tasks import WEAK_HOW, load_tasks
+        assert "claim.supersede(old_id=<id named>, new_id=<new id>)" in WEAK_HOW
+        assert 'misc.update_investigation_task(task_id, parts={"<part>": {"claim_ids": ["<new id>"]}})' in WEAK_HOW
+        assert "supersedes=<id named>" in WEAK_HOW
+        for exit_ in ("supersede", "parts", "supersedes="):
+            for f in (weak_case / ".atlas").glob("*"):
+                f.unlink()
+            reconcile_case_md(weak_case)
+            first = wc.trace(weak_case)
+            w = wc.record(first, weak_case, wc.WEAK_AT, "SUSPECTED")["claim_id"]
+            t = wc.tid(weak_case)
+            assert wc.run_tool(first, weak_case, misc.update_investigation_task, task_id=t, status="answered",
+                               related_claim_ids=[w], case_dir=str(weak_case))["success"]
+            assert wc.notes(weak_case) == [f"p1 203.0.113.5 by {w} (SUSPECTED)"]
+            later = wc.trace(weak_case, "CASE-A_trace_run2.json")
+            rec = wc.record(later, weak_case, confirming, "LIKELY", **({"supersedes": w} if exit_ == "supersedes=" else {}))
+            s = rec["claim_id"]
+            assert rec["success"] and "replaced_weak_answer" not in rec, rec
+            if exit_ == "supersedes=":
+                # the reason, then the exit that fits it, never the time to add
+                assert rec["supersedes_not_applied"] == (
+                    f"supersedes={w} not applied, {w} stands: {w} names 2031-03-04 10:14, which {s} does not; "
+                    f"replace {w} with claim.supersede(old_id={w}, new_id={s}) only when the evidence shows "
+                    f"2031-03-04 10:14 wrong or {s} states it too; record nothing the evidence does not show")
+            assert s != w and wc.notes(weak_case) == [f"p1 203.0.113.5 by {w} (SUSPECTED)"]    # recorded beside it: still listed
+            r = (wc.run_tool(later, weak_case, claim_tools.supersede, old_id=w, new_id=s, case_dir=str(weak_case))
+                 if exit_ != "parts" else
+                 wc.run_tool(later, weak_case, misc.update_investigation_task, task_id=t,
+                             parts={"p1": {"claim_ids": [s]}}, case_dir=str(weak_case)))
+            assert r["success"], r
+            assert wc.notes(weak_case) == []
+            task = load_tasks(weak_case)["tasks"][0]
+            p1 = task["parts"][0]
+            assert task["status"] == "answered"
+            assert (p1["status"], p1["claim_ids"], p1["value"]) == ("answered", [s], "203.0.113.5")
+
+    def _weakly_answered(self, weak_case):
+        import tools.misc as misc
+        log = wc.trace(weak_case)
+        w = wc.record(log, weak_case, wc.WEAK, "SUSPECTED")["claim_id"]
+        assert wc.run_tool(log, weak_case, misc.update_investigation_task, task_id=wc.tid(weak_case),
+                           status="answered", related_claim_ids=[w], case_dir=str(weak_case))["success"]
+        return log, w
+
+    def _p1(self, weak_case):
+        from core.investigation_tasks import load_tasks
+        p1 = load_tasks(weak_case)["tasks"][0]["parts"][0]
+        return p1["status"], p1["claim_ids"], p1["value"]
+
+    @pytest.mark.parametrize("order,bound,value,listed", [("new weak", "new", "198.51.100.7", False),
+                                                          ("weak new", "weak", "203.0.113.5", True)])
+    def test_the_weak_finding_named_beside_a_correction_does_not_confirm_itself(self, weak_case, order, bound,
+                                                                                value, listed):
+        """parts= names the weak finding again with a finding that states
+        another address: the weak one restates only what it set, so the
+        first named answers, as for an open part."""
+        import tools.misc as misc
+        log, w = self._weakly_answered(weak_case)
+        ids = {"weak": w, "new": wc.record(
+            log, weak_case, "The beacon on CORP-WS01 connected to 198.51.100.7 on TCP 443 at 2031-03-04 10:12.",
+            "LIKELY", row=wc.ROW.replace("203.0.113.5", "198.51.100.7"))["claim_id"]}
+        r = wc.run_tool(log, weak_case, misc.update_investigation_task, task_id=wc.tid(weak_case),
+                        parts={"p1": {"claim_ids": [ids[k] for k in order.split()]}}, case_dir=str(weak_case))
+        assert r["success"], r
+        assert self._p1(weak_case) == ("answered", [ids[bound]], value)
+        assert bool(wc.notes(weak_case)) is listed
+
+    @pytest.mark.parametrize("exit_", ["supersede", "parts"])
+    def test_the_confirming_finding_named_again_keeps_the_answer(self, weak_case, exit_):
+        """A part bound to a finding worded as the row reads (two addresses)
+        prints the kept value; naming that finding for the part again reads
+        it as that value, not as an open part would."""
+        import tools.claim_tools as claim_tools
+        import tools.misc as misc
+        log, w = self._weakly_answered(weak_case)
+        s = wc.record(log, weak_case, wc.BOTH, "LIKELY")["claim_id"]
+        again = dict(task_id=wc.tid(weak_case), parts={"p1": {"claim_ids": [s]}}, case_dir=str(weak_case))
+        if exit_ == "supersede":
+            assert wc.run_tool(log, weak_case, claim_tools.supersede, old_id=w, new_id=s,
+                               case_dir=str(weak_case))["success"]
+        else:
+            assert wc.run_tool(log, weak_case, misc.update_investigation_task, **again)["success"]
+        assert self._p1(weak_case) == ("answered", [s], "203.0.113.5")
+        assert wc.run_tool(log, weak_case, misc.update_investigation_task, **again)["success"]
+        assert self._p1(weak_case) == ("answered", [s], "203.0.113.5") and wc.notes(weak_case) == []
+
+    def test_a_record_that_restates_the_weak_finding_at_a_stronger_tier_needs_no_exit(self, weak_case):
+        """It folds into the weak claim (the same id comes back, at the new
+        tier): the how-to's exits are for a new id only."""
+        import tools.misc as misc
+        from core.investigation_tasks import WEAK_HOW
+        weak = "The beacon on CORP-WS01 may have connected to 203.0.113.5 at 2031-03-04 10:12."
+        first = wc.trace(weak_case)
+        w = wc.record(first, weak_case, weak, "SUSPECTED")["claim_id"]
+        assert wc.run_tool(first, weak_case, misc.update_investigation_task, task_id=wc.tid(weak_case),
+                           status="answered", related_claim_ids=[w], case_dir=str(weak_case))["success"]
+        assert wc.notes(weak_case) == [f"p1 203.0.113.5 by {w} (SUSPECTED)"]
+        later = wc.trace(weak_case, "CASE-A_trace_run2.json")
+        r = wc.record(later, weak_case, "The beacon on CORP-WS01 connected to 203.0.113.5 at 2031-03-04 10:12 "
+                      "(firewall row, TCP 443).", "LIKELY")
+        assert r["success"] and r["claim_id"] == w and wc.notes(weak_case) == []
+        assert "replaced_weak_answer" not in r      # nothing to replace: the same claim
+        assert "supersedes=<id named>, which replaces it" in WEAK_HOW
+        assert "a record made without the name replaces nothing" in WEAK_HOW
+
+    @pytest.mark.parametrize("session", ["same", "later"])
+    @pytest.mark.parametrize("confirming", [wc.SAME, wc.BOTH, wc.PLAIN])
+    def test_a_confirming_record_that_names_the_weak_finding_replaces_it(self, weak_case, confirming, session):
+        """The session that recorded the weak finding, or a later one (the
+        trace does not hold it), records what the row shows at LIKELY in any
+        of the three wordings and names the weak finding in supersedes=:
+        one call replaces it and says so; the part is answered by the new
+        claim with its value, no weak twin stands beside it, and the exit
+        the how-to names after a record without the name is no refusal to
+        retry."""
+        import tools.claim_tools as claim_tools
+        import tools.misc as misc
+        from core import claim_graph as cg
+        first = wc.trace(weak_case)
+        w = wc.record(first, weak_case, wc.WEAK, "SUSPECTED")["claim_id"]
+        t = wc.tid(weak_case)
+        assert wc.run_tool(first, weak_case, misc.update_investigation_task, task_id=t, status="answered",
+                           related_claim_ids=[w], case_dir=str(weak_case))["success"]
+        later = first if session == "same" else wc.trace(weak_case, "CASE-A_trace_run2.json")
+        r = wc.record(later, weak_case, confirming, "LIKELY", supersedes=w)
+        s = r["claim_id"]
+        assert r["success"] and s != w and r["confidence"] == "LIKELY"
+        assert r["replaced_weak_answer"] == (f"{w} (SUSPECTED) replaced by {s}, which states the answer "
+                                             f"{t} p1 203.0.113.5 at LIKELY; settled, no further call for it")
+        assert wc.notes(weak_case) == []
+        nodes = cg.load_graph(weak_case)["nodes"]
+        assert (nodes[w]["status"], nodes[w]["superseded_by"]) == ("superseded", s)
+        p1 = load_tasks(weak_case)["tasks"][0]["parts"][0]
+        assert (p1["status"], p1["claim_ids"], p1["value"]) == ("answered", [s], "203.0.113.5")
+        again = wc.run_tool(later, weak_case, claim_tools.supersede, old_id=w, new_id=s, case_dir=str(weak_case))
+        assert again["success"] and again["already"]
+        other = wc.record(later, weak_case, "The firewall allowed TCP 443 from CORP-WS01 to 203.0.113.5 at "
+                          "2031-03-04 10:12:07 (one row).", "LIKELY")["claim_id"]
+        assert not wc.run_tool(later, weak_case, claim_tools.supersede, old_id=w, new_id=other,
+                               case_dir=str(weak_case))["success"]     # superseded by another: still refused
+
+    def test_a_record_replaces_the_weak_finding_a_linked_belief_already_carries(self, weak_case):
+        """A linked belief at the floor that states the value clears the
+        note, but the part still rests on the weak claim beside it: a
+        record that names it and restates the value moves the part and
+        retires it."""
+        from core import claim_graph as cg
+        first = wc.trace(weak_case)
+        w = wc.record(first, weak_case, wc.WEAK, "SUSPECTED")["claim_id"]
+        t = wc.tid(weak_case)
+        assert update_task(weak_case, t, status="answered", related_claim_ids=[w])["success"]
+        s1 = wc.belief(weak_case, wc.SAME, "LIKELY")
+        assert update_task(weak_case, t, related_claim_ids=[w, s1])["success"]
+        assert wc.notes(weak_case) == [] and load_tasks(weak_case)["tasks"][0]["parts"][0]["claim_ids"] == [w]
+        r = wc.record(wc.trace(weak_case, "CASE-A_trace_run2.json"), weak_case, wc.BOTH, "LIKELY", supersedes=w)
+        s = r["claim_id"]
+        assert r["replaced_weak_answer"].startswith(f"{w} (SUSPECTED) replaced by {s}, ")
+        assert cg.load_graph(weak_case)["nodes"][w]["superseded_by"] == s
+        p1 = load_tasks(weak_case)["tasks"][0]["parts"][0]
+        assert (p1["status"], p1["claim_ids"], p1["value"]) == ("answered", [s], "203.0.113.5")
+
+    @pytest.mark.parametrize("why", ["below_floor", "other_host", "answers_more", "other_answer", "at_floor"])
+    def test_a_named_weak_finding_the_record_does_not_confirm_is_not_replaced(self, weak_case, why):
+        """The name is checked: a record below the floor, of another answer,
+        or of a weak claim that also answers a part the record does not
+        restate, is recorded and says why the name was not applied with the
+        exit that fits the reason (none below the floor; the withdrawal for
+        another answer; the part link, naming the answer that would change);
+        a record on another host is refused as any name on another host is;
+        and a claim no answer below the floor rests on (at_floor), of an
+        earlier run, is refused as before. The weak claim and every part
+        stay as they were."""
+        import tools.misc as misc
+        from core import claim_graph as cg
+        first = wc.trace(weak_case)
+        weak = ("The account jane.doe created the scheduled task Updater on CORP-WS01, and the beacon may have "
+                "connected to 203.0.113.5." if why == "answers_more" else wc.WEAK)
+        w = wc.record(first, weak_case, weak, "LIKELY" if why == "at_floor" else "SUSPECTED")["claim_id"]
+        for i in ((0, 1) if why == "answers_more" else (0,)):
+            assert wc.run_tool(first, weak_case, misc.update_investigation_task, task_id=wc.tid(weak_case, i),
+                               status="answered", related_claim_ids=[w], case_dir=str(weak_case))["success"]
+        before = load_tasks(weak_case)["tasks"]
+        later = wc.trace(weak_case, "CASE-A_trace_run2.json")
+        if why == "other_host":
+            r = wc.record(later, weak_case, "Firewall rows show CORP-WS02 (10.0.0.6) connected to 203.0.113.5 on "
+                          "TCP 443 at 2031-03-04 10:12.", "LIKELY", host="CORP-WS02", supersedes=w,
+                          row="2031-03-04 10:12:07 ALLOW TCP 10.0.0.6 203.0.113.5 443 CORP-WS02 beacon.exe")
+        elif why == "other_answer":
+            r = wc.record(later, weak_case, "The beacon on CORP-WS01 connected to 198.51.100.7 on TCP 443 at "
+                          "2031-03-04 10:12.", "LIKELY", supersedes=w,
+                          row="2031-03-04 10:12:07 ALLOW TCP 10.0.0.5 198.51.100.7 443 CORP-WS01 beacon.exe")
+        else:
+            r = wc.record(later, weak_case, wc.BOTH, "SUSPECTED" if why == "below_floor" else "LIKELY", supersedes=w)
+        if why in ("other_host", "at_floor"):
+            assert not r["success"] and r["gate"] == "supersedes_target", r
+        else:
+            s, t0, t1 = r["claim_id"], wc.tid(weak_case), wc.tid(weak_case, 1)
+            assert r["success"] and "replaced_weak_answer" not in r, r
+            assert r["supersedes_not_applied"] == f"supersedes={w} not applied, {w} stands: " + {
+                "below_floor": f"{s} is SUSPECTED, below LIKELY",
+                "other_answer": (f"{s} does not state the answer {t0} p1 203.0.113.5 as {w} does; when {s} shows "
+                                 f'that answer wrong, withdraw {w} with claim.supersede(old_id="{w}", reason="shown '
+                                 f'wrong by {s}: <what it shows>") (withdrawn; nothing it carried passes to {s})'),
+                "answers_more": (f"carried to {s}, the answer {t1} p1 jane.doe {w} gives would change; link {s} to "
+                                 f'the part it confirms with misc.update_investigation_task(task_id="{t0}", '
+                                 f'parts={{"p1": {{"claim_ids": ["{s}"]}}}})'),
+            }[why] + "; record nothing the evidence does not show", r
+        assert cg.load_graph(weak_case)["nodes"][w]["status"] not in ("superseded", "withdrawn")
+        assert [p["claim_ids"] for t in load_tasks(weak_case)["tasks"] for p in t["parts"]] == \
+            [p["claim_ids"] for t in before for p in t["parts"]]
+
+    @pytest.mark.parametrize("at", ["2031-03-04 10:14:07", "2031-03-04T10:14:07Z"])
+    def test_a_named_record_that_gives_the_weak_minute_to_the_second_replaces_it(self, weak_case, at):
+        """The weak finding names a minute; a later session's record that
+        cites the row gives that minute with the row's seconds (a space or a
+        T between date and clock) and names the weak finding. It names every
+        identifier the weak one names, so it replaces it and the note clears
+        (another minute is not applied: the exits test)."""
+        import tools.misc as misc
+        first = wc.trace(weak_case)
+        w = wc.record(first, weak_case, wc.WEAK_AT, "SUSPECTED")["claim_id"]
+        assert wc.run_tool(first, weak_case, misc.update_investigation_task, task_id=wc.tid(weak_case),
+                           status="answered", related_claim_ids=[w], case_dir=str(weak_case))["success"]
+        later = wc.trace(weak_case, "CASE-A_trace_run2.json")
+        r = wc.record(later, weak_case, f"The beacon on CORP-WS01 connected to 203.0.113.5 on TCP 443 at {at} "
+                      "(firewall row).", "LIKELY", supersedes=w,
+                      row="2031-03-04 10:14:07 ALLOW TCP 10.0.0.5 203.0.113.5 443 CORP-WS01 beacon.exe")
+        s = r["claim_id"]
+        assert r["success"] and "supersedes_not_applied" not in r, r
+        assert r["replaced_weak_answer"].startswith(f"{w} (SUSPECTED) replaced by {s}, "), r
+        assert wc.notes(weak_case) == []
+        assert self._p1(weak_case) == ("answered", [s], "203.0.113.5")
+
+    @pytest.mark.parametrize("text,refutes", [
+        ("CORP-WS01 connected to 203.0.113.5 at 2031-03-04 10:12, a content delivery network address; "
+         "the session is routine update traffic and benign.", True),
+        ("203.0.113.5 is a software vendor's update server; the sessions from CORP-WS01 are benign.", True),
+        ("jane.doe on CORP-WS01 received a phishing mail whose link points to 203.0.113.5.", False),
+        ("CORP-WS01 resolved update.example.com to 203.0.113.5 at 2031-03-04 10:11.", False),
+        ("chrome.exe on CORP-WS01 connected to 203.0.113.5 on TCP 443 at 2031-03-04 10:12.", False),
+        ("203.0.113.5 appears in the proxy log as a destination at 2031-03-04 10:12.", False),
+        (wc.BOTH, False),
+    ])
+    def test_a_record_that_names_nothing_replaces_nothing(self, weak_case, text, refutes):
+        """Whether a record confirms the weak answer is the model's to say,
+        by the name: a record at LIKELY that states the address and names
+        nothing (a refutation, another finding about the address, a record
+        with no host, a confirmation recorded without the name, in a run or
+        in a chat alike) leaves the weak claim standing with its rows and
+        its part, the same-object note names it with its exits, and a
+        refutation withdraws it with the how-to's exit, nothing it carried
+        passing to the refuter."""
+        import tools.claim_tools as claim_tools
+        import tools.misc as misc
+        from core import claim_graph as cg
+        first = wc.trace(weak_case)
+        w = wc.record(first, weak_case, wc.WEAK, "SUSPECTED")["claim_id"]
+        g = cg.load_graph(weak_case)
+        g["nodes"][w]["indicators"] = [{"type": "ip", "value": "203.0.113.5", "side": "attacker"}]
+        cg.save_graph(weak_case, g)
+        t = wc.tid(weak_case)
+        assert wc.run_tool(first, weak_case, misc.update_investigation_task, task_id=t, status="answered",
+                           related_claim_ids=[w], case_dir=str(weak_case))["success"]
+        later = wc.trace(weak_case, "CASE-A_trace_run2.json")
+        r = wc.record(later, weak_case, text, "LIKELY", **({"host": ""} if "proxy log" in text else {}))
+        s = r["claim_id"]
+        assert r["success"] and s != w and "replaced_weak_answer" not in r, r
+        nodes = cg.load_graph(weak_case)["nodes"]
+        assert nodes[w]["status"] not in ("superseded", "withdrawn") and nodes[w]["indicators"][0]["side"] == "attacker"
+        assert not any(i.get("carried_from") for i in nodes[s].get("indicators") or [])
+        assert load_tasks(weak_case)["tasks"][0]["parts"][0]["claim_ids"] == [w]
+        if not refutes:
+            return
+        assert w in str(r.get("same_object") or ""), r
+        wd = wc.run_tool(later, weak_case, claim_tools.supersede, old_id=w, case_dir=str(weak_case),
+                         reason=f"shown wrong by {s}: the sessions are update traffic, not the beacon")
+        assert wd["success"] and wd.get("withdrawn"), wd
+        nodes = cg.load_graph(weak_case)["nodes"]
+        assert nodes[w]["status"] == "withdrawn"
+        assert not any(i.get("side") == "attacker" for i in nodes[s].get("indicators") or [])
+
+    @pytest.mark.parametrize("by_record", ["", "basis", "conclusion"])
+    def test_a_bounded_conclusion_names_the_basis_to_replace_and_replacing_it_clears_the_note(self, weak_case,
+                                                                                              by_record):
+        """The confirming record that names the basis in supersedes=
+        replaces it (by_record), and so does one that names the conclusion
+        the note lists (read as the basis that sets its tier); recorded
+        without the name, the model's supersede of the basis does. The
+        conclusion itself is never replaced."""
+        import tools.claim_tools as claim_tools
+        import tools.misc as misc
+        from core import claim_graph as cg
+        from core.investigation_tasks import WEAK_HOW, weak_answer_block
+        first = wc.trace(weak_case)
+        ran = wc.record(first, weak_case, "beacon.exe ran on CORP-WS01 at 2031-03-04 10:10.", "LIKELY",
+                        row="2031-03-04 10:10:41 CORP-WS01 Process Create beacon.exe C:\\Users\\Public\\beacon.exe")
+        basis = wc.record(first, weak_case, "CORP-WS01 may have connected to 203.0.113.5"
+                          + ("." if by_record else " at 2031-03-04 10:14."), "SUSPECTED")["claim_id"]
+        n = wc.run_tool(first, weak_case, claim_tools.promote_conclusion, case_dir=str(weak_case),
+                        basis_ids=f"{ran['claim_id']},{basis}", confidence="CONFIRMED",
+                        statement="beacon.exe ran on CORP-WS01 at 2031-03-04 10:10 and CORP-WS01 connected to 203.0.113.5")
+        assert n["success"] and n["confidence"] == "SUSPECTED", n
+        t = wc.tid(weak_case)
+        assert wc.run_tool(first, weak_case, misc.update_investigation_task, task_id=t, status="answered",
+                           related_claim_ids=[n["node_id"]], case_dir=str(weak_case))["success"]
+        note = f"p1 203.0.113.5 by {n['node_id']} (SUSPECTED, set by its basis {basis})"
+        assert wc.notes(weak_case) == [note]
+        assert f"[{note}]" in weak_answer_block(weak_case)
+        assert "where a basis is named, that basis is the id to replace, never the conclusion" in WEAK_HOW
+        # a later session: the conclusion itself is not replaced (the door), its basis is
+        later = wc.trace(weak_case, "CASE-A_trace_run2.json")
+        name = {"basis": basis, "conclusion": n["node_id"]}.get(by_record, "")
+        rec = wc.record(later, weak_case, "The firewall allowed TCP 443 from CORP-WS01 to 203.0.113.5 at "
+                        "2031-03-04 10:12.", "LIKELY", **({"supersedes": name} if name else {}))
+        s = rec["claim_id"]
+        assert rec["success"] and s != basis and ("replaced_weak_answer" in rec) is bool(by_record), rec
+        refused = wc.run_tool(later, weak_case, claim_tools.supersede, old_id=n["node_id"], new_id=s,
+                              case_dir=str(weak_case))
+        assert not refused["success"] and refused["gate"] == "conclusion_door"
+        if by_record:
+            assert rec["replaced_weak_answer"].startswith(f"{basis} (SUSPECTED) replaced by {s}, ")
+            assert rec["replaced_weak_answer"].endswith("settled, no further call for it")
+            assert wc.notes(weak_case) == []
+        else:
+            assert wc.notes(weak_case) == [note]
+        assert wc.run_tool(later, weak_case, claim_tools.supersede, old_id=basis, new_id=s,
+                           case_dir=str(weak_case))["success"]
+        assert cg.load_graph(weak_case)["nodes"][n["node_id"]]["confidence"] == "LIKELY"
+        assert wc.notes(weak_case) == []
+
+    REFUTER = "chrome.exe on CORP-WS01 connected to 203.0.113.5 on TCP 443 at 2031-03-04 10:12."
+
+    def _weak_attacker(self, weak_case):
+        """The weak finding answers the address request and holds the
+        address as the attacker's: rows a replacement would hand over."""
+        import tools.misc as misc
+        from core import claim_graph as cg
+        first = wc.trace(weak_case)
+        wr = wc.record(first, weak_case, wc.WEAK, "SUSPECTED")
+        g = cg.load_graph(weak_case)
+        g["nodes"][wr["claim_id"]]["indicators"] = [{"type": "ip", "value": "203.0.113.5", "side": "attacker"}]
+        cg.save_graph(weak_case, g)
+        assert wc.run_tool(first, weak_case, misc.update_investigation_task, task_id=wc.tid(weak_case),
+                           status="answered", related_claim_ids=[wr["claim_id"]], case_dir=str(weak_case))["success"]
+        return first, wr["claim_id"], wr["_atlas_call_id"]
+
+    def _refuted(self, weak_case, w, s):
+        from core import claim_graph as cg
+        nodes = cg.load_graph(weak_case)["nodes"]
+        p1 = load_tasks(weak_case)["tasks"][0]["parts"][0]
+        assert nodes[w]["status"] == "withdrawn" and nodes[w]["withdraw_reason"].startswith(f"shown wrong by {s}: ")
+        assert not any(i.get("side") == "attacker" or i.get("carried_from") for i in nodes[s].get("indicators") or [])
+        assert p1["status"] != "answered" and s not in (p1.get("claim_ids") or []), p1
+        assert wc.notes(weak_case) == []
+
+    @pytest.mark.parametrize("form", [True, False])
+    def test_a_supersede_whose_reason_names_new_id_as_the_refuter_withdraws(self, weak_case, form):
+        """claim.supersede with new_id and a reason in the withdrawal's own
+        form naming new_id ("shown wrong by C0003: ...") withdraws: nothing
+        passes to the refuter. A reason worded otherwise keeps new_id's
+        meaning, a revision that takes the rows."""
+        import tools.claim_tools as claim_tools
+        from core import claim_graph as cg
+        _first, w, _call = self._weak_attacker(weak_case)
+        later = wc.trace(weak_case, "CASE-A_trace_run2.json")
+        s = wc.record(later, weak_case, self.REFUTER, "LIKELY")["claim_id"]
+        reason = (f"shown wrong by {s}: the session is chrome.exe's, not the beacon's" if form
+                  else f"the session is chrome.exe's, as {s} shows")
+        wd = wc.run_tool(later, weak_case, claim_tools.supersede, old_id=w, new_id=s, reason=reason,
+                         case_dir=str(weak_case))
+        assert wd["success"], wd
+        if form:
+            assert wd.get("withdrawn") and wd["new_id_dropped"].startswith(f"{w} withdrawn, not handed to {s}")
+            self._refuted(weak_case, w, s)
+        else:
+            nodes = cg.load_graph(weak_case)["nodes"]
+            assert "new_id_dropped" not in wd and nodes[w]["superseded_by"] == s
+            assert any(i.get("carried_from") == w for i in nodes[s].get("indicators") or [])
+
+    def test_an_empty_claim_list_for_an_answered_part_names_how_the_part_leaves_its_belief(self, weak_case):
+        """parts={"p1": {"claim_ids": []}} unbinds nothing (the belief would
+        stand with its rows): the call goes through, p1 keeps its belief,
+        and a note names the withdrawal and the limitation."""
+        import tools.misc as misc
+        first, w, _call = self._weak_attacker(weak_case)
+        r = wc.run_tool(first, weak_case, misc.update_investigation_task, task_id=wc.tid(weak_case),
+                        status="partial", parts={"p1": {"claim_ids": []}}, related_claim_ids=[],
+                        case_dir=str(weak_case))
+        assert r["success"] and r["task"]["parts"][0]["claim_ids"] == [w], r
+        note = next(n for n in r["notes"] if n.startswith("p1 stays answered"))
+        assert note == (f"p1 stays answered by {w}: an empty claim_ids unbinds nothing. When the evidence shows "
+                        f'{w} wrong, withdraw it with claim.supersede(old_id="{w}", reason="shown wrong by <the '
+                        'record or call that shows it>: <what it shows>") (withdrawn; nothing it carried passes '
+                        'to <the record or call that shows it>); when nothing settles it, limit the part: '
+                        '{"limitation": {"basis": ..., "reason": ...}}')
+
+    def test_a_host_wide_request_gets_a_note_of_three_parts_and_a_count(self, weak_case):
+        from core.investigation_tasks import save_tasks
+        from core.request_parts import settle_umbrella
+        w = wc.belief(weak_case, "CORP-WS01 may be affected.", "SUSPECTED")
+        store = load_tasks(weak_case)
+        t = store["tasks"][0]
+        t["parts"] = [{"id": "p1", "text": "What happened", "type": "narrative", "kind": "umbrella", "status": "open",
+                       "claim_ids": [], "value": "", "limitation": {}}] + [
+            {"id": f"s{i}", "text": "affected", "type": "yes_no", "kind": "standard", "host": f"CORP-WS{i:02d}",
+             "status": "answered", "claim_ids": [w], "value": "", "limitation": {}} for i in range(1, 31)]
+        t["related_claim_ids"] = [w]
+        settle_umbrella(t)
+        save_tasks(weak_case, store)
+        assert wc.notes(weak_case) == [
+            f"s1 by {w} (SUSPECTED), s2 by {w} (SUSPECTED), s3 by {w} (SUSPECTED) and 27 more parts"]
+
+    def test_the_task_block_lists_a_weak_request_under_the_header_and_the_one_how_to(self, weak_case):
+        from core.investigation_tasks import WEAK_HEADER, WEAK_HOW, format_tasks_for_prompt, weak_answer_block
+        account = wc.close(weak_case, 1, wc.ACCOUNT, "CONFIRMED")
+        assert account and format_tasks_for_prompt(weak_case).startswith(
+            "# Investigation Tasks\n\n- [open] **task-0001**: " + wc.Q_IP + "\n  open parts: ")
+        w = wc.close(weak_case, 0, wc.WEAK, "SUSPECTED")
+        block = format_tasks_for_prompt(weak_case)
+        assert block == ("# Investigation Tasks\n\n" + f"{WEAK_HEADER} ({WEAK_HOW}):\n"
+                         f"- [answered] **task-0001**: {wc.Q_IP} [p1 203.0.113.5 by {w} (SUSPECTED)]\n")
+        assert "All inbox requests answered" not in block
+        # the objective carries the same header and how-to, and the same note
+        assert weak_answer_block(weak_case) == (
+            f"\n{WEAK_HEADER} ({WEAK_HOW}):\n- task-0001: {wc.Q_IP} [p1 203.0.113.5 by {w} (SUSPECTED)]")
+
+    def test_a_chat_lists_the_weak_request_without_the_how_to(self, weak_case):
+        from agent.prompts import build_system_prompt
+        from core.investigation_tasks import WEAK_HEADER, WEAK_HOW, WEAK_WHY, format_tasks_for_prompt
+        w = wc.close(weak_case, 0, wc.WEAK, "SUSPECTED")
+        line = f"- [answered] **task-0001**: {wc.Q_IP} [p1 203.0.113.5 by {w} (SUSPECTED)]"
+        assert WEAK_HOW.startswith(WEAK_WHY + ": ") and "claim.supersede" not in WEAK_WHY
+        assert f"{WEAK_HEADER} ({WEAK_WHY}):\n{line}\n" in format_tasks_for_prompt(weak_case, how=False)
+        run, chat = build_system_prompt(weak_case), build_system_prompt(weak_case, chat=True)
+        assert f"{WEAK_HEADER} ({WEAK_HOW}):\n{line}" in run
+        assert f"{WEAK_HEADER} ({WEAK_WHY}):\n{line}" in chat and "claim.supersede(old_id=<id named>" not in chat
+
+    def test_a_note_that_cannot_be_read_costs_neither_the_task_block_nor_the_objective(self, weak_case, monkeypatch):
+        from types import SimpleNamespace
+        from agent import cli
+        from core import investigation_tasks as it
+        wc.close(weak_case, 0, wc.WEAK, "SUSPECTED")
+        with_note = it.format_tasks_for_prompt(weak_case)
+
+        def broken(*_a, **_k):
+            raise RuntimeError("the graph could not be read")
+        monkeypatch.setattr(it, "weakly_answered", broken)
+        block = it.format_tasks_for_prompt(weak_case)
+        assert block.startswith("# Investigation Tasks\n\n- [open] **task-0002**: " + wc.Q_ACC)
+        assert it.WEAK_HEADER not in block and it.WEAK_HEADER in with_note
+        assert it.weak_answer_block(weak_case) == ""
+        assert cli._resolve_case_question(SimpleNamespace(question=None), weak_case) == wc.Q_ACC
+
+    def test_nothing_weak_leaves_every_text_as_it_was(self, weak_case):
+        from core.investigation_tasks import format_tasks_for_prompt, weak_answer_block, weakly_answered
+        assert weak_answer_block(weak_case) == "" and weakly_answered(weak_case) == []
+        wc.close(weak_case, 0, "The beacon on CORP-WS01 connected to 203.0.113.5.", "LIKELY")
+        assert format_tasks_for_prompt(weak_case) == (
+            "# Investigation Tasks\n\n- [open] **task-0002**: " + wc.Q_ACC
+            + "\n  open parts: p1 Which account created the scheduled task (account)\n")
+        wc.close(weak_case, 1, wc.ACCOUNT, "CONFIRMED")
+        assert weak_answer_block(weak_case) == ""
+        assert format_tasks_for_prompt(weak_case) == (
+            "# Investigation Tasks\n\nAll inbox requests answered (2). Append new requests to CASE.md to continue.\n")

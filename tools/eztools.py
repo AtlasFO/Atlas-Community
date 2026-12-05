@@ -4,13 +4,13 @@ import os
 import re
 from pathlib import Path
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core import (run_dotnet, run, output_safe, DEFAULT_TIMEOUT, VOL_TIMEOUT,
                   PLASO_TIMEOUT, scale_timeout)
 from core.paths import assert_output_safe
 from core.state_files import EVTX_PARSE_MEMO as _EVTX_MEMO_NAME
 
-mcp = FastMCP("eztools")
+mcp = ToolServer("eztools")
 
 EZ = os.environ.get("ATLAS_EZ_TOOLS", "/opt/zimmermantools")
 _LOCAL_EZ = Path.home() / ".local" / "share" / "zimmermantools"
@@ -67,8 +67,12 @@ def _ez(dll: str, args: list[str], output_dir: Optional[str] = None, timeout: in
     # provisions the full set.)
     if not os.path.isfile(resolved):
         name = Path(resolved).name
+        from tools.tool_capabilities import CANNOT_RUN
         return {
             "success": False,
+            # The host's fact, not the input's: the run learns the mark from
+            # the class (tools.tool_capabilities.cannot_run_tools).
+            "failure_class": CANNOT_RUN,
             "error": f"{name} is not installed at {resolved}",
             "hint": f"EZ Tools tool {Path(name).stem} is missing on this host. "
                     "Run install.sh (it provisions the full EZ Tools set into "
@@ -154,38 +158,97 @@ _INTEROP_MARKER = "SQLite.Interop.dll"
 _SQLITE_ALT_HINT = (
     "This tool cannot run on Linux — it needs the Windows-only "
     "SQLite.Interop.dll that no EZ Tools build ships, so upgrading will not "
-    "help. Linux-native alternatives: plaso.plaso_create_targeted with parser "
+    "help. Read the database itself: table.table_schema on this file lists "
+    "its tables and columns, then table.table_query with sheet=<table>. For a "
+    "timeline of it: plaso.plaso_create_targeted with parser "
     "'sqlite/windows_timeline' (ActivitiesCache.db) or 'sqlite/chrome_27_history' "
     "/ 'sqlite/firefox_history' (browser history), or misc.hindsight_chrome for "
     "a full Chromium profile."
 )
 
 
+# A reader's own word that it cannot run on this host. Each is a whole line
+# in the program's or the runtime's own form, matched from the line's start
+# and never as a phrase inside a line (these parsers print strings of the
+# evidence beside their own lines), and consulted only for a run that left
+# no proof of a read (_host_fault's callers):
+#   * the family's platform refusal ("Non-Windows platforms not supported due
+#     to the need to load ... Windows libraries! Exiting...");
+#   * the .NET runtime's native load failure, as it escapes a program
+#     ("Unhandled exception. System.DllNotFoundException: Unable to load
+#     shared library '<lib>' ...", also as the inner exception "--->" names)
+#     and as a program that catches it prints it ("Error processing
+#     database: Unable to load shared library '<lib>' ...").
+# PECmd prints the platform line for compressed prefetch only and its wrapper
+# takes the line first (the libscca fallback), so for PECmd it is a fact of
+# the input and never reaches here.
+_PLATFORM_MSG = "Non-Windows platforms not supported"
+_PLATFORM_LINE = re.compile(r"^" + re.escape(_PLATFORM_MSG) + r"\b.*", re.MULTILINE)
+_LOAD_LINE = re.compile(
+    r"^(?:(?:Unhandled exception[.:][ \t]*|[ \t]*-+>[ \t]*)?System\.DllNotFoundException|Error processing database):"
+    r" Unable to load shared library '(?P<lib>[^']+)'", re.MULTILINE)
+
+
+def _host_fault(result: dict) -> tuple[str, str]:
+    """(the fact, the library) when the run's own output says the program
+    cannot run on this host (_PLATFORM_LINE, _LOAD_LINE); ("", "") when it
+    does not. The caller asks only after it found no proof of a read."""
+    for text in (str(result.get("stdout") or ""), str(result.get("stderr") or "")):
+        m = _LOAD_LINE.search(text)
+        if m:
+            return f"it could not load its native library {m.group('lib')}", m.group("lib")
+        m = _PLATFORM_LINE.search(text)
+        if m:
+            return f"it refuses this platform ({m.group(0).strip()[:160]})", ""
+    return "", ""
+
+
+def _cannot_run(result: dict, tool: str, fact: str, library: str = "", input_path: str = "") -> dict:
+    """The host-fault verdict of an EZ parser
+    (tools.tool_capabilities.cannot_run_result), with what reads the input
+    here as the hint: the SQLite routes for the SQLite interop, else the
+    readers that run here and declare the input's name or a name this
+    tool declares (a folder input names no file)."""
+    from tools.tool_capabilities import cannot_run_result, input_name_declarations, readers_by_input_name, runnable
+    own = f"ez.{tool.lower()}"
+    again = f"Do not call {own} again in this run: it fails the same way on every input."
+    if library == _INTEROP_MARKER:
+        return cannot_run_result(result, tool, fact, f"{_SQLITE_ALT_HINT} {again}")
+    try:
+        decl = input_name_declarations()
+        names = [input_path, *(p for r, pats in decl if r.startswith(own) for p in pats)]
+        others = runnable(list(dict.fromkeys(r for n in names if n for r in readers_by_input_name(n, decl)
+                                             if not r.startswith(own))))
+    except Exception:  # noqa: BLE001 - no registry: the verdict stands without a route
+        others = []
+    return cannot_run_result(
+        result, tool, fact,
+        (f"Read this input with {', '.join(others[:4])}. " if others else
+         "No other reader that declares this input by name runs on this host. ") + again)
+
+
 def _guard_output(result: dict, output_dir: str, before: dict, tool: str,
-                  suffix: str = "", hint: str = "") -> dict:
+                  suffix: str = "", hint: str = "", input_path: str = "") -> dict:
     """Downgrade an exit-0 run that produced no artifact to success=False.
 
     Every tool here exits 0 on unrecognized flags, unreadable input and native
     library failures alike, printing a success banner either way. Without this,
-    an analyst reads "success" and an empty result as "the evidence is clean"."""
+    an analyst reads "success" and an empty result as "the evidence is clean".
+    A run that wrote nothing and whose own output says the program cannot
+    run on this host (_host_fault) gets that verdict, whatever its exit
+    status; ``input_path`` names what its hint routes."""
+    made = _produced(before, _snapshot(output_dir, suffix))
+    fact, library = ("", "") if made else _host_fault(result)
+    if fact:
+        return _cannot_run(result, tool, fact, library, input_path)
     if not result.get("success"):
         return result
-    made = _produced(before, _snapshot(output_dir, suffix))
     if made:
         result["output_paths"] = made
         return result
 
     stdout = result.get("stdout") or ""
-    stderr = result.get("stderr") or ""
     result["success"] = False
-    # WxTCmd catches the load failure and prints it on stdout; SQLECmd lets it
-    # escape as an unhandled exception on stderr. Check both.
-    if _INTEROP_MARKER in stdout or _INTEROP_MARKER in stderr:
-        result["error"] = (
-            f"{tool} exited 0 but wrote no output: it could not load its native "
-            f"{_INTEROP_MARKER}, so no database was ever read.")
-        result["hint"] = _SQLITE_ALT_HINT
-        return result
     result["error"] = (
         f"{tool} exited 0 but wrote no output file — it did not parse the "
         f"input. stdout: {stdout.strip()[:300]}")
@@ -318,8 +381,17 @@ def _guard_parsed_output(result: dict, output_dir: str, before: dict, tool: str,
       * no candidate `artifact` existed at input_path    -> success + note
       * its own summary was truncated away               -> success + note
     Only a run where candidates were present, nothing was read and nothing was
-    written is the silent-empty-result bug, and only that is downgraded."""
+    written is the silent-empty-result bug, and only that is downgraded.
+    A run with no row and no file read whose own output says the program
+    cannot run on this host (_host_fault) gets that verdict, whatever its
+    exit status; a run where the tool's own report calls every candidate
+    empty (EZ_EMPTY_LINE) read them: a true negative."""
     if not result.get("success"):
+        if not _has_data_rows(_produced(before, _snapshot(output_dir, ".csv"))) \
+                and not _processed_count(str(result.get("stdout") or "")):
+            fact, library = _host_fault(result)
+            if fact:
+                return _cannot_run(result, tool, fact, library, input_path)
         return result
 
     # Only CSVs count. Snapshotting everything credited Atlas's own trace.json /
@@ -354,6 +426,12 @@ def _guard_parsed_output(result: dict, output_dir: str, before: dict, tool: str,
             "records in scope — a true negative, not a failure.")
         return result
 
+    # No row and no file read: the program's own word that it cannot run on
+    # this host is asked before anything about the input.
+    fact, library = _host_fault(result)
+    if fact:
+        return _cannot_run(result, tool, fact, library, input_path)
+
     candidates = _count_candidates(input_path, match)
 
     if candidates == 0:
@@ -375,6 +453,18 @@ def _guard_parsed_output(result: dict, output_dir: str, before: dict, tool: str,
             f"No {artifact}s found under {input_path}, so {tool} had nothing to "
             f"parse — a true negative, not a failure. Confirm this is the right "
             f"path before reading it as 'no {artifact} evidence'.")
+        return result
+
+    # The tool's own report that it opened a candidate and found no entries
+    # in it (EZ_EMPTY_LINE) is a read of that file: when it names every
+    # candidate, the run is a true negative, not a silent failure. One
+    # candidate the report does not call empty keeps the failure.
+    empties = [p for p in folder_processed(_report_text(result), input_path, EZ_EMPTY_LINE)
+               if match(os.path.basename(p))]
+    if len(empties) >= candidates:
+        result["note"] = (
+            f"{tool} read {len(empties)} {artifact}(s) and reports each empty (no entries): "
+            "a true negative, not a failure.")
         return result
 
     # The summary that would settle it was cut off. Saying "parsed nothing" here
@@ -467,86 +557,59 @@ def evtx_processed(stdout: str) -> list[dict]:
     return out
 
 
-def _stamp_evtx_processed(result: dict, output_dir: str, output_file: str, ids: Optional[str],
-                          window: Optional[tuple]) -> None:
-    """Stamp what the parse processed on its own trace entry, from the
-    tool's own report: ``processed`` = {output (case-relative CSV), filter
-    (the event ids and window it was run with, "" when none), files
-    [{path, rows}]}; and join the CSV's rows to the index entries they came
-    from (core.contents_index.register_exports). What the tool did not
-    report as processed is not stamped: no credit without it. Best-effort."""
+def _report_text(result: dict) -> str:
+    """A run's whole report: the spill file when stdout was cut (run() keeps
+    the first MAX_TOOL_OUTPUT_LINES lines), else stdout."""
+    spill = str(result.get("stdout_file") or "")
     try:
-        cid = result.get("_atlas_call_id")
-        if not cid or not result.get("success"):
-            return
-        spill = str(result.get("stdout_file") or "")
-        text = open(spill, encoding="utf-8", errors="replace").read() if spill and os.path.isfile(spill) \
-            else str(result.get("stdout") or "")
-        files = evtx_processed(text)
-        if not files:
-            return
-        from core.execution_log import log
-        from core.contents_index import _rel, register_exports
-        case = log.case_dir()
-        if not case:
-            return
-        csv = os.path.join(output_dir, output_file)
-        filt = " and ".join(x for x in (f"event ids {ids}" if ids else "",
-                                        f"window {window[0] or '...'} to {window[1] or '...'}" if window else "")
-                            if x)
-        root = Path(case)
-        log.annotate_tool_call(int(cid), processed={
-            "output": _rel(root, csv) if os.path.isfile(csv) else "",
-            "filter": filt,
-            "files": [{"path": _rel(root, f["path"]), "rows": f["rows"]} for f in files[:5000]],
-            # The stamp keeps 5000 files; a larger report says how many it had.
-            **({"files_total": len(files)} if len(files) > 5000 else {})})
-        if os.path.isfile(csv):
-            register_exports(case, [csv])
-    except Exception:  # noqa: BLE001
+        if spill and os.path.isfile(spill):
+            with open(spill, encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+    except OSError:
         pass
+    return str(result.get("stdout") or "")
 
 
-# The per-file lines of an EZ parser's own report (public output formats):
-# LECmd and JLECmd close each file with "---------- Processed <path> in <n>
-# seconds ----------"; RBCmd names each record's file "Source file: <path>".
-EZ_PROCESSED_LINE = re.compile(r"^-+\s*Processed (?P<path>.+?) in [\d.]+ seconds\s*-+\s*$")
-EZ_SOURCE_LINE = re.compile(r"^Source file:\s*(?P<path>.+?)\s*$")
-
-
-def folder_processed(stdout: str, input_path: str, line: "re.Pattern[str]") -> list[str]:
-    """The files the parser's report says it processed, each once: only an
-    existing file that is the call's input or lies below its input folder (a
-    line the evidence could forge, a record field naming another path, names
-    nothing), so never more files than the input holds."""
-    base = os.path.realpath(input_path)
-    found: list[str] = []
-    for raw in str(stdout or "").splitlines():
-        m = line.match(raw.strip())
-        if not m:
-            continue
-        real = os.path.realpath(m.group("path"))
-        if real in found or not os.path.isfile(real):
-            continue
-        if real == base or real.startswith(base.rstrip(os.sep) + os.sep):
-            found.append(real)
-    return found
-
-
-def _stamp_folder_processed(result: dict, input_path: str, line: "re.Pattern[str]") -> None:
-    """Stamp what a folder parse processed on its own trace entry, from the
-    tool's own report (folder_processed), in EvtxECmd's stamp format; the
-    read credit counts it (core.evidence_identity.call_reads processed).
-    Best-effort; nothing when the report names no file."""
+def _stamp_files(result: dict, files: list[tuple[str, Optional[int]]], named: str = "",
+                 filter: str = "", console: str = "records", whole: bool = False) -> None:
+    """The one writer of the ``processed`` stamp: what a parse processed, on
+    the call's own trace entry, in the format every reader takes (output:
+    the case-relative CSV, filter: the parse's own filter or "", files:
+    [{path, rows}], files_total past 5000; core.evidence_identity.call_reads,
+    core.contents_index._parse_stamp_idents). Written only for the FINAL
+    result, after the guard made the verdict: a result that says success and
+    names its call (``_atlas_call_id``). A run the guard downgraded gets no
+    stamp, so no read credit. ``output`` is the produced CSV whose name
+    starts with the stem of the file name the call asked for (``named``,
+    its --csvf; JLECmd renames its output), else the first by name. A tool that
+    splits one request into several CSVs names the first; the others are
+    registered without a stamp, and the stamp says how many tables the
+    records were split over (``records_split``), so no reader takes the
+    named one for a table of every record (core.ioc_pivots._parsed_sources).
+    ``whole``: the caller declares that the named table holds every record
+    of every file it stamps though the call wrote other tables, from the
+    tool's output format, like ``console``: the others project it (PECmd's
+    Timeline CSV is the run times of its main CSV) or hold only files the
+    stamp does not name (SBECmd's one CSV per hive, stamped for the one
+    hive asked for); no ``records_split`` then. Counted from the call's
+    own output_paths (the CSVs the guard saw the call produce), so a CSV
+    another call wrote into the same folder at the same time counts as one
+    more table: relating nothing is the safe side. ``console``: what the
+    parser's console
+    shows of the records, a property of the tool (its output format, not of
+    the case): "records" (the default) when it prints them, so one file
+    parsed is read; "summary" when it prints counts only and the records go
+    to the output, so one file parsed is processed until a row of the output
+    is shown (written as ``console`` on the stamp only then). The
+    rule rests on this declaration; table writers outside this writer
+    (misc.analyzemft_parse, misc.usnparser_parse, misc.evtx_dump with an
+    output_path) and the EZ writers left unstamped (ez_mftecmd_dir, SumECmd,
+    WxTCmd, SQLECmd) keep crediting one file named as read; upgrade = a
+    ``processed`` stamp through _log_inprocess_call or here. Best-effort;
+    never raises."""
     try:
         cid = result.get("_atlas_call_id")
-        if not cid or not result.get("success"):
-            return
-        spill = str(result.get("stdout_file") or "")
-        text = open(spill, encoding="utf-8", errors="replace").read() if spill and os.path.isfile(spill) \
-            else str(result.get("stdout") or "")
-        files = folder_processed(text, input_path, line)
-        if not files:
+        if not cid or not result.get("success") or not files:
             return
         from core.execution_log import log
         from core.contents_index import _rel
@@ -554,11 +617,286 @@ def _stamp_folder_processed(result: dict, input_path: str, line: "re.Pattern[str
         if not case:
             return
         root = Path(case)
-        outs = [p for p in (result.get("output_paths") or []) if isinstance(p, str)]
+        outs = sorted(p for p in (result.get("output_paths") or []) if isinstance(p, str))
+        stem = os.path.splitext(os.path.basename(named))[0] if named else ""
+        named_out = next((p for p in outs if stem and os.path.basename(p).startswith(stem)), "")
+        pick = named_out or (outs[0] if outs else "")
+        # ``whole`` speaks of the table the call asked for; a fallback pick is any table.
+        whole = whole and bool(named_out)
         log.annotate_tool_call(int(cid), processed={
-            "output": _rel(root, outs[0]) if outs else "", "filter": "",
-            "files": [{"path": _rel(root, f), "rows": None} for f in files[:5000]],
-            **({"files_total": len(files)} if len(files) > 5000 else {})})
+            "output": _rel(root, pick) if pick else "",
+            "filter": filter,
+            "files": [{"path": _rel(root, p), "rows": rows} for p, rows in files[:5000]],
+            # The stamp keeps 5000 files; a larger report says how many it had.
+            **({"files_total": len(files)} if len(files) > 5000 else {}),
+            **({"records_split": len(outs)} if len(outs) > 1 and not whole else {}),
+            **({"console": console} if console != "records" else {})})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _stamp_evtx_processed(result: dict, output_dir: str, output_file: str, ids: Optional[str],
+                          window: Optional[tuple]) -> None:
+    """EvtxECmd's stamp (_stamp_files): each log its report names with its
+    row count, under the filter the parse ran with (event ids, window).
+    Its console is a summary: per file a count of the events it wrote to
+    the CSV, none of the events (EvtxECmd's public output format)."""
+    if not result.get("success"):
+        return
+    files = evtx_processed(_report_text(result))
+    _stamp_files(result, [(f["path"], f["rows"]) for f in files], output_file, evtx_filter_phrase(ids, window),
+                 console="summary")
+
+
+def evtx_filter_phrase(ids: Optional[str], window: Optional[tuple]) -> str:
+    """What an event-log read kept, as the stamps name it: "event ids
+    <ids>" and "window <from> to <to>" joined, "" for no filter. One phrase
+    for the parse's stamp (_stamp_evtx_processed) and the record scan's
+    declared filter (tools.misc.evtx_filter's ``read_filter``)."""
+    return " and ".join(x for x in (f"event ids {ids}" if ids else "",
+                                    f"window {window[0] or '...'} to {window[1] or '...'}" if window else "")
+                        if x)
+
+
+# The per-file lines of an EZ parser's own report (public output formats).
+# Each wrapper opts in with the line that proves the file was parsed:
+#   * LECmd, JLECmd and PECmd close each parsed file with "---------- Processed
+#     <path> in <n> seconds ----------" (printed after success).
+#   * RBCmd names each record's file "Source file: <path>" before it parses
+#     the record: a record that fails among records that parsed is credited;
+#     a run that parsed nothing is downgraded by the guard and stamps nothing.
+#   * RECmd names each hive "Processing hive <path>" before it opens it, so
+#     its stamp takes each hive's own block of the report (_recmd_hives): a
+#     hive whose block holds a failure line of RECmd, or whose file is no
+#     hive, is not credited.
+#   * SBECmd closes each hive with "Finished processing <path>" after its
+#     export (_sbecmd_hives): a hive it names in an error line, or whose
+#     export failed, is not credited.
+# A tool with no per-file success line (rla, bstrings, SQLECmd, SumECmd, the
+# Amcache, AppCompatCache and RecentFileCache parsers) stamps nothing:
+# under-credit is the safe failure, a stamp nobody asked for credits a read
+# that never happened.
+EZ_PROCESSED_LINE = re.compile(r"^-+\s*Processed (?P<path>.+?) in [\d.,]+ seconds\s*-+\s*$")
+EZ_SOURCE_LINE = re.compile(r"^Source file:\s*(?P<path>.+?)\s*$")
+EZ_HIVE_LINE = re.compile(r"^Processing hive (?P<path>.+?)$")
+# JLECmd's report of a list it opened and found without entries (a
+# header-only custom destinations list): the file was read, it holds nothing.
+# Pinned to the build's own message (its one "Empty ..." text), so no other
+# exception text credits a read.
+EZ_EMPTY_LINE = re.compile(
+    r"^Error processing (?P<path>.+?)\. Message: Empty custom destinations jump list\b")
+# SBECmd's per-hive lines. Read from the build (its help and its code): it
+# takes a folder only (-d; no single-file flag), walks it recursively and
+# picks hives by file name, case folded (*USRCLASS*.dat, *NTUSER*.dat,
+# *UserClasses*.dat), never by content; it writes one CSV per hive, named
+# "<hive name>_<--csvf>", and never overwrites a file (a counter goes in
+# front of the name), so --csvf is safe over several hives. The export runs
+# whatever the hive's bag count (no count check before it), and the CSV
+# writer opens its file and writes the header first: a hive with no
+# ShellBags leaves a header-only CSV, a read with zero rows, never "no
+# output".
+SBE_FINISHED_LINE = re.compile(r"^Finished processing (?P<path>.+?)$")
+SBE_ERROR_LINE = re.compile(r"^There was an error processing (?P<path>.+?)\. Error message: ")
+_SBE_EXPORT_ERROR = "There was an error exporting to "
+_SBE_FILTER = "ShellBags keys"       # the stamp's filter: the hive was parsed for these keys, not read whole
+
+
+def _sbecmd_hives(text: str) -> list[str]:
+    """The hives SBECmd's report closes ("Finished processing <path>"), in
+    order, less a hive an error line names and a hive whose export failed
+    (the export's error line comes before the hive's closing line and
+    names no hive)."""
+    done: list[str] = []
+    failed: set[str] = set()
+    export_failed = False
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if line.startswith(_SBE_EXPORT_ERROR):
+            export_failed = True
+            continue
+        bad = SBE_ERROR_LINE.match(line)
+        if bad:
+            failed.add(bad.group("path"))
+            continue
+        fin = SBE_FINISHED_LINE.match(line)
+        if fin:
+            if not export_failed:
+                done.append(fin.group("path"))
+            export_failed = False
+    return [p for p in done if p not in failed]
+
+
+def folder_processed(stdout: str, input_path: str, line: "re.Pattern[str]") -> list[str]:
+    """The files the parser's report says it processed (its per-file
+    ``line``), each once, as _within keeps them."""
+    return _within([m.group("path") for m in (line.match(raw.strip()) for raw in str(stdout or "").splitlines())
+                    if m], input_path)
+
+
+def _within(paths: list[str], input_path: str) -> list[str]:
+    """Each path that is an existing file and the call's input or lies
+    below its input folder, once (a line the evidence could forge, a record
+    field naming another path, names nothing), so never more files than the
+    input holds. Named as the caller reaches it: the input path plus the
+    part below it, symlinks resolved for the check only, so a collection
+    attached to the case by symlink is stamped at its case path."""
+    given, base = os.path.abspath(input_path), os.path.realpath(input_path)
+    found: list[str] = []
+    seen: set[str] = set()
+    for p in paths:
+        real = os.path.realpath(p)
+        if real in seen or not os.path.isfile(real):
+            continue
+        if real == base:
+            found.append(given)
+        elif real.startswith(base.rstrip(os.sep) + os.sep):
+            found.append(os.path.join(given, os.path.relpath(real, base)))
+        else:
+            continue
+        seen.add(real)
+    return found
+
+
+def _stamp_report(result: dict, input_path: str, line: "re.Pattern[str]", named: str = "",
+                  filter: str = "", whole: bool = False) -> None:
+    """A folder parser's stamp from its own report (folder_processed with
+    the tool's per-file line), rows unknown; ``named`` the file name the
+    call asked for; written through _stamp_files, so only for a final
+    result that says success."""
+    try:
+        if not result.get("success"):
+            return
+        files = folder_processed(_report_text(result), input_path, line)
+        _stamp_files(result, [(f, None) for f in files], named, filter, whole=whole)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# RECmd's own report lines (public output strings of RECmd, mechanism like
+# _INTEROP_MARKER; their wording differs between RECmd releases and an
+# install takes the release of its day, so every known form is taken): a
+# hive's block runs from its "Processing hive" line to the next one or to
+# the batch total ("Found <n> key/value ..."). Inside its block RECmd
+#   * aborts a dirty hive with no transaction logs beside it;
+#   * prints any other failure as "There was an error: <message>" or "There
+#     was an error processing <hive>: <message>" (the prefix is matched; the
+#     update check's line of that prefix comes before every block);
+#   * prints a file it could not open as "Could not access <hive> because it
+#     is in use";
+#   * prints a file gone since the folder was listed (a mount that dropped)
+#     as "<hive> does not exist. Skipping", and leaves it out of its count.
+# Newer releases close the report with "<n> hive(s) could not be processed"
+# and exit 1 when a hive could not be opened or is dirty without its logs.
+_RECMD_DIRTY = "Registry hive is dirty and no transaction logs were found"
+_RECMD_FAILED_RE = re.compile(r"^(?:Registry hive is dirty and no transaction logs were found\b.*\bAborting"
+                              r"|There was an error\b"
+                              r"|Could not access .+ because it is in use"
+                              r"|(?P<skipped>.+ does not exist\. Skipping$))")
+_RECMD_TOTAL_RE = re.compile(r"^Found .+ key/value ")
+_RECMD_UNREAD_RE = re.compile(r"^(?P<n>\d[\d.,'\s]*) hive\(s\) could not be processed")
+_RECMD_NO_HIVE = ("no file with the registry hive signature (regf) at that path (not a hive, or an empty or "
+                  "failed copy): RECmd skips it without a line")
+_RECMD_LOG_HINT = ("RECmd reads a dirty hive only with its transaction logs beside it: extract the hive's "
+                   "<name>.LOG1 and <name>.LOG2 (its own base name) into the hive's folder and parse it again.")
+
+
+def _recmd_hives(text: str) -> tuple[list[str], list[tuple[str, str]], int]:
+    """Each hive RECmd's report names, by the outcome of its own block and
+    the file's own signature: (the hives read, [(a hive not read, why)],
+    the failures RECmd's closing count holds beyond the blocks that name
+    one). A block with no failure line is a read only when its file is a
+    hive (core.input_kind._hive_magic_ok, the check the single-hive wrapper
+    refuses by): RECmd picks a folder's files by name, and one its reader
+    refuses for the missing signature is skipped without a line. While the
+    third value is above 0 the report does not say which hives failed (a
+    failure line this module does not know), so no caller credits a hive."""
+    from core.input_kind import _hive_magic_ok
+    blocks: list[list[str]] = []
+    inside, counted, told = False, 0, 0
+    for raw in str(text or "").splitlines():
+        ln = raw.strip()
+        m = EZ_HIVE_LINE.match(ln)
+        if m:
+            blocks.append([m.group("path"), ""])
+            inside = True
+            continue
+        if _RECMD_TOTAL_RE.match(ln):
+            inside = False
+            continue
+        bad = _RECMD_FAILED_RE.match(ln) if inside and not blocks[-1][1] else None
+        if bad:
+            blocks[-1][1] = ln
+            counted += 0 if bad.group("skipped") else 1
+            continue
+        n = _RECMD_UNREAD_RE.match(ln)
+        if n:
+            told = int(re.sub(r"\D", "", n.group("n")))
+    for block in blocks:
+        # isfile first: the path is a report line, and opening a pipe blocks.
+        if not block[1] and not (os.path.isfile(block[0]) and _hive_magic_ok(block[0])):
+            block[1] = _RECMD_NO_HIVE
+    return ([p for p, why in blocks if not why], [(p, why) for p, why in blocks if why],
+            max(0, told - counted))
+
+
+def _guard_recmd_output(result: dict, output_dir: str, before: dict, batch_file: str) -> dict:
+    """RECmd's verdict, from each hive's block of its report
+    (_recmd_hives). It writes no CSV when its batch matched no key in any
+    hive (its public source skips the save when the result list is empty,
+    with no line of its own): a true negative of that batch only when at
+    least one hive was read and the report accounts for every failure it
+    counts; every hive aborted or failed, no hive named, a count beyond the
+    named failures, or no report is the silent exit-0 failure
+    (_guard_output). The hives not read are named, with RECmd's own line, in
+    every branch: as the note of a success, and as the hint of a failure,
+    also of a run RECmd itself ended non-zero over such a hive (that
+    failure stands; the hint carries the cause and the CSV it still wrote)."""
+    read, failed, unnamed = _recmd_hives(_report_text(result))
+    lost = ""
+    if failed:
+        lost = (f"RECmd did not read {len(failed)} of {len(read) + len(failed)} hive(s): "
+                + "; ".join(f"{os.path.basename(p)}: {why[:160]}" for p, why in failed[:5]))
+        if any(why.startswith(_RECMD_DIRTY) for _p, why in failed):
+            lost += (" " if lost.endswith((".", "!")) else ". ") + _RECMD_LOG_HINT
+    if unnamed:
+        lost += ((" " if lost.endswith((".", "!")) else ". ") if lost else "") + (
+            f"RECmd's report counts {unnamed} more hive(s) it could not process and names none of them: which "
+            "of the other hives it read is not known from this report, so this call credits none as read. "
+            "Parse the hives one at a time (ez.recmd_hive) to learn which fail.")
+        read = []
+    made = _produced(before, _snapshot(output_dir, ".csv"))
+    if not result.get("success"):
+        if lost:
+            wrote = f" RECmd still wrote {', '.join(made[:3])} for the hive(s) it read." if made else ""
+            result["hint"] = " ".join(x for x in (str(result.get("hint") or ""), lost + wrote) if x)
+        return result
+    if made:
+        result["output_paths"] = made
+        if lost:
+            result["note"] = lost
+        return result
+    if read:
+        result["note"] = (
+            f"RECmd read {len(read)} hive(s) and batch {os.path.basename(batch_file)} matched no key in them, "
+            "so it wrote no CSV: a true negative for that batch in the hive(s) it read, not a failure."
+            + (f" {lost}" if lost else ""))
+        return result
+    return _guard_output(result, output_dir, before, "RECmd", suffix=".csv",
+                         hint=lost or ("Point hives_dir at the hives themselves (Windows/System32/config, a "
+                                       "user's profile folder) and check that the batch file exists."))
+
+
+def _stamp_recmd(result: dict, hives_dir: str, named: str, batch_file: str) -> None:
+    """RECmd's stamp: the hives its report read (_recmd_hives) below
+    hives_dir (_within), under its batch, and none while the report counts
+    a failure it does not name; written through _stamp_files, so only for a
+    final result that says success."""
+    try:
+        if not result.get("success"):
+            return
+        read, _failed, unnamed = _recmd_hives(_report_text(result))
+        _stamp_files(result, [(f, None) for f in _within([] if unnamed else read, hives_dir)], named,
+                     f"batch {os.path.basename(batch_file)}")
     except Exception:  # noqa: BLE001
         pass
 
@@ -569,7 +907,9 @@ _RESIDENT_MODES = {"": [], "inline": ["--ir"], "dump": ["--dr"], "both": ["--ir"
 _RESIDENT_MAX_BYTES = 1_024_000   # MFTECmd's own ceiling for --rm
 
 
-@mcp.tool(meta={"input_names": ["$MFT"]})
+# writes_output: the output folder defaults to the case's exports, so a call
+# that names none still writes to disk (core.input_scale.writes_to_disk).
+@mcp.tool(meta={"input_names": ["$MFT"], "writes_output": True})
 @output_safe
 def ez_mftecmd(
     mft_path: str,
@@ -620,10 +960,22 @@ def ez_mftecmd(
             args += ["--re", resident_ext]
         if resident_max_bytes:
             args += ["--rm", str(max(1, min(int(resident_max_bytes), _RESIDENT_MAX_BYTES)))]
-    return _ez(f"{EZ}/MFTECmd.dll", args, output_dir=output_dir)
+    before = _snapshot(output_dir, ".csv")
+    result = _guard_output(_ez(f"{EZ}/MFTECmd.dll", args, output_dir=output_dir), output_dir, before,
+                           "MFTECmd", suffix=".csv")
+    # MFTECmd's console is a summary (counts and timings, no record).
+    _stamp_files(result, [(mft_path, None)], output_file, console="summary")
+    return result
 
 
-@mcp.tool(meta={"input_names": ["$UsnJrnl:$J"]})
+# The change journal's names: the stream as a live NTFS volume lists it, then
+# the names public collectors give its copy (KAPE and MFTECmd write "$J";
+# Velociraptor percent-escapes the colon, as
+# core.evidence_profile._VOLUME_PART_RE reads "C%3A"). Input-format knowledge,
+# from no case. Literals, no trailing wildcard: the parsers' own output is
+# named after the journal ("$J_usn.csv") and is no journal.
+# misc.usnparser_parse declares the same names.
+@mcp.tool(meta={"input_names": ["$UsnJrnl:$J", "$J", "$UsnJrnl%3A$J"], "writes_output": True})
 @output_safe
 def ez_mftecmd_usn(
     j_path: str,
@@ -645,7 +997,13 @@ def ez_mftecmd_usn(
     args = ["-f", j_path, "--csv", output_dir, "--csvf", output_file]
     if mft_path:
         args += ["-m", mft_path]
-    return _ez(f"{EZ}/MFTECmd.dll", args, output_dir=output_dir)
+    before = _snapshot(output_dir, ".csv")
+    result = _guard_output(_ez(f"{EZ}/MFTECmd.dll", args, output_dir=output_dir), output_dir, before,
+                           "MFTECmd", suffix=".csv")
+    # The journal is the file parsed; the $MFT given with it only names the
+    # parent paths. MFTECmd's console is a summary.
+    _stamp_files(result, [(j_path, None)], output_file, console="summary")
+    return result
 
 
 @mcp.tool()
@@ -662,10 +1020,12 @@ def ez_sumecmd(sum_dir: str, output_dir: str = "") -> dict:
     output_dir = output_dir or _case_exports_dir()
     if not output_dir:
         return dict(_NO_OUTPUT_DIR)
-    return _ez(f"{EZ}/SumECmd.dll", ["-d", sum_dir, "--csv", output_dir], output_dir=output_dir)
+    before = _snapshot(output_dir, ".csv")
+    return _guard_output(_ez(f"{EZ}/SumECmd.dll", ["-d", sum_dir, "--csv", output_dir], output_dir=output_dir),
+                         output_dir, before, "SumECmd", suffix=".csv", input_path=sum_dir)
 
 
-@mcp.tool()
+@mcp.tool(meta={"writes_output": True})
 @output_safe
 def ez_mftecmd_dir(
     volume_dir: str,
@@ -677,7 +1037,9 @@ def ez_mftecmd_dir(
     if not output_dir:
         return dict(_NO_OUTPUT_DIR)
     args = ["-d", volume_dir, "--csv", output_dir, "--csvf", output_file]
-    return _ez(f"{EZ}/MFTECmd.dll", args, output_dir=output_dir)
+    before = _snapshot(output_dir, ".csv")
+    return _guard_output(_ez(f"{EZ}/MFTECmd.dll", args, output_dir=output_dir), output_dir, before,
+                         "MFTECmd", suffix=".csv")
 
 
 # ── Event Logs ────────────────────────────────────────────────────────────────
@@ -801,7 +1163,7 @@ def _evtx_parse_memo_record(
         pass
 
 
-@mcp.tool()
+@mcp.tool(meta={"input_shape": "either", "writes_output": True})
 @output_safe
 def ez_evtxecmd(
     evtx_path: str,
@@ -880,7 +1242,6 @@ def ez_evtxecmd(
         if window:
             result["time_window_utc"] = {"start": sd, "end": ed}
     _attach_evtx_coverage(result, output_dir, output_file)
-    _stamp_evtx_processed(result, output_dir, output_file, ids, window)
     hint = ("EvtxECmd skips files whose signature is not 'ElfFile'. Check the "
             "logs are real .evtx and not truncated, and that --maps points at "
             "the EvtxeCmd/Maps directory.")
@@ -893,14 +1254,16 @@ def ez_evtxecmd(
         hint = (f"Nothing matched {what}. Re-run without the filter to see "
                 "whether the log holds any events at all before reading this "
                 "as a negative. ") + hint
-    return _guard_parsed_output(
+    result = _guard_parsed_output(
         result, output_dir, before, "EvtxECmd", evtx_path,
         _suffix_match(".evtx"), ".evtx log", hint=hint)
+    _stamp_evtx_processed(result, output_dir, output_file, ids, window)
+    return result
 
 
 # ── Registry ──────────────────────────────────────────────────────────────────
 
-@mcp.tool(meta={"input_names": ["SYSTEM", "SOFTWARE", "SAM", "SECURITY", "NTUSER.DAT", "UsrClass.dat", "*.hve"]})
+@mcp.tool(meta={"input_shape": "file", "input_names": ["SYSTEM", "SOFTWARE", "SAM", "SECURITY", "NTUSER.DAT", "UsrClass.dat", "*.hve"]})
 @output_safe
 def ez_recmd_hive(
     hive_path: str,
@@ -937,7 +1300,11 @@ def ez_recmd_dir(
     if not output_dir:
         return dict(_NO_OUTPUT_DIR)
     args = ["-d", hives_dir, "--bn", batch_file, "--csv", output_dir, "--csvf", output_file]
-    return _ez(f"{EZ}/RECmd/RECmd.dll", args, output_dir=output_dir, timeout=VOL_TIMEOUT)
+    before = _snapshot(output_dir, ".csv")
+    result = _ez(f"{EZ}/RECmd/RECmd.dll", args, output_dir=output_dir, timeout=VOL_TIMEOUT)
+    result = _guard_recmd_output(result, output_dir, before, batch_file)
+    _stamp_recmd(result, hives_dir, output_file, batch_file)
+    return result
 
 
 @mcp.tool()
@@ -952,12 +1319,16 @@ def ez_recmd_batch(
     if not output_dir:
         return dict(_NO_OUTPUT_DIR)
     args = ["-d", hives_dir, "--bn", batch_file, "--csv", output_dir]
-    return _ez(f"{EZ}/RECmd/RECmd.dll", args, output_dir=output_dir, timeout=DEFAULT_TIMEOUT)
+    before = _snapshot(output_dir, ".csv")
+    result = _ez(f"{EZ}/RECmd/RECmd.dll", args, output_dir=output_dir, timeout=DEFAULT_TIMEOUT)
+    result = _guard_recmd_output(result, output_dir, before, batch_file)
+    _stamp_recmd(result, hives_dir, "", batch_file)
+    return result
 
 
 # ── Amcache & AppCompat ───────────────────────────────────────────────────────
 
-@mcp.tool(meta={"input_names": ["Amcache.hve"]})
+@mcp.tool(meta={"input_shape": "file", "input_names": ["Amcache.hve"]})
 @output_safe
 def ez_amcacheparser(
     amcache_path: str,
@@ -979,7 +1350,7 @@ def ez_amcacheparser(
     return _ez(f"{EZ}/AmcacheParser.dll", args, output_dir=output_dir)
 
 
-@mcp.tool(meta={"input_names": ["SYSTEM"]})
+@mcp.tool(meta={"input_shape": "file", "input_names": ["SYSTEM"]})
 @output_safe
 def ez_appcompatcacheparser(
     system_hive: str,
@@ -1003,7 +1374,7 @@ def ez_appcompatcacheparser(
 
 # ── SRUM ─────────────────────────────────────
 
-@mcp.tool(meta={"input_names": ["SRUDB.dat"]})
+@mcp.tool(meta={"input_shape": "either", "input_names": ["SRUDB.dat"]})
 @output_safe
 def ez_srumecmd(
     srum_path: str,
@@ -1043,22 +1414,26 @@ def ez_srumecmd(
     result = _ez(f"{EZ}/SrumECmd.dll", args, output_dir=output_dir, timeout=VOL_TIMEOUT)
     return _guard_output(result, output_dir, before, "SrumECmd", ".csv",
                          hint="SRUDB.dat must be the database itself; a database left dirty "
-                              "by an unclean shutdown may need ese.esedb_export as the raw route")
+                              "by an unclean shutdown may need ese.esedb_export as the raw route",
+                         input_path=srum_path)
 
 
 # ── Prefetch ──────────────────────────────────────────────────────────────────
 
-_PECMD_PLATFORM_MSG = "Non-Windows platforms not supported"
+_PECMD_PLATFORM_MSG = _PLATFORM_MSG
 _PREFETCH_RUN_SLOTS = 8
 
 
 def _prefetch_files(path: str) -> list[str]:
+    """The .pf files the fallback reads for a PECmd input: the file, or
+    the folder's whole tree in path order, as PECmd -d recurses (a folder
+    above several hosts' Prefetch folders is one input)."""
     if os.path.isfile(path):
         return [path]
     out = []
-    for name in sorted(os.listdir(path)):
-        if name.lower().endswith(".pf"):
-            out.append(os.path.join(path, name))
+    for folder, subs, names in os.walk(path):
+        subs.sort()
+        out += [os.path.join(folder, n) for n in sorted(names) if n.lower().endswith(".pf")]
     return out
 
 
@@ -1090,9 +1465,15 @@ def _prefetch_row(pf, f: str) -> dict:
     return row
 
 
-def _prefetch_fallback(prefetch_path: str, output_dir: str, output_file: str) -> dict:
+def _prefetch_fallback(prefetch_path: str, output_dir: str, output_file: str,
+                       call_id: Optional[int] = None) -> dict:
     """Parse prefetch files with libscca into a CSV shaped like PECmd's
-    (executable, hash, run count, last and previous run times, files loaded)."""
+    (executable, hash, run count, last and previous run times, files loaded).
+    ``call_id``: the PECmd call whose platform refusal this parse stands in
+    for; its entry is this parse's record, stamped with the files libscca
+    read, and a failure carries the id too, so the middleware flips that
+    entry instead of writing a second one beside a success
+    (core.middleware._trace_success_baseline)."""
     try:
         import pyscca
     except ImportError:
@@ -1103,6 +1484,7 @@ def _prefetch_fallback(prefetch_path: str, output_dir: str, output_file: str) ->
                 "and the fallback parser is not installed: pip install "
                 "libscca-python (listed in requirements.txt)."
             ),
+            **({"_atlas_call_id": call_id} if call_id else {}),
         }
     import csv
     files = _prefetch_files(prefetch_path)
@@ -1124,17 +1506,20 @@ def _prefetch_fallback(prefetch_path: str, output_dir: str, output_file: str) ->
     note = f"libscca parsed {len(rows)} of {len(files)} prefetch file(s)"
     if failed:
         note += "; failed: " + "; ".join(failed[:5])
-    return {
+    out = {
         "success": bool(rows),
         "stdout": note,
         "output_paths": [out_path] if rows else [],
         "records": len(rows),
         "note": note if rows else "",
         "error": "" if rows else (note + " — no prefetch records parsed"),
+        **({"_atlas_call_id": call_id} if call_id else {}),
     }
+    _stamp_files(out, [(r["SourceFilename"], None) for r in rows], output_file)
+    return out
 
 
-@mcp.tool(meta={"input_names": ["*.pf"]})
+@mcp.tool(meta={"input_shape": "either", "input_names": ["*.pf"]})
 @output_safe
 def ez_pecmd(
     prefetch_path: str,
@@ -1170,19 +1555,23 @@ def ez_pecmd(
     if _PECMD_PLATFORM_MSG in str(result.get("stdout") or ""):
         # PECmd declines compressed (Windows 8+) prefetch off Windows; the
         # libscca parser reads them anywhere.
-        return _prefetch_fallback(prefetch_path, output_dir, output_file)
-    return _guard_parsed_output(
+        return _prefetch_fallback(prefetch_path, output_dir, output_file,
+                                  call_id=result.get("_atlas_call_id"))
+    result = _guard_parsed_output(
         result, output_dir, before, "PECmd", prefetch_path,
         _suffix_match(".pf"), ".pf file",
         hint="An empty Prefetch directory can mean prefetching was disabled or "
              "the files were wiped — corroborate with Amcache/ShimCache "
              "(ez_amcacheparser, ez_appcompatcacheparser) before concluding a "
              "program never ran. af.af_prefetch_deletion tests for wiping.")
+    # PECmd's main CSV holds every record (its _Timeline CSV projects the run times).
+    _stamp_report(result, prefetch_path, EZ_PROCESSED_LINE, output_file, whole=True)
+    return result
 
 
 # ── Jump Lists & LNK ──────────────────────────────────────────────────────────
 
-@mcp.tool(meta={"input_names": ["*.automaticDestinations-ms", "*.customDestinations-ms"]})
+@mcp.tool(meta={"input_shape": "either", "input_names": ["*.automaticDestinations-ms", "*.customDestinations-ms"]})
 @output_safe
 def ez_jlecmd(
     jump_list_path: str,
@@ -1215,8 +1604,7 @@ def ez_jlecmd(
     flag = "-d" if os.path.isdir(jump_list_path) else "-f"
     args = [flag, jump_list_path, "--csv", output_dir, "--csvf", output_file]
     result = _ez(f"{EZ}/JLECmd.dll", args, output_dir=output_dir)
-    _stamp_folder_processed(result, jump_list_path, EZ_PROCESSED_LINE)
-    return _guard_parsed_output(
+    result = _guard_parsed_output(
         result, output_dir, before, "JLECmd", jump_list_path,
         _suffix_match(".automaticdestinations-ms", ".customdestinations-ms"),
         "jump list",
@@ -1224,9 +1612,11 @@ def ez_jlecmd(
              "CustomDestinations directory (under "
              "AppData/Roaming/Microsoft/Windows/Recent), or at the Recent "
              "directory itself to pick up both.")
+    _stamp_report(result, jump_list_path, EZ_PROCESSED_LINE, output_file)
+    return result
 
 
-@mcp.tool(meta={"input_names": ["*.lnk"]})
+@mcp.tool(meta={"input_shape": "either", "input_names": ["*.lnk"]})
 @output_safe
 def ez_lecmd(
     lnk_path: str,
@@ -1253,17 +1643,18 @@ def ez_lecmd(
     flag = "-d" if os.path.isdir(lnk_path) else "-f"
     args = [flag, lnk_path, "--csv", output_dir, "--csvf", output_file]
     result = _ez(f"{EZ}/LECmd.dll", args, output_dir=output_dir)
-    _stamp_folder_processed(result, lnk_path, EZ_PROCESSED_LINE)
-    return _guard_parsed_output(
+    result = _guard_parsed_output(
         result, output_dir, before, "LECmd", lnk_path,
         _suffix_match(".lnk"), ".lnk shortcut",
         hint="LECmd skips files with an invalid LNK signature. Confirm the "
              "files are shortcuts and not truncated.")
+    _stamp_report(result, lnk_path, EZ_PROCESSED_LINE, output_file)
+    return result
 
 
 # ── Shellbags ─────────────────────────────────────────────────────────────────
 
-@mcp.tool(meta={"input_names": ["UsrClass.dat"]})
+@mcp.tool(meta={"input_shape": "either", "input_names": ["UsrClass.dat"]})
 @output_safe
 def ez_sbecmd(
     usrclass_path: str,
@@ -1272,18 +1663,60 @@ def ez_sbecmd(
 ) -> dict:
     """
     Parse Shellbags (UsrClass.dat) — folder access history including network and removable media.
-    usrclass_path: path to UsrClass.dat hive.
+    usrclass_path: path to UsrClass.dat hive, or a folder of hives. SBECmd
+    reads folders: given a file it parses that file's folder and picks hives
+    by name (*UsrClass*.dat, *NTUSER*.dat), one CSV per hive; the result
+    names any other hive it parsed there.
     """
     output_dir = output_dir or _case_exports_dir()
     if not output_dir:
         return dict(_NO_OUTPUT_DIR)
-    args = ["-f", usrclass_path, "--csv", output_dir, "--csvf", output_file]
-    return _ez(f"{EZ}/SBECmd.dll", args, output_dir=output_dir)
+    if not os.path.exists(usrclass_path):
+        return {"success": False, "error": f"path not found: {usrclass_path}"}
+    # SBECmd has no single-file flag (SBE_FINISHED_LINE's note): a file is
+    # read through its own folder, and the report says whether it was.
+    # The hive's folder as it is, so a flat folder's other hives
+    # are parsed too (listed in the result, one CSV each); stage the hive in
+    # a folder of its own, its SourceFile rewritten back, when a large or
+    # shared folder makes that cost show.
+    one = not os.path.isdir(usrclass_path)
+    folder = os.path.dirname(os.path.abspath(usrclass_path)) if one else usrclass_path
+    args = ["-d", folder, "--csv", output_dir, "--csvf", output_file]
+    before = _snapshot(output_dir, ".csv")
+    result = _guard_output(_ez(f"{EZ}/SBECmd.dll", args, output_dir=output_dir), output_dir, before,
+                           "SBECmd", suffix=".csv", input_path=usrclass_path)
+    if not result.get("success"):
+        return result
+    hives = _sbecmd_hives(_report_text(result))
+    done = _within(hives, folder)
+    if not one:
+        _stamp_files(result, [(p, None) for p in done], output_file, _SBE_FILTER)
+        return result
+    mine = _within(hives, usrclass_path)                  # the hive asked for, by its real file
+    asked = os.path.realpath(usrclass_path)
+    others = [p for p in done if os.path.realpath(p) != asked]
+    if not mine:
+        # Rows of other hives alone say nothing about the hive asked for: a
+        # copy under a name SBECmd does not pick, or one it could not parse.
+        result["success"] = False
+        result["error"] = (
+            f"SBECmd did not parse {usrclass_path}: its report closes no hive of that path"
+            + (f"; it parsed {', '.join(others[:5])}" if others else "; it parsed no hive"))
+        result["hint"] = ("SBECmd picks hives by file name (*UsrClass*.dat, *NTUSER*.dat): a copy under another "
+                          "name is skipped; a dirty hive needs its transaction logs (.LOG1, .LOG2) beside it.")
+        return result
+    if others:
+        result["also_processed"] = others
+        result["note"] = (f"SBECmd reads a hive through its folder and parsed {len(others)} other hive(s) there "
+                          "too (also_processed), one CSV per hive: the SourceFile column says whose rows a CSV holds.")
+    name = os.path.splitext(os.path.basename(usrclass_path))[0]
+    _stamp_files(result, [(mine[0], None)], f"{name}_{output_file}", _SBE_FILTER, whole=True)
+    return result
 
 
 # ── Recycle Bin ───────────────────────────────────────────────────────────────
 
-@mcp.tool(meta={"input_names": ["$I??????", "$I??????.*"]})
+@mcp.tool(meta={"input_shape": "either", "input_names": ["$I??????", "$I??????.*"]})
 @output_safe
 def ez_rbcmd(
     recycle_bin_path: str,
@@ -1316,13 +1749,14 @@ def ez_rbcmd(
     flag = "-d" if os.path.isdir(recycle_bin_path) else "-f"
     args = [flag, recycle_bin_path, "--csv", output_dir, "--csvf", output_file]
     result = _ez(f"{EZ}/RBCmd.dll", args, output_dir=output_dir)
-    _stamp_folder_processed(result, recycle_bin_path, EZ_SOURCE_LINE)
-    return _guard_parsed_output(
+    result = _guard_parsed_output(
         result, output_dir, before, "RBCmd", recycle_bin_path,
         _is_recycle_record, "$I Recycle Bin record",
         hint="RBCmd reads the '$I' metadata records ('$IA1B2C3.txt'), not the "
              "'$R' file contents and not NTFS '$I30' index attributes. Point it "
              "at $Recycle.Bin and let it recurse into the per-SID directories.")
+    _stamp_report(result, recycle_bin_path, EZ_SOURCE_LINE, output_file)
+    return result
 
 
 # ── Windows Timeline ──────────────────────────────────────────────────────────
@@ -1343,8 +1777,9 @@ def ez_wxtcmd(
 
     Note: WxTCmd cannot run on Linux (it needs the Windows-only
     SQLite.Interop.dll, which no EZ Tools build ships). It will report a clear
-    failure rather than a silent empty result; use plaso's
-    'sqlite/windows_timeline' parser instead.
+    failure rather than a silent empty result; read the database with
+    table.table_schema, then table.table_query (sheet=<table>), or use plaso's
+    'sqlite/windows_timeline' parser for a timeline of it.
     """
     output_dir = output_dir or _case_exports_dir()
     if not output_dir:
@@ -1363,12 +1798,12 @@ def ez_wxtcmd(
     # cwd=output_dir for the same reason as ez_sqlecmd — keep any native-library
     # byproduct out of the directory Atlas was started from.
     result = _ez(f"{EZ}/WxTCmd.dll", args, output_dir=output_dir, cwd=output_dir)
-    return _guard_output(result, output_dir, before, "WxTCmd", suffix=".csv")
+    return _guard_output(result, output_dir, before, "WxTCmd", suffix=".csv", input_path=timeline_db)
 
 
 # ── SQLite ────────────────────────────────────────────────────────────────────
 
-@mcp.tool(meta={"input_names": ["*.sqlite", "*.sqlite3", "History", "Cookies", "Login Data", "Web Data"]})
+@mcp.tool(meta={"input_shape": "either", "input_names": ["*.sqlite", "*.sqlite3", "History", "Cookies", "Login Data", "Web Data"]})
 @output_safe
 def ez_sqlecmd(
     db_path: str,
@@ -1385,8 +1820,9 @@ def ez_sqlecmd(
 
     Note: SQLECmd cannot run on Linux (it needs the Windows-only
     SQLite.Interop.dll, which no EZ Tools build ships). It will report a clear
-    failure rather than a silent empty result; use plaso's sqlite/* parsers or
-    misc.hindsight_chrome instead.
+    failure rather than a silent empty result; read the database with
+    table.table_schema, then table.table_query (sheet=<table>), or use plaso's
+    sqlite/* parsers or misc.hindsight_chrome for a timeline of it.
     """
     output_dir = output_dir or _case_exports_dir()
     if not output_dir:
@@ -1418,12 +1854,13 @@ def ez_sqlecmd(
         result, output_dir, before, "SQLECmd", suffix=".csv",
         hint="SQLECmd only parses databases it has a map for, matched by "
              f"filename against {maps_dir}. An unmapped or renamed database "
-             "produces nothing.")
+             "produces nothing.",
+        input_path=db_path)
 
 
 # ── bstrings ──────────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@mcp.tool(meta={"input_shape": "file"})
 @output_safe
 def ez_bstrings(
     target_path: str,
@@ -1503,7 +1940,10 @@ def ez_bstrings(
 
 # ── RLA (Registry Log Analysis) ──────────────────────────────────────────────
 
-@mcp.tool(meta={"input_names": ["SYSTEM", "SOFTWARE", "SAM", "SECURITY", "NTUSER.DAT", "UsrClass.dat", "*.hve"]})
+# rewrites_input: its output is its input written anew for another reader
+# (replayed hives), so a call of it shows no content of what it was given.
+@mcp.tool(meta={"input_shape": "either", "rewrites_input": True,
+                "input_names": ["SYSTEM", "SOFTWARE", "SAM", "SECURITY", "NTUSER.DAT", "UsrClass.dat", "*.hve"]})
 @output_safe
 def ez_rla(
     hive_path: str,

@@ -4,9 +4,10 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 
-def _fake_log(entries):
+def _fake_log(entries, phase="Triage"):
     fake = MagicMock()
     fake._entries = list(entries)
+    fake._current_phase = phase            # the log's phase, which the gate reads
     fake.last_n_window.return_value = list(entries)
     fake.gate_window.return_value = list(entries)
     fake.index.return_value = {

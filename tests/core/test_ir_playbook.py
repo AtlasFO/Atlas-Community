@@ -188,13 +188,15 @@ class TestSuspectDevice:
     precaution after the fact, because its owner's live estate is what the
     precautions protect."""
 
-    def _with_rows(self, d, engagement="examination", owner="suspect"):
+    def _with_rows(self, d, engagement="examination", owner="suspect", subject=""):
         text = (d / "CASE.md").read_text(encoding="utf-8")
         rows = "**Case ID:** CASE\n"
         if engagement:
             rows += f"**Engagement:** {engagement}\n"
         if owner:
             rows += f"**System owner:** {owner}\n"
+        if subject:
+            rows += f"**Subject:** {subject}\n"
         (d / "CASE.md").write_text(text.replace("**Case ID:** CASE\n", rows), encoding="utf-8")
         return d
 
@@ -203,6 +205,18 @@ class TestSuspectDevice:
         r = ir_playbook.seed_from_intake(d)
         assert r["seeded"] == [] and "suspect" in r["skipped"]
         assert "ransomware" in r["classes"]
+        assert build_catalog(d)["total"] == 0
+
+    def test_a_named_subject_with_no_owner_is_the_subjects_device(self, tmp_path):
+        """A brief that names a subject and no owner is the subject frame
+        (core.indicators.frame_for): examined after the fact, no class
+        precaution is seeded, as for a stated suspect owner."""
+        d = _case(tmp_path, "We suspect ransomware; files were encrypted.", owner="")
+        text = (d / "CASE.md").read_text(encoding="utf-8")
+        (d / "CASE.md").write_text(text.replace("**Case ID:** CASE\n", "**Case ID:** CASE\n**Engagement:** examination\n"
+                                                "**Subject:** Jane Doe\n"), encoding="utf-8")
+        r = ir_playbook.seed_from_intake(d)
+        assert r["seeded"] == [] and "after the fact" in r["skipped"]
         assert build_catalog(d)["total"] == 0
 
     def test_precautions_seeded_before_the_rows_are_dismissed(self, tmp_path):
@@ -215,9 +229,12 @@ class TestSuspectDevice:
         rows = {x["id"]: x for x in build_catalog(d)["recommendations"]}
         assert all(rows[i]["state"] == "dismissed" for i in seeded)
 
-    def test_a_seized_running_device_gets_acquisition_steps_only(self, tmp_path):
-        d = self._with_rows(_case(tmp_path, "We suspect ransomware; files were encrypted."),
-                            engagement="incident-response")
+    # The two ways into the subject frame: the owner stated, or no owner and
+    # a named subject.
+    @pytest.mark.parametrize("owner, subject", [("suspect", ""), ("", "Jane Doe")])
+    def test_a_seized_running_device_gets_acquisition_steps_only(self, tmp_path, owner, subject):
+        d = self._with_rows(_case(tmp_path, "We suspect ransomware; files were encrypted.", owner=""),
+                            engagement="incident-response", owner=owner, subject=subject)
         # Without a live evidence entry the device is an image: no seizure step.
         r0 = ir_playbook.seed_from_intake(d)
         assert not any("without powering it off" in x["action"] for x in build_catalog(d)["recommendations"])
@@ -239,8 +256,70 @@ class TestSuspectDevice:
         assert all(x["rationale"].startswith(ir_playbook.PRECAUTION_RATIONALE_PREFIXES) for x in rows)
         # Once the brief says the device is examined after the fact, the
         # acquisition rows are dismissed like any other precaution.
-        self._with_rows(d)
+        self._with_rows(d, owner=owner)
         assert sorted(ir_playbook.seed_from_intake(d)["dismissed"]) == sorted(r["seeded"] + r0["seeded"])
+
+    @pytest.mark.parametrize("live", [False, True])
+    @pytest.mark.parametrize("owner_rows, actor", [("**Subject:** Jane Doe\n", "subject named, no system owner"),
+                                                   ("**System owner:** suspect\n", "system owner: suspect")])
+    def test_a_brief_edited_into_the_subject_frame_dismisses_the_owner_rows(self, tmp_path, owner_rows, actor, live):
+        """The graph outlives a run: the rows Atlas derived for an owner
+        while the brief named a victim (class precautions, the estate-host
+        precaution, class steps from findings, ATT&CK mitigations) are
+        dismissed at the first start in the subject frame, by either way
+        in. The rows that frame records itself are never dismissed and
+        recorded again (a dismissed row does not block a restatement), so a
+        further start changes nothing."""
+        from core.evidence_links import empty_links, save_evidence_links
+        from core.recommendations import derive_from_claim, derive_from_finding_text
+        d = _case(tmp_path, "We suspect ransomware; files were encrypted.")
+        intake = ir_playbook.seed_from_intake(d)["seeded"]
+        text = "Files on CORP-FS01 were encrypted by ransomware (T1486)"
+        c = cg.add_claim(d, statement=text, confidence="CONFIRMED", host="CORP-FS01")["node_id"]
+        plan = derive_from_finding_text(d, c, text, host="CORP-FS01")["recorded"]
+        assert cg.set_claim_indicators(d, c, [{"type": "host", "value": "CORP-FS01", "side": "victim"}])["success"]
+        table = tmp_path / "mit.json"
+        table.write_text(json.dumps({
+            "mitigations": {"M1030": {"name": "Network Segmentation", "description": "Segment the network.",
+                                      "technique_ids": ["T1486"]}},
+            "by_technique": {"T1486": ["M1030"]}}), encoding="utf-8")
+        mitigation = derive_from_claim(d, c, mitigations_path=str(table))["recorded"]
+        mandatory = cg.add_recommendation(
+            d, action="Report the threat to the duty officer", phase="escalate", scope="estate", urgency="now",
+            source="prior_knowledge", mandatory=True,
+            rationale=f"{ir_playbook.MANDATORY_RATIONALE_PREFIX}: violence, from the case intake")["node_id"]
+        analyst = cg.add_recommendation(
+            d, action="Read the second disk of CORP-FS01", phase="investigate", scope="host", urgency="soon",
+            basis_ids=[c], source="recorded", rationale="the disk is unread", hosts=["CORP-FS01"])["node_id"]
+        def rows(state=None):
+            # The graph's rows: the catalog shows one row per restated step.
+            return {i: n for i, n in cg.load_graph(d)["nodes"].items() if n.get("kind") == "recommendation"
+                    and state in (None, n.get("response_state"))}
+        before = rows("open")
+        record = next(i for i, n in before.items() if "timestamped record" in n["statement"])
+        # One open row of every kind the frame change has to close.
+        assert set(plan) & set(before) and set(mitigation) <= set(before) and set(intake) <= set(before)
+        assert any("Preserve volatile state" in n["statement"] for n in before.values())
+        assert "MITRE ATT&CK mitigation" in before[mitigation[0]]["reasoning"]
+
+        brief = (d / "CASE.md").read_text(encoding="utf-8")
+        (d / "CASE.md").write_text(brief.replace("**System owner:** victim\n", owner_rows), encoding="utf-8")
+        if live:
+            links = empty_links("X")
+            links["entries"].append({"label": "LAPTOP", "kind": "live", "path": "", "host": "LAPTOP"})
+            save_evidence_links(d, links)
+        second = ir_playbook.seed_from_intake(d)
+        now = rows("open")
+        seizure = [i for i, n in now.items() if "without powering it off" in n["statement"]]
+        assert len(seizure) == (1 if live else 0) and second["seeded"] == seizure
+        assert set(now) == {record, mandatory, analyst, *seizure}
+        assert {x["id"] for x in build_catalog(d)["recommendations"] if x["state"] == "open"} == set(now)
+        assert sorted(second["dismissed"]) == sorted(set(before) - {record, mandatory, analyst})
+        assert all(rows()[i]["state_changed_by"] == actor for i in second["dismissed"])
+
+        third = ir_playbook.seed_from_intake(d)
+        assert third["seeded"] == [] and third["dismissed"] == []
+        assert set(rows("open")) == set(now) and len(rows()) == len(before) + len(seizure)
 
     def test_a_victim_examined_after_the_fact_is_seeded_as_a_live_incident(self, tmp_path):
         after = self._with_rows(_case(tmp_path, "We suspect ransomware; files were encrypted."),
@@ -458,6 +537,35 @@ class TestMandatoryEscalation:
         assert inc and all("legal counsel" in a for a in inc)
         assert any("being extorted" in a for a in sub) and not any("legal counsel" in a for a in sub)
 
+    @pytest.mark.parametrize("path", ["intake", "finding"])
+    def test_a_named_subject_with_no_owner_gets_the_subjects_extortion_steps(self, tmp_path, path):
+        """The subject frame has two ways in (core.indicators.frame_for) and
+        the escalation reads the frame, not the owner row: a brief naming a
+        subject and no owner records the subject's steps on both recording
+        paths, and a stated victim keeps the owner's whoever else the brief
+        names."""
+        from core.recommendations import derive_from_finding_text
+        text = "The chats show the user blackmailed a classmate with the photos"
+
+        def mandatory(owner):
+            d = _case(tmp_path / (owner or "none"),
+                      "The user is suspected of extorting a classmate by mail." if path == "intake" else "",
+                      owner=owner)
+            brief = (d / "CASE.md").read_text(encoding="utf-8")
+            (d / "CASE.md").write_text(brief.replace("**Case ID:** CASE\n", "**Case ID:** CASE\n**Subject:** Jane Doe\n"),
+                                       encoding="utf-8")
+            if path == "intake":
+                ir_playbook.seed_from_intake(d)
+            else:
+                c = cg.add_claim(d, statement=text, confidence="LIKELY", host="CORP-WS01")["node_id"]
+                derive_from_finding_text(d, c, text, host="CORP-WS01")
+            return [x["action"] for x in build_catalog(d)["recommendations"] if x["mandatory"]]
+
+        subject, victim = mandatory(""), mandatory("victim")
+        assert any(a == "Escalate the extortion to law enforcement now" for a in subject)
+        assert any("being extorted" in a for a in subject) and not any("legal counsel" in a for a in subject)
+        assert victim and all("legal counsel" in a for a in victim)
+
     def test_german_steps(self):
         steps = ir_playbook.baseline_steps("Er plante einen Anschlag auf die Schule.", "de", asserted=True)
         assert any("Strafverfolgungsbehörden" in s["action"] for s in steps if s["class"] == "violence")
@@ -602,3 +710,51 @@ class TestDefiningTechnique:
     def test_other_classes_ignore_techniques(self):
         assert "credential_compromise" in ir_playbook.classify(
             "Domain credentials were dumped from lsass", asserted=True, techniques=["T1021.002"])
+
+
+class TestActs:
+    """A class step is one act: two classes that ask for the same thing
+    share it, every other step is its own, and a row is its act by what the
+    plan wrote, by its verb, or by an older wording of the table."""
+
+    def test_the_isolate_and_block_steps_of_two_classes_are_one_act_each(self):
+        assert ir_playbook.act_id("ransomware", 0) == ir_playbook.act_id("malware", 0) == "isolate"
+        assert ir_playbook.act_id("exfiltration", 0) == ir_playbook.act_id("malware", 1) == "block"
+        assert ir_playbook.act_id("malware", 2) == "malware:2"
+        steps = ir_playbook.baseline_steps("A trojan was found.", asserted=True)
+        assert [s["act"] for s in steps if s["class"] == "malware"] == ["isolate", "block", "malware:2"]
+        # every merged step names an act the table words, with the selector its class steps have
+        for (cls, i), act in ir_playbook.STEP_ACTS.items():
+            assert ir_playbook.ACTS[act][4] == ir_playbook.STEP_OBJECTS[(cls, i)]
+
+    def test_a_merged_act_keeps_both_clauses_and_names_no_role(self):
+        for lang, keep in (("en", ("without powering them off", "memory")), ("de", ("ohne sie auszuschalten", "Arbeitsspeicher"))):
+            text = ir_playbook.ACTS["isolate"][3][lang]
+            assert all(k in text for k in keep)
+        for lang, keep in (("en", ("perimeter", "resolver", "outbound traffic")), ("de", ("Perimeter", "Resolver", "ausgehenden Verkehr"))):
+            text = ir_playbook.ACTS["block"][3][lang]
+            assert all(k in text for k in keep)
+            assert "command" not in text.lower() and "egress" not in text.lower()
+
+    def test_a_row_is_its_act_by_plan_verb_or_an_older_wording(self):
+        act_of = ir_playbook.act_of
+        assert act_of({"plan_act": "block", "verb": "anything"}) == "block"
+        for spec in (ir_playbook.CLASSES["ransomware"], ir_playbook.CLASSES["malware"]):
+            for lang in ("en", "de"):
+                assert act_of({"verb": spec["steps"][0][3][lang]}) == "isolate"
+        assert act_of({"verb": ir_playbook.CLASSES["exfiltration"]["steps"][2][3]["de"]}) == "exfiltration:2"
+        # an older wording of a step: most of its words are the table's
+        older = cg.recommendation_fingerprint(
+            "contain", "host", "Isolate the affected host and preserve its memory before a shutdown")
+        assert act_of({"verb": "", "fingerprint": older}) == "isolate"
+
+    def test_a_row_that_is_no_class_step_has_no_act(self):
+        act_of = ir_playbook.act_of
+        violence = ir_playbook.CLASSES["violence"]["steps"][0][3]["en"]
+        assert act_of({"verb": violence, "mandatory": True}) == "" and act_of({"verb": violence}) == ""
+        assert act_of({"verb": ir_playbook.UNIVERSAL[0][3]["en"]}) == ""
+        assert act_of({"verb": "Isolate CORP-WS01 from the network", "fingerprint": cg.recommendation_fingerprint(
+            "contain", "host", "Isolate CORP-WS01 from the network")}) == ""
+        assert act_of({"verb": "Harden the systems the finding names against T1486", "fingerprint":
+                       cg.recommendation_fingerprint("harden", "host", "Harden the systems the finding names against T1486")}) == ""
+        assert act_of({}) == ""

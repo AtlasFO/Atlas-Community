@@ -8,15 +8,16 @@ MFTECmd, PECmd, RECmd, common SIEM exports) call their time columns. Nothing
 here says what to look for in a table.
 
 Import rule: ``core.indicators`` imports this module, so this module never
-imports ``core.indicators``. Its one dependency is the timestamp parser of
-``core.evidence_index``, which imports neither.
+imports ``core.indicators`` when it is loaded. Its one load-time dependency
+is the timestamp parser of ``core.evidence_index``, which imports neither;
+_account asks core.indicators whether a value is a file when it is called.
 """
 from __future__ import annotations
 
 import collections
 import re
 from collections.abc import Iterable, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from core.evidence_index import _parse_timestamp
@@ -31,6 +32,15 @@ ECHO_KEYS: frozenset[str] = frozenset({
     "keywords", "search", "needle", "regex", "expression",
     "terms_with_no_row", "terms_matched_not_returned", "terms_not_settled", "distribution",
 })
+
+# Keys under which a native tool's result envelope carries the tool's own
+# words about its result (a note, a hint, a warning, the next step), by
+# lexical shape: note(s), hint(s), any *_note(s) or *_hint(s), message,
+# warning, next_step, guidance. Read case-sensitively, at the top level of
+# a native result that begins its output only, never in a row or an
+# interior window: evidence columns share these names (Plaso's message, an
+# l2tcsv notes column).
+GUIDANCE_KEY_RE = re.compile(r"(?:^|_)(?:note|hint)s?$|^(?:message|warning|next_step|guidance)$")
 
 # The time columns of published tool outputs, lower-cased, in preference
 # order: generic names, then the EZ tools' names (EvtxECmd, PECmd, RECmd,
@@ -72,18 +82,41 @@ def time_columns(headers: Sequence[str],
     return []
 
 
+# A Unix time count, as a whole cell: ten digits are seconds, thirteen are
+# milliseconds since 1970-01-01 UTC, an optional fraction dropped. With a
+# leading 1-9 each length spans 2001-09-09 to 2286-11-20, so the length names
+# the unit (format knowledge, like TIME_COLUMNS). Only a whole cell is read:
+# in free text a ten-digit number is a size, an id or a serial, which is why
+# the free-text parser never reads one. Other lengths stay unread: nine digits
+# would read Cocoa's 2001-based seconds as moments of the 1990s, seventeen and
+# eighteen are WebKit and FILETIME ticks, and a zero-padded run is a counter.
+_EPOCH_CELL_RE = re.compile(r"([1-9]\d{9}(?:\d{3})?)(?:\.\d+)?")
+
+
+def epoch_moment(text: str) -> str:
+    """The moment a cell holding only a Unix time count states, as an
+    ISO-8601 string (milliseconds floored to the second), or ""."""
+    m = _EPOCH_CELL_RE.fullmatch(str(text).strip())
+    if not m:
+        return ""
+    count = int(m.group(1))
+    seconds = count if len(m.group(1)) == 10 else count // 1000
+    return datetime.fromtimestamp(seconds, timezone.utc).replace(tzinfo=None).isoformat()
+
+
 def row_time(row: Sequence[str], cols: Sequence[int]) -> str:
     """The moment a row states in its time columns, as an ISO-8601 string
     (so a window or an order over rows is a string comparison), or "" when
     the cells hold no readable time. The cells are joined with a space, so
     Plaso's date and time read as one moment. A stated offset is converted
     to UTC; a slashed date reads month first (US order), the parser's
-    ceiling for a day-first export."""
+    ceiling for a day-first export. A cell that is only a Unix time count
+    reads as its UTC moment (epoch_moment)."""
     cells = [str(row[i]).strip() for i in cols if i < len(row)]
     text = " ".join(c for c in cells if c)
     if not text:
         return ""
-    return _parse_timestamp(text) or ""
+    return _parse_timestamp(text) or epoch_moment(text)
 
 
 # ── the row view: selection, layout, distribution ───────────────────────────
@@ -111,11 +144,43 @@ LOW_VALUE_COLUMNS = frozenset({"timezone", "macb", "short", "version", "inode", 
                                "format", "extra", "recordnumber", "eventrecordid", "processid",
                                "threadid", "level", "keywords", "extradataoffset",
                                "hiddenrecord", "chunknumber"})
-_EMPTY_CELLS = frozenset({"", "-", "None", "null"})
+# A cell that holds no value: empty, or a placeholder an export writes for
+# an empty one. The one definition, of the view (a column not shown) and of
+# the table tools (a column no row holds a value in: tools.tabular).
+EMPTY_CELLS = frozenset({"", "-", "None", "null"})
 
 
 def _fold(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+# The words of a header that give its column the path role (a cell names a
+# place on a disk or in a hive) or the account role: format knowledge of
+# the column names of published tool outputs (CommonPath, TargetFilename,
+# WorkingDirectory, FilesLoaded; UserName, FileOwner), like PATH_COLUMNS.
+_PATH_WORDS = frozenset({"path", "paths", "dir", "dirs", "directory", "directories", "folder",
+                         "folders", "location", "file", "files", "filename", "filepath"})
+_ACCOUNT_WORDS = frozenset({"user", "users", "account", "accounts", "owner", "owners",
+                            "principal", "principals", "logon", "login", "author", "creator",
+                            "sid"})
+# A header's words: split at non-alphanumerics and at case changes
+# ("TargetIDAbsolutePath" -> target, id, absolute, path); a digit stays
+# inside its word ("Path2" is no "path").
+_HEADER_WORD_RE = re.compile(r"[A-Z]+\d*(?=[A-Z][a-z])|[A-Z]?[a-z]+\d*|[A-Z]+\d*|\d+")
+
+
+def is_path_column(name: str) -> bool:
+    """Whether the column ``name`` holds paths: its folded name is in
+    PATH_COLUMNS or one of its words is a path word, and none of its words
+    names an account (a FileOwner column holds accounts)."""
+    words = {w.lower() for w in _HEADER_WORD_RE.findall(str(name))}
+    return not words & _ACCOUNT_WORDS and (_fold(name) in PATH_COLUMNS or bool(words & _PATH_WORDS))
+
+
+def is_account_column(name: str) -> bool:
+    """Whether the column ``name`` holds accounts: one of its words names
+    an account (UserName, TargetUserName, FileOwner, LogonAccount)."""
+    return any(w.lower() in _ACCOUNT_WORDS for w in _HEADER_WORD_RE.findall(str(name)))
 
 
 def source_columns(headers: Sequence[str]) -> list[str]:
@@ -154,9 +219,80 @@ def record_moment(row: dict) -> str:
     "YYYY-MM-DD HH:MM:SS", or "": its time columns picked from its own
     headers (a leading byte-order mark ignored) and its own cells as the
     sample."""
+    return record_moment_named(row)[1]
+
+
+def record_moment_named(row: dict) -> tuple[str, str]:
+    """record_moment with the name of the column the moment was read from
+    (a split date and time as "date + time"): ``(column, moment)``, both ""
+    when the row states no time. A row with several time columns (an MFT
+    row's created, modified and accessed times) states which one a quoted
+    moment is."""
     headers = [k.lstrip("\ufeff") if isinstance(k, str) else str(k) for k in row]
     cleaned = dict(zip(headers, row.values()))
-    return row_moment(cleaned, time_column_names(headers, [[cell(v) for v in cleaned.values()]]))
+    tcols = time_column_names(headers, [[cell(v) for v in cleaned.values()]])
+    moment = row_moment(cleaned, tcols)
+    return (" + ".join(tcols), moment) if moment else ("", "")
+
+
+# The columns of published parser, SIEM and session-broker exports that
+# name the account a row is about (EvtxECmd's UserName, Windows' TargetUserName
+# and SubjectUserName, QRadar's userName and identityUsername), compared
+# lower-cased: format knowledge, like TIME_COLUMNS. One list for every reader
+# that fills a user cell from a parser row.
+USER_COLUMNS: tuple[str, ...] = (
+    "username", "user", "targetusername", "subjectusername", "identityusername",
+)
+
+
+# EvtxECmd's maps for the logon and account events (its published
+# Maps/Security_*.map for 4624, 4625, 4634, 4648 and 4720) write the account
+# the event is about into a PayloadData cell as "Target: <domain>\<user>";
+# UserName then holds the subject (the service that logged the user on, or
+# "-\-" for a network logon). Format knowledge, like USER_COLUMNS.
+_TARGET_LABEL = "target: "
+_SID_SUFFIX_RE = re.compile(r"\s*\(S-1-[0-9-]+\)\s*$", re.I)
+_BARE_SID_RE = re.compile(r"S-1-[0-9-]+", re.I)
+# What exporters write where a record names no account.
+_NO_ACCOUNT = frozenset({"", "-", "-\\-", "\\-", "-\\", "n/a"})
+
+
+def _account(value: Any) -> str:
+    """A cell's text when it names an account, else "": without a trailing
+    " (S-1-...)", and never a placeholder, a bare SID, a value whose user
+    part holds no letter (a count or an id in a column named like an
+    account column), a program or script file (core.indicators
+    .account_is_a_file) or a sentence (more than two blanks; a display
+    name in an account column has at most two)."""
+    text = _SID_SUFFIX_RE.sub("", cell(value).strip())
+    if text.lower() in _NO_ACCOUNT or _BARE_SID_RE.fullmatch(text) or len(text) > 64 or text.count(" ") > 2:
+        return ""
+    if not any(ch.isalpha() for ch in text.replace("/", "\\").rsplit("\\", 1)[-1]):
+        return ""
+    from core.indicators import account_is_a_file
+    return "" if account_is_a_file(text) else text
+
+
+def account_cell(row: dict) -> str:
+    """The account a mapping row is about, or "". A PayloadData cell
+    labelled "Target: " first (see _TARGET_LABEL), when what follows is an
+    account and no path (at most one backslash, no drive and no slash: the
+    same label stands before a share or a process in other maps); then the
+    first USER_COLUMNS column, in that list's order, that names an account
+    (_account). One reader for every consumer of such rows: the timeline's
+    readers, the report's record rows, the cross-source reconciliation."""
+    low = {_clean(k): v for k, v in row.items() if isinstance(k, str)}
+    for name, value in low.items():
+        text = cell(value).strip()
+        if name.startswith("payloaddata") and text[:len(_TARGET_LABEL)].lower() == _TARGET_LABEL:
+            target = _account(text[len(_TARGET_LABEL):])
+            if target and target.count("\\") <= 1 and "/" not in target and ":" not in target:
+                return target
+    for name in USER_COLUMNS:
+        value = _account(low.get(name))
+        if value:
+            return value
+    return ""
 
 
 def split_alternatives(pattern: str | None, ignore_case: bool = True) -> list[tuple[str, re.Pattern]]:
@@ -184,6 +320,29 @@ def term_set(row: Any, alts: list[tuple[str, re.Pattern]]) -> set[int]:
     cells = ([str(v) for k, v in row.items() if k not in INTERNAL_KEYS and v]
              if isinstance(row, dict) else [str(row)])
     return {i for i, (_src, rx) in enumerate(alts) if any(rx.search(c) for c in cells)}
+
+
+def cells_of(row: Any) -> list[tuple[str, str]]:
+    """``(column, text)`` of every leaf of a row: a dict's values, the
+    values of dicts and lists nested in it under the key that holds them
+    (an event's EventData fields), the row's own bookkeeping keys left out;
+    a text row is one cell with no column."""
+    if not isinstance(row, (dict, list)):
+        return [("", str(row))] if row not in (None, "") else []
+    out: list[tuple[str, str]] = []
+
+    def walk(key: str, v: Any) -> None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                if k not in INTERNAL_KEYS:
+                    walk(str(k), x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(key, x)
+        elif v not in (None, ""):
+            out.append((key, str(v)))
+    walk("", row)
+    return out
 
 
 def select(n: int, times: list[str | None], term_sets: list[set[int]], groups: list[str],
@@ -285,7 +444,7 @@ class Layout:
             if h in self.tcols:
                 continue
             vals = [cell(r.get(h)) for r in rows]
-            if not [v for v in vals if v.strip() not in _EMPTY_CELLS]:
+            if not [v for v in vals if v.strip() not in EMPTY_CELLS]:
                 continue
             if len(set(vals)) == 1:
                 if _fold(h) not in LOW_VALUE_COLUMNS or _fold(h) == "timezone":

@@ -397,10 +397,15 @@ class Host:
     start (the stored probe by default: nothing changed)."""
 
     def __init__(self, monkeypatch, state="absent", daemons=(), start_ok=True, alive=(), container=None,
-                 outside=""):
+                 outside="", serve=b"", repaired=b"", repair_error="", held=()):
         self.state, self.daemons, self.start_ok = state, list(daemons), start_ok
         self.alive, self.container, self.outside = set(alive), container, outside
         self.started, self.stopped, self.unmounted, self.probed = [], [], [], []
+        # What the served view shows: the disk's bytes, and the bytes a
+        # view over the repair overlay shows; the overlays built.
+        self.serve, self.repaired, self.repair_error, self.overlays = serve, repaired, repair_error, []
+        self.held = set(held)
+        self.pid = 4241                      # the first start is pid 4242
         monkeypatch.setenv("ATLAS_RAW_VIEWS", "1")
         monkeypatch.setattr(rv, "host_support", lambda: "")
         monkeypatch.setattr(rv, "view_state", lambda p: self.state)
@@ -411,7 +416,10 @@ class Host:
         monkeypatch.setattr(rv, "fuse_unmount", self._unmount)
         monkeypatch.setattr(rv, "_start", self._start)
         monkeypatch.setattr(rv, "probe", self._probe)
-        monkeypatch.setattr(rv, "opened_outside", lambda pid, top_dir, proc="/proc": self.outside)
+        monkeypatch.setattr(rv, "opened_outside",
+                            lambda pid, top_dir, proc="/proc", allow=frozenset(): self.outside)
+        monkeypatch.setattr(rv, "_repair_overlay", self._repair_overlay)
+        monkeypatch.setattr(rv, "held_by_running_jobs", lambda root: set(self.held))
 
     def _probe(self, path):
         self.probed.append(path)
@@ -430,13 +438,25 @@ class Host:
         self.state = "absent"
         return True
 
+    def _repair_overlay(self, overlay, chain, offsets):
+        self.overlays.append((overlay, chain[0]["path"], list(offsets)))
+        if self.repair_error:
+            return self.repair_error
+        Path(overlay).write_bytes(b"QFI\xfb")
+        return ""
+
     def _start(self, chain, view):
         self.started.append((chain[0]["path"], view))
         if not self.start_ok:
             return "Failed to mount FUSE session to export"
         self.state = "live"
-        self.alive.add(4242)
-        self.daemons = [{"pid": 4242, "mountpoint": rv._norm(view), "source": chain[0]["path"]}]
+        self.pid += 1
+        self.alive.add(self.pid)
+        self.daemons = [{"pid": self.pid, "mountpoint": rv._norm(view), "source": chain[0]["path"],
+                         "files": [n["path"] for n in chain]}]
+        if self.serve:
+            over = os.path.basename(chain[0]["path"]) == rv.REPAIR_NAME
+            Path(view).write_bytes(self.repaired if over else self.serve)
         return ""
 
 
@@ -445,6 +465,7 @@ def test_a_live_recorded_view_is_reused_without_a_start(tmp_path, monkeypatch):
     root, entry, top = _case_with_container(tmp_path)
     view = rv.view_path(root, entry)
     entry["mount_result"] = {"raw_view": view, "raw_view_source": top, "raw_view_pid": 4242}
+    entry["container"]["repair_checked"] = True
     save_mount_plan(root, {"images": [entry]})
     host = Host(monkeypatch, state="live", alive={4242})
     assert live_raw_view(root, top) == view
@@ -775,9 +796,10 @@ def test_daemons_are_found_by_their_command_line(tmp_path):
     _proc(tmp_path, 302, ["/usr/bin/qemu-storage-daemon", "--blockdev", block, "--export",
                           f"type=fuse,id=w,node-name=top,mountpoint={view}2,writable=on"])
     found = rv.daemons(str(tmp_path / "proc"))
-    assert found == [{"pid": 300, "mountpoint": rv._norm(view), "source": "/ev/CORP-WS01.qcow2", "writable": False},
+    assert found == [{"pid": 300, "mountpoint": rv._norm(view), "source": "/ev/CORP-WS01.qcow2",
+                      "files": ["/ev/CORP-WS01.qcow2"], "writable": False},
                      {"pid": 302, "mountpoint": rv._norm(view + "2"), "source": "/ev/CORP-WS01.qcow2",
-                      "writable": "on"}]
+                      "files": ["/ev/CORP-WS01.qcow2"], "writable": "on"}]
 
 
 def test_stop_under_stops_the_case_daemons_by_command_line_and_spares(tmp_path, monkeypatch):
@@ -1081,13 +1103,29 @@ def test_processes_recording_views_at_once_keep_every_entry(tmp_path):
 
 # ── the evidence guard and a raw view's clock ─────────────────────────────
 
-def _served(monkeypatch, view: Path, source: str, *, writable=False, daemons: int = 1, mounts: int = 1):
-    """``view`` as qemu-storage-daemon pid 4242 of this user serves it."""
+def _served(monkeypatch, view: Path, source: str, *, writable=False, daemons: int = 1, mounts: int = 1,
+            pid: int = 4242):
+    """``view`` as qemu-storage-daemon ``pid`` of this user serves it."""
     mp = rv._norm(str(view))
     monkeypatch.setattr(rv, "daemons", lambda proc="/proc": [
-        {"pid": 4242, "mountpoint": mp, "source": source, "writable": writable}] * daemons)
+        {"pid": pid, "mountpoint": mp, "source": source, "writable": writable}] * daemons)
     monkeypatch.setattr(rv, "_proc_mounts", lambda: [(mp, "fuse", ["rw", "nosuid", "nodev"])] * mounts)
-    monkeypatch.setattr(rv, "held_files", lambda pid, proc="/proc": [source] if pid == 4242 else [])
+    monkeypatch.setattr(rv, "held_files", lambda p, proc="/proc": [source] if p == pid else [])
+
+
+def _stopped(monkeypatch, view: Path, *, stale: bool = False):
+    """The daemon is gone: the placeholder is a plain file again, or with
+    ``stale`` the mount is still in the table and answers no stat."""
+    monkeypatch.setattr(rv, "daemons", lambda proc="/proc": [])
+    monkeypatch.setattr(rv, "held_files", lambda p, proc="/proc": [])
+    mp = rv._norm(str(view))
+    monkeypatch.setattr(rv, "_proc_mounts", lambda: [(mp, "fuse", ["rw"])] if stale else [])
+    if stale:
+        monkeypatch.setattr(os, "lstat", lambda p, *a, **k: (_ for _ in ()).throw(OSError(107, "ENOTCONN"))
+                            if str(p) == str(view) else os.stat(p, *a, follow_symlinks=False, **k))
+
+
+VIEW_CHANGED = {"change": "raw view changed"}
 
 
 def test_the_evidence_guard_compares_a_live_views_source_in_its_place(tmp_path, monkeypatch):
@@ -1106,7 +1144,7 @@ def test_the_evidence_guard_compares_a_live_views_source_in_its_place(tmp_path, 
     _served(monkeypatch, view, source)
     cmd = ["fls", "-r", "-o", "2048", str(view)]
     before = evidence_guard.snapshot_evidence_refs(cmd)
-    assert str(view) not in before and {source, str(lock), str(other)} <= set(before)
+    assert evidence_guard._is_view(before[str(view)]) and {source, str(lock), str(other)} <= set(before)
     os.utime(view, ns=(1, 2))                         # the daemon's clock moves on
     assert evidence_guard.evidence_changes(before, cmd) == []
     for f in (source, str(lock), str(other)):        # the evidence behind it, the lock, a file beside it
@@ -1124,6 +1162,13 @@ def test_a_view_not_served_read_only_by_one_daemon_is_compared_as_itself(tmp_pat
     view = _write(tmp_path / "CASE" / "mnt" / "CORP-WS01" / "disk", b"x", size=16)
     _served(monkeypatch, Path(view), str(tmp_path / "CASE" / "evidence" / "CORP-WS01.qcow2"), **served)
     assert rv.view_sources(view) is None
+
+
+def test_a_served_view_names_its_daemon_and_its_files(tmp_path, monkeypatch):
+    view = _write(tmp_path / "CASE" / "mnt" / "CORP-WS01" / "disk", b"x", size=16)
+    source = str(tmp_path / "CASE" / "evidence" / "CORP-WS01.qcow2")
+    _served(monkeypatch, Path(view), source)
+    assert rv.view_sources(view) == (4242, [source])
 
 
 def test_only_a_disk_under_mnt_can_be_a_view(tmp_path, monkeypatch):
@@ -1145,10 +1190,83 @@ def test_a_path_the_second_snapshot_misses_is_read_again(tmp_path, monkeypatch):
     _served(monkeypatch, Path(view), source)
     cmd = ["fls", view]
     before = evidence_guard.snapshot_evidence_refs(cmd)
-    monkeypatch.setattr(rv, "daemons", lambda proc="/proc": [])
+    _stopped(monkeypatch, Path(view))
     changes = evidence_guard.evidence_changes(before, cmd)
     assert {"path": source, "change": "removed"} not in changes
-    assert [c["path"] for c in changes] == [view]     # the view itself is new to the comparison
+    assert [c["path"] for c in changes] == [view]     # marker against stat: the view changed, no source did
+    assert changes == [{"path": view, **VIEW_CHANGED}]
+
+
+def _view_case(tmp_path, monkeypatch):
+    from core import evidence_guard
+    root = tmp_path / "CASE"
+    source = _write(root / "evidence" / "CORP-WS01.qcow2", b"QFI\xfb", size=16)
+    view = _write(root / "mnt" / "CORP-WS01" / "disk", b"x", size=16)
+    return evidence_guard, Path(view), source
+
+
+def test_a_daemon_stopping_under_the_command_is_a_view_change_not_a_created_file(tmp_path, monkeypatch):
+    """Clean stop: the placeholder is a plain file again; stale stop: the
+    mount stays in the table and every stat fails. Neither is silent and
+    neither reads as a file appearing."""
+    eg, view, source = _view_case(tmp_path, monkeypatch)
+    cmd = ["fls", str(view)]
+    _served(monkeypatch, view, source)
+    before = eg.snapshot_evidence_refs(cmd)
+    _stopped(monkeypatch, view)
+    assert eg.evidence_changes(before, cmd) == [{"path": str(view), **VIEW_CHANGED}]
+    _stopped(monkeypatch, view, stale=True)
+    assert eg.snapshot_evidence_refs(cmd)[str(view)] is None
+    assert eg.evidence_changes(before, cmd) == [{"path": str(view), **VIEW_CHANGED}]
+
+
+def test_a_view_coming_up_under_the_command_is_a_view_change_not_a_created_source(tmp_path, monkeypatch):
+    eg, view, source = _view_case(tmp_path, monkeypatch)
+    cmd = ["fls", str(view)]
+    _stopped(monkeypatch, view)
+    before = eg.snapshot_evidence_refs(cmd)
+    assert source not in before
+    _served(monkeypatch, view, source)
+    assert eg.evidence_changes(before, cmd) == [{"path": str(view), **VIEW_CHANGED}]
+
+
+def test_a_daemon_restarting_with_the_same_files_is_a_view_change(tmp_path, monkeypatch):
+    eg, view, source = _view_case(tmp_path, monkeypatch)
+    cmd = ["fls", str(view)]
+    _served(monkeypatch, view, source, pid=4242)
+    before = eg.snapshot_evidence_refs(cmd)
+    _served(monkeypatch, view, source, pid=5555)
+    assert eg.evidence_changes(before, cmd) == [{"path": str(view), **VIEW_CHANGED}]
+
+
+def test_a_source_written_beside_a_view_change_is_still_modified(tmp_path, monkeypatch):
+    """A write to the evidence is reported in both directions: the daemon
+    stopping (the source is re-read) and the view coming up (the source was
+    named by the command, so its first snapshot holds its stat)."""
+    eg, view, source = _view_case(tmp_path, monkeypatch)
+    cmd = ["fls", str(view)]
+    _served(monkeypatch, view, source)
+    before = eg.snapshot_evidence_refs(cmd)
+    _stopped(monkeypatch, view)
+    os.utime(source, ns=(3, 4))
+    both = [{"path": source, "change": "modified"}, {"path": str(view), **VIEW_CHANGED}]
+    assert eg.evidence_changes(before, cmd) == both
+    cmd = ["cmp", str(view), source]
+    before = eg.snapshot_evidence_refs(cmd)
+    _served(monkeypatch, view, source)
+    os.utime(source, ns=(5, 6))
+    assert eg.evidence_changes(before, cmd) == both
+
+
+def test_a_view_the_second_snapshot_misses_is_read_again_as_a_view(tmp_path, monkeypatch):
+    """A served view whose key the second snapshot did not reach (a listing
+    past the cap) is re-read as a view, marker against marker: no change."""
+    eg, view, source = _view_case(tmp_path, monkeypatch)
+    cmd = ["fls", str(view)]
+    _served(monkeypatch, view, source)
+    before = eg.snapshot_evidence_refs(cmd)
+    monkeypatch.setattr(eg, "snapshot_evidence_refs", lambda c: {})
+    assert eg.evidence_changes(before, cmd) == []
 
 
 def test_held_files_are_the_regular_files_a_process_holds(tmp_path):
@@ -1163,20 +1281,20 @@ def test_held_files_are_the_regular_files_a_process_holds(tmp_path):
 # ── a VMDK's extents are checked before any qemu call ──────────────────
 
 def _sparse_with_descriptor(path: Path, extent_name: str, capacity: int = 8192, desc_size: int = 2,
-                            line: str = "") -> str:
+                            line: str = "", desc_sector: int = 1, lead: str = "") -> str:
     """A hosted sparse extent (KDMV) whose embedded descriptor names
-    ``extent_name`` (or holds ``line``): descriptor at sector 1. With
-    capacity 0 qemu reads that descriptor as a full one and opens its
-    extents."""
+    ``extent_name`` (or holds ``line``): descriptor at ``desc_sector``,
+    ``lead`` before its CID lines. With capacity 0 qemu reads that
+    descriptor as a full one and opens its extents."""
     head = bytearray(512)
     head[0:4] = b"KDMV"
     struct.pack_into("<I", head, 4, 1)
     struct.pack_into("<Q", head, 12, capacity)
-    struct.pack_into("<QQ", head, 28, 1, desc_size)
-    desc = ('# Disk DescriptorFile\nversion=1\nCID=0a1b2c3d\nparentCID=ffffffff\n'
+    struct.pack_into("<QQ", head, 28, desc_sector, desc_size)
+    desc = (f'# Disk DescriptorFile\n{lead}version=1\nCID=0a1b2c3d\nparentCID=ffffffff\n'
             f'createType="monolithicSparse"\n{line or f"RW 8192 SPARSE {chr(34)}{extent_name}{chr(34)}"}\n').encode()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(bytes(head) + desc.ljust(1024, b"\0") + bytes(2048))
+    path.write_bytes(bytes(head) + bytes(512 * (desc_sector - 1)) + desc.ljust(1024, b"\0") + bytes(2048))
     return str(path)
 
 
@@ -1235,11 +1353,16 @@ def test_opened_outside_counts_any_socket_the_daemon_holds(tmp_path, monkeypatch
     assert rv.opened_outside(123, str(folder), proc=str(tmp_path / "proc")) == "socket:[4242]"
 
 
-def _text_vmdk(path: Path, body: str) -> str:
+def _text_vmdk(path: Path, body: str, lead: str = "") -> str:
+    """A text descriptor; ``lead`` goes before its CID lines."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(('# Disk DescriptorFile\nversion=1\nCID=0a1b2c3d\nparentCID=ffffffff\n'
+    path.write_bytes(('# Disk DescriptorFile\n' + lead + 'version=1\nCID=0a1b2c3d\nparentCID=ffffffff\n'
                       'createType="monolithicFlat"\n' + body).encode())
     return str(path)
+
+
+# More than qemu's 10 KiB CID window, as comment lines.
+_PAST_CID_WINDOW = "# padding padding padding padding\n" * 340
 
 
 @pytest.mark.parametrize("form,words", [
@@ -1249,12 +1372,19 @@ def _text_vmdk(path: Path, body: str) -> str:
     ("a capacity-0 sparse file with descriptor size 0", "lies outside the image's folder"),
     ("a name over qemu's 511 bytes", "another way"), ("past the window with no NUL", "runs past"),
     ("a FIFO named by a capacity-0 sparse file", "not a regular file"),
-    ("a sparse extent holding a descriptor of its own", "a descriptor of its own")])
+    ("a sparse extent holding a descriptor of its own", "a descriptor of its own"),
+    ("CID lines after 11 KiB of comments", "10 KiB"),
+    ("a capacity-0 sparse file with its CID lines after 11 KiB of comments", "10 KiB"),
+    ("a sparse file whose descriptor starts at sector 2", "10 KiB from the file's start (from its second sector "
+                                                           "in a sparse file), up to the first NUL")])
 def test_an_extent_qemu_could_read_another_way_is_refused_before_any_qemu_call(tmp_path, monkeypatch, form, words):
     """qemu reads a descriptor with sscanf, up to 1 MiB, from a sparse file's
-    descriptor offset whatever its size field says: a check that reads any of
-    these forms otherwise lets qemu open a file outside the folder before the
-    check after the open can refuse. Each is refused from the file alone."""
+    descriptor offset whatever its size field says, and its CID lines from
+    the first 10 KiB at byte 0 (text) or 512 (sparse) up to the first NUL,
+    failing with no message when they are not there: a check that reads any
+    of these forms otherwise lets qemu open a file outside the folder before
+    the check after the open can refuse, or lets qemu fail with the cause
+    unnamed. Each is refused from the file alone."""
     q = FakeQemu({})
     monkeypatch.setattr(rv, "_qemu_info", q)
     ev = tmp_path / "ev"
@@ -1270,8 +1400,8 @@ def test_an_extent_qemu_could_read_another_way_is_refused_before_any_qemu_call(t
     elif form == "after 70 KiB of comments":
         _text_vmdk(top, "# padding padding padding padding\n" * 2100 + f'RW 2048 FLAT "{outside}" 0\n')
     elif form == "CR line ends":
-        top.write_bytes(('# Disk DescriptorFile\rversion=1\rcreateType="monolithicFlat"\r'
-                         f'RW 2048 FLAT "{outside}" 0\r').encode())
+        top.write_bytes(('# Disk DescriptorFile\rversion=1\rCID=0a1b2c3d\rparentCID=ffffffff\r'
+                         f'createType="monolithicFlat"\rRW 2048 FLAT "{outside}" 0\r').encode())
     elif form == "a capacity-0 sparse file with descriptor size 0":
         _sparse_with_descriptor(top, "../outside.bin", capacity=0, desc_size=0)
     elif form == "a name over qemu's 511 bytes":
@@ -1281,6 +1411,14 @@ def test_an_extent_qemu_could_read_another_way_is_refused_before_any_qemu_call(t
     elif form == "a FIFO named by a capacity-0 sparse file":
         os.mkfifo(ev / "queue.vmdk")
         _sparse_with_descriptor(top, "queue.vmdk", capacity=0)
+    elif form == "CID lines after 11 KiB of comments":
+        _text_vmdk(top, 'RW 2048 FLAT "CORP-WS01-flat.vmdk" 0\n', lead=_PAST_CID_WINDOW)
+    elif form == "a capacity-0 sparse file with its CID lines after 11 KiB of comments":
+        _sparse_with_descriptor(top, "CORP-WS01-flat.vmdk", capacity=0, lead=_PAST_CID_WINDOW)
+    elif form == "a sparse file whose descriptor starts at sector 2":
+        # qemu reads the CID window from sector 1, all zeros here: its strstr
+        # stops at the first NUL and never reaches the lines at sector 2.
+        _sparse_with_descriptor(top, "CORP-WS01-flat.vmdk", desc_sector=2)
     else:
         _sparse_with_descriptor(ev / "CORP-WS01-s001.vmdk", "../outside.bin", capacity=0)
         _text_vmdk(top, 'RW 8192 SPARSE "CORP-WS01-s001.vmdk"\n')
@@ -1302,7 +1440,11 @@ def test_extent_lines_in_the_strict_form_still_open(tmp_path, monkeypatch):
     long = _text_vmdk(ev / "CORP-WS02.vmdk", "# padding padding padding padding\n" * 2100
                       + 'RW 2048 FLAT "CORP-WS01-flat.vmdk" 0\n')
     rv.probe(long)
-    assert q.calls == [(top, "vmdk"), (long, "vmdk")]
+    # The CID lines at the top pass qemu's 10 KiB CID window however far
+    # below them the extent line sits.
+    late = _text_vmdk(ev / "CORP-WS03.vmdk", _PAST_CID_WINDOW + 'RW 2048 FLAT "CORP-WS01-flat.vmdk" 0\n')
+    rv.probe(late)
+    assert q.calls == [(top, "vmdk"), (long, "vmdk"), (late, "vmdk")]
 
 
 @pytest.mark.parametrize("kind", ["VMFSSPARSE", "SESPARSE", "FLAT"])
@@ -1318,3 +1460,813 @@ def test_an_extent_of_any_type_holding_a_descriptor_is_refused_before_any_qemu_c
     top = _text_vmdk(ev / "CORP-WS01.vmdk", f'RW 8192 {kind} "CORP-WS01-s001.vmdk"{" 0" if kind == "FLAT" else ""}\n')
     assert "a descriptor of its own" in rv.probe(top)["refused"]
     assert q.calls == []
+
+
+# ── a repaired view: an NTFS boot sector without its end marker ───────────
+
+def _ntfs_boot(marker: bool) -> bytes:
+    """An invented NTFS boot sector: OEM name, 512-byte sectors, 8 per
+    cluster, 100 sectors; the jump and the boot code zero, the end marker
+    present or not."""
+    b = bytearray(512)
+    b[3:11] = b"NTFS    "
+    b[11:13] = (512).to_bytes(2, "little")
+    b[13] = 8
+    b[40:48] = (100).to_bytes(8, "little")
+    if marker:
+        b[510:512] = b"\x55\xaa"
+    return bytes(b)
+
+
+def _stub_disk(marker: bool, start: int = 63) -> bytes:
+    """64 KiB: an MBR naming one NTFS partition at ``start``, its boot
+    sector with or without the end marker."""
+    mbr = bytearray(MBR)
+    mbr[446:462] = bytes([0x80, 0, 0, 0, 0x07, 0, 0, 0]) + struct.pack("<II", start, 100)
+    disk = bytearray(65536)
+    disk[:512] = mbr
+    disk[start * 512:start * 512 + 512] = _ntfs_boot(marker)
+    return bytes(disk)
+
+
+def _repaired_case(tmp_path, monkeypatch, **host) -> tuple[Path, dict, str, str, str, "Host"]:
+    root, entry, top = _case_with_container(tmp_path)
+    view = rv.view_path(root, entry)
+    overlay = rv.overlay_path(root, entry)
+    h = Host(monkeypatch, serve=_stub_disk(False), repaired=_stub_disk(True), **host)
+    return root, entry, top, view, overlay, h
+
+
+def test_a_containers_view_is_checked_once_and_restarted_over_the_repair_overlay(tmp_path, monkeypatch):
+    from core.mount_plan import load_mount_plan
+    root, entry, top, view, overlay, host = _repaired_case(tmp_path, monkeypatch)
+    assert rv.ensure(root, entry) == (view, "")
+    # The plain start, the check on the live view, the overlay, the restart.
+    assert host.started == [(top, view), (overlay, view)]
+    assert host.overlays == [(overlay, top, [63 * 512])]
+    img = load_mount_plan(root)["images"][0]
+    c, mr = img["container"], img["mount_result"]
+    assert c["repair"] == [63 * 512] and c["repair_checked"] is True and c["repair_overlay_fp"] == rv._fp(overlay)
+    assert mr["raw_view_source"] == top and mr["raw_view_top"] == overlay and mr["raw_view_pid"] == 4243
+    assert ("its NTFS boot sector at sector 63 lacks the 0x55AA end marker; the view restores those "
+            "two bytes and nothing else") in img["reason"]
+    assert "collection" not in img["reason"] and "next" not in img["reason"].lower()
+    # Up and checked: reused without a start, a probe or a check.
+    assert rv.ensure(root, entry) == (view, "")
+    assert len(host.started) == 2 and len(host.overlays) == 1
+    from core.mount_plan import live_raw_view
+    assert live_raw_view(root, top) == view
+
+
+def test_a_plain_daemon_on_an_entry_with_a_repair_is_replaced_never_adopted(tmp_path, monkeypatch):
+    from core.mount_plan import save_mount_plan
+    root, entry, top, view, overlay, host = _repaired_case(tmp_path, monkeypatch, state="live")
+    Path(overlay).parent.mkdir(parents=True)
+    Path(overlay).write_bytes(b"QFI\xfb")
+    entry["container"].update(repair=[63 * 512], repair_checked=True, repair_overlay_fp=rv._fp(overlay))
+    save_mount_plan(root, {"images": [entry]})
+    host.daemons = [{"pid": 77, "mountpoint": rv._norm(view), "source": top, "files": [top]}]
+    host.alive.add(77)
+    assert rv.ensure(root, entry) == (view, "")
+    assert 77 in host.stopped and host.started == [(overlay, view)]
+    assert host.overlays == []                       # the overlay on disk is the one recorded: kept
+
+
+def test_a_repaired_view_whose_daemon_died_restarts_over_the_existing_overlay(tmp_path, monkeypatch):
+    from core.mount_plan import load_mount_plan, save_mount_plan
+    root, entry, top, view, overlay, host = _repaired_case(tmp_path, monkeypatch, state="live")
+    Path(overlay).parent.mkdir(parents=True)
+    Path(overlay).write_bytes(b"QFI\xfb")
+    entry["container"].update(repair=[63 * 512], repair_checked=True, repair_overlay_fp=rv._fp(overlay))
+    entry["mount_result"] = {"raw_view": view, "raw_view_source": top, "raw_view_top": overlay,
+                             "raw_view_pid": 999}
+    save_mount_plan(root, {"images": [entry]})
+    assert rv.ensure(root, entry) == (view, "")      # no "files changed" failure: the repair keys are no probe keys
+    assert host.started == [(overlay, view)] and host.overlays == []
+    assert "view_error" not in load_mount_plan(root)["images"][0]["mount_result"]
+    # The overlay replaced by another file: rebuilt, never a silent plain view.
+    host.daemons, host.state = [], "absent"
+    Path(overlay).write_bytes(b"QFI\xfb" + b"\0")
+    assert rv.ensure(root, entry) == (view, "")
+    assert host.overlays == [(overlay, top, [63 * 512])] and host.started[-1] == (overlay, view)
+
+
+def test_the_probe_keys_leave_the_repair_out():
+    assert set(rv._PROBE_KEYS).isdisjoint({"repair", "repair_checked", "repair_error", "repair_overlay_fp"})
+
+
+def test_a_failed_overlay_build_leaves_the_plain_view_and_records_why(tmp_path, monkeypatch):
+    from core.mount_plan import load_mount_plan
+    root, entry, top, view, overlay, host = _repaired_case(tmp_path, monkeypatch,
+                                                           repair_error="qemu-io is not installed")
+    assert rv.ensure(root, entry) == (view, "")
+    assert host.started == [(top, view)]              # the plain daemon stays; no restart for nothing
+    img = load_mount_plan(root)["images"][0]
+    c = img["container"]
+    assert c["repair"] == [63 * 512] and c["repair_checked"] is True
+    assert c["repair_error"] == "qemu-io is not installed" and "repair_overlay_fp" not in c
+    assert img["mount_result"]["raw_view_top"] == top
+    assert ("no repaired view is served (qemu-io is not installed): the Sleuth Kit refuses it as it is"
+            in img["reason"])
+    # Not tried again on every read: the plain view is reused as recorded.
+    assert rv.ensure(root, entry) == (view, "")
+    assert len(host.started) == 1 and len(host.overlays) == 1
+
+
+def test_a_view_a_running_job_reads_is_restarted_for_the_repair_on_a_later_ensure(tmp_path, monkeypatch):
+    from core.mount_plan import load_mount_plan
+    root, entry, top, view, overlay, host = _repaired_case(tmp_path, monkeypatch)
+    host.held = {view}
+    assert rv.ensure(root, entry) == (view, "")
+    assert host.started == [(top, view)] and host.overlays == []
+    assert load_mount_plan(root)["images"][0]["container"]["repair"] == [63 * 512]   # the result is recorded
+    host.held = set()
+    assert rv.ensure(root, entry) == (view, "")
+    assert host.started == [(top, view), (overlay, view)]
+
+
+def test_a_view_that_cannot_be_read_for_the_check_stays_plain_and_unchecked(tmp_path, monkeypatch):
+    import core.artifact_kind as ak
+    from core.mount_plan import load_mount_plan
+    root, entry, top, view, overlay, host = _repaired_case(tmp_path, monkeypatch)
+    reads = []
+
+    def _unreadable(device):
+        reads.append(device)
+        raise OSError(errno.ENOTCONN, "Transport endpoint is not connected")
+
+    monkeypatch.setattr(ak, "unsigned_ntfs_boot_sectors", _unreadable)
+    assert rv.ensure(root, entry) == (view, "")
+    c = load_mount_plan(root)["images"][0]["container"]
+    assert "repair_checked" not in c and "Transport endpoint" in c["repair_error"]
+    assert host.started == [(top, view)] and reads == [view]
+    assert rv.ensure(root, entry) == (view, "") and reads == [view]      # not retried on every call
+
+
+def test_an_unchecked_live_view_is_checked_through_the_lock_once(tmp_path, monkeypatch):
+    # An entry from before the check (a live view, no repair_checked) is
+    # not reused as it is: the check runs once, then the fast path holds.
+    from core.mount_plan import load_mount_plan, save_mount_plan
+    root, entry, top = _case_with_container(tmp_path)
+    view = rv.view_path(root, entry)
+    entry["mount_result"] = {"raw_view": view, "raw_view_source": top, "raw_view_pid": 4242}
+    save_mount_plan(root, {"images": [entry]})
+    Path(view).parent.mkdir(parents=True)
+    Path(view).write_bytes(_stub_disk(True))         # a sound disk: nothing to repair
+    host = Host(monkeypatch, state="live", alive={4242},
+                daemons=[{"pid": 4242, "mountpoint": rv._norm(view), "source": top, "files": [top]}])
+    assert rv.ensure(root, entry) == (view, "") and not host.started and not host.probed
+    c = load_mount_plan(root)["images"][0]["container"]
+    assert c["repair_checked"] is True and c["repair"] == []
+
+
+def test_a_raw_image_with_a_stub_boot_sector_gets_a_view_and_a_sound_one_stays_as_it_was(tmp_path, monkeypatch, views):
+    from core.mount_plan import _classify_containers, _container_entry, save_mount_plan
+    root = Path(os.path.realpath(tmp_path))
+    ev = root / "evidence"
+    ev.mkdir()
+    stub, sound = ev / "CORP-WS01.dd", ev / "CORP-WS02.dd"
+    stub.write_bytes(_stub_disk(False))
+    sound.write_bytes(_stub_disk(True))
+    images = _entries(root, str(stub), str(sound))
+    before = {i["path"]: dict(i) for i in images}
+    _classify_containers(root, images)
+    by = {os.path.basename(i["path"]): i for i in images}
+    c = by["CORP-WS01.dd"]["container"]
+    assert c["format"] == "raw" and [n["path"] for n in c["chain"]] == [str(stub)]
+    assert c["repair"] == [63 * 512] and c["repair_checked"] is True and c["files"]
+    assert by["CORP-WS01.dd"]["reason"].startswith("raw disk image: tsk.*, plaso and the contents index read it "
+                                                   "through its read-only raw view mnt/CORP-WS01/disk; its NTFS "
+                                                   "boot sector at sector 63 lacks the 0x55AA end marker")
+    assert by["CORP-WS01.dd"]["image_type"] == "raw_or_container"
+    assert by["CORP-WS02.dd"] == before[str(sound)]                 # byte for byte what it was
+    assert by["CORP-WS02.dd"]["reason"].startswith("raw/container") and "container" not in before[str(sound)]
+    save_mount_plan(root, {"images": images})
+    assert _container_entry(root, stub) is not None and _container_entry(root, sound) is None
+
+
+def test_the_candidates_are_raw_and_dd_names_and_no_iso(tmp_path):
+    from core.mount_plan import _container_candidate
+    for name, want in (("a.raw", True), ("a.DD", True), ("a.iso", False), ("a.bin", False), ("a.vhdx", True)):
+        p = tmp_path / name
+        p.write_bytes(b"\0")
+        assert _container_candidate({"path": str(p), "media_role": "disk"}) is want, name
+
+
+def test_a_stub_listing_stays_settled_and_is_listed_again_once_the_repair_is_recorded(tmp_path, monkeypatch):
+    from core import contents_index as ci
+    from core.mount_plan import save_mount_plan, update_container
+    root = tmp_path / "CASE"
+    img = _write(root / "evidence" / "CORP-WS01.vmdk", b"KDMV")
+    container = {"format": "vmdk", "chain": [{"path": img, "format": "vmdk", "virtual_size": 8, "actual_size": 1}],
+                 "parts": [], "notes": [], "refused": "", "unsupported": "", "files": {img: "fp"}}
+    save_mount_plan(root, {"images": [{"path": img, "media_role": "disk", "action": "plan_only",
+                                       "container": container}]})
+    listing = {"rows": [], "listed": False, "complete": False, "volumes": [], "settled": True,
+               "reason": "no filesystem The Sleuth Kit can open",
+               "hint": "the NTFS boot sector at sector 63 lacks the 0x55AA end marker"}
+    calls = []
+
+    def _list(root, image, readable=None, reason="", progress=None):
+        calls.append(image)
+        return dict(listing, call_ids=[1])
+
+    monkeypatch.setattr(ci, "_list_image", _list)
+    monkeypatch.setattr(ci, "_readable", lambda root, image: (str(root / "mnt" / "CORP-WS01" / "disk"), ""))
+    monkeypatch.setattr(ci, "_trace_call_ids", lambda root: {1})
+    con = ci._connect(root, create=True)
+    out = {"listed": [], "failed": [], "kept": []}
+    ci._build_images(con, root, out)
+    ci._build_images(con, root, out)
+    con.commit()
+    assert len(calls) == 1                           # settled: the hint is beside the class, not in it
+    assert ci.failed_images(root) == [("evidence/CORP-WS01.vmdk", "no filesystem The Sleuth Kit can open; "
+                                       "the NTFS boot sector at sector 63 lacks the 0x55AA end marker")]
+    update_container(root, img, dict(container, repair=[63 * 512], repair_checked=True))
+    ci._build_images(con, root, out)
+    assert len(calls) == 2                           # the view changed: listed again through the repaired one
+
+
+def test_the_listing_failure_carries_the_marker_hint_beside_its_reason_class(tmp_path, monkeypatch):
+    from core import contents_index as ci
+    root = Path(os.path.realpath(tmp_path)) / "CASE"
+    img = root / "evidence" / "CORP-WS01.dd"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(_stub_disk(False))
+    monkeypatch.setenv("ATLAS_RAW_VIEWS", "0")
+    mmls = ("DOS Partition Table\nUnits are in 512-byte sectors\n\n"
+            "      Slot      Start        End          Length       Description\n"
+            "002:  000:000   0000000063   0000000162   0000000100   NTFS / exFAT (0x07)\n")
+
+    def _run(cmd, timeout):
+        if cmd[0] == "mmls":
+            return {"success": True, "stdout": mmls, "stderr": "", "exit_code": 0}
+        return {"success": False, "stdout": "", "stderr": "Cannot determine file system type", "exit_code": 1}
+
+    monkeypatch.setattr(ci, "_run", _run)
+    out = ci._list_image(root, str(img))
+    assert out["reason"] == "no filesystem The Sleuth Kit can open" and out["settled"] is True
+    assert out["hint"].startswith("The NTFS boot sector at sector 63 lacks the 0x55AA end marker (bytes 510-511 "
+                                  "hold 00 00). The Sleuth Kit and plaso refuse this volume as it is")
+    assert "Raw views are switched off" in out["hint"]
+
+
+@pytest.mark.parametrize("views, support, expect", [
+    ("0", "", "Raw views are switched off (ATLAS_RAW_VIEWS), so no repaired view serves it"),
+    ("1", "fusermount3 is not installed", "This host serves no raw views (fusermount3 is not installed), so no repaired view"),
+    ("1", "", "No repaired view of it is planned, so no repaired view serves it: mark the volume blocked with this reason."),
+])
+def test_a_tsk_read_of_a_stub_names_the_sector_and_why_no_view_serves_it(tmp_path, monkeypatch, views, support,
+                                                                        expect):
+    from unittest.mock import patch
+    import core.paths
+    from core.mount_plan import save_mount_plan
+    from tools.sleuthkit import tsk_fsstat
+    root = Path(os.path.realpath(tmp_path)) / "CASE"
+    img = root / "evidence" / "CORP-WS01.dd"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(_stub_disk(False))
+    save_mount_plan(root, {"images": [{"path": str(img), "media_role": "disk", "action": "plan_only"}]})
+    monkeypatch.setattr(core.paths, "active_case_dir", lambda: str(root))
+    monkeypatch.setenv("ATLAS_RAW_VIEWS", views)
+    monkeypatch.setattr(rv, "host_support", lambda: support)
+    mmls = ("DOS Partition Table\nUnits are in 512-byte sectors\n\n"
+            "      Slot      Start        End          Length       Description\n"
+            "002:  000:000   0000000063   0000000162   0000000100   NTFS / exFAT (0x07)\n")
+
+    def run(cmd, **kw):
+        if cmd[0] == "mmls":
+            return {"success": True, "stdout": mmls, "stderr": ""}
+        return {"success": False, "stdout": "", "stderr": "Cannot determine file system type"}
+
+    with patch("tools.sleuthkit.run", side_effect=run):
+        out = getattr(tsk_fsstat, "fn", tsk_fsstat)(str(img))
+    assert out["success"] is False and out["offset_sectors_used"] == 63
+    assert out["error"].startswith("The NTFS boot sector at sector 63 lacks the 0x55AA end marker")
+    assert expect in out["error"] and "hint" not in out
+    assert "collection" not in out["error"] and "write" not in out["error"] and "fix" not in out["error"]
+    # A sound sector at the offset: the failure as the tool reported it.
+    img.write_bytes(_stub_disk(True))
+    with patch("tools.sleuthkit.run", side_effect=run):
+        out = getattr(tsk_fsstat, "fn", tsk_fsstat)(str(img))
+    assert "hint" not in out and "error" not in out
+
+
+def test_a_tsk_read_through_a_plain_view_whose_repair_failed_names_the_error(tmp_path, monkeypatch):
+    from core.mount_plan import save_mount_plan
+    root = Path(os.path.realpath(tmp_path)) / "CASE"
+    img = root / "evidence" / "CORP-WS01.qcow2"
+    view = root / "mnt" / "CORP-WS01" / "disk"
+    view.parent.mkdir(parents=True)
+    img.parent.mkdir(parents=True)
+    img.write_bytes(b"QFI\xfb")
+    view.write_bytes(_stub_disk(False))
+    monkeypatch.setenv("ATLAS_RAW_VIEWS", "1")
+    monkeypatch.setattr(rv, "host_support", lambda: "")
+    save_mount_plan(root, {"images": [{"path": str(img), "basename": "CORP-WS01.qcow2", "stem": "CORP-WS01",
+                                       "mount_stem": "CORP-WS01", "media_role": "disk",
+                                       "container": {"format": "qcow2", "chain": [{"path": str(img), "format": "qcow2"}],
+                                                     "repair": [63 * 512], "repair_checked": True,
+                                                     "repair_error": "qemu-io is not installed"}}]})
+    hint = rv.repair_hint(root, str(img), str(view), 63 * 512)
+    assert hint.endswith("carries them unchanged. Its repaired view could not be built (qemu-io is not installed), "
+                         "so no repaired view serves it: mark the volume blocked with this reason.")
+
+
+def test_opened_outside_allows_the_repair_overlay_beside_the_view(tmp_path):
+    folder = tmp_path / "evidence"
+    folder.mkdir()
+    overlay = tmp_path / "mnt" / "CORP-WS01" / "repair.qcow2"
+    overlay.parent.mkdir(parents=True)
+    overlay.write_bytes(b"QFI\xfb")
+    fd = tmp_path / "proc" / "123" / "fd"
+    fd.mkdir(parents=True)
+    os.symlink(str(overlay), fd / "7")
+    assert rv.opened_outside(123, str(folder), proc=str(tmp_path / "proc")) == str(overlay)
+    assert rv.opened_outside(123, str(folder), proc=str(tmp_path / "proc"), allow={str(overlay)}) == ""
+
+
+def test_the_repair_overlay_is_built_by_qemu_img_and_qemu_io_on_the_checked_graph(tmp_path, monkeypatch):
+    top = str(tmp_path / "evidence" / "CORP-WS01.qcow2")
+    overlay = str(tmp_path / "mnt" / "CORP-WS01" / "repair.qcow2")
+    Path(overlay).parent.mkdir(parents=True)
+    chain = [{"path": top, "format": "qcow2", "virtual_size": 65536, "actual_size": 0}]
+    calls = []
+
+    def _sub(argv, **kw):
+        calls.append(argv)
+        if argv[0] == "qemu-img":
+            Path(overlay).write_bytes(b"QFI\xfb")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(rv.shutil, "which", lambda p: f"/usr/bin/{p}")
+    monkeypatch.setattr(rv.subprocess, "run", _sub)
+    assert rv._repair_overlay(overlay, chain, [63 * 512]) == ""
+    assert calls[0] == ["qemu-img", "create", "-q", "-f", "qcow2", overlay, "65536"]
+    io = calls[1]
+    assert io[:5] == ["qemu-io", "-c", f"write -P 0x55 {63 * 512 + 510} 1", "-c", f"write -P 0xaa {63 * 512 + 511} 1"]
+    graph = json.loads(io[5].removeprefix("json:"))
+    assert graph["file"]["filename"] == overlay and "read-only" not in graph
+    assert graph["backing"] == rv.node_graph(chain) and graph["backing"]["read-only"] is True
+    # Without qemu-io: the reason, no file left.
+    monkeypatch.setattr(rv.shutil, "which", lambda p: None if p == "qemu-io" else f"/usr/bin/{p}")
+    assert rv._repair_overlay(overlay, chain, [63 * 512]) == "qemu-io is not installed"
+
+    def _fail(argv, **kw):
+        return subprocess.CompletedProcess(argv, 1, "", "qemu-io: can't open: no such file")
+
+    monkeypatch.setattr(rv.shutil, "which", lambda p: f"/usr/bin/{p}")
+    monkeypatch.setattr(rv.subprocess, "run", _fail)
+    assert rv._repair_overlay(overlay, chain, [63 * 512]).startswith("the repair overlay could not be built (")
+    assert not os.path.exists(overlay)
+
+
+# ── a raw image without its repaired view, the overlay's one spelling, the
+#    retry after a plan build ─────────────────────────────────────────────
+
+def _raw_stub_case(tmp_path, monkeypatch) -> tuple[Path, Path, str]:
+    """A case whose one image is a raw .dd with a stub boot sector, its plan
+    written on a host that serves views: (root, image, view)."""
+    from core.mount_plan import _classify_containers, save_mount_plan
+    root = Path(os.path.realpath(tmp_path)) / "CASE"
+    img = root / "evidence" / "CORP-WS01.dd"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(_stub_disk(False))
+    monkeypatch.setenv("ATLAS_RAW_VIEWS", "1")
+    monkeypatch.setattr(rv, "host_support", lambda: "")
+    images = _entries(root, str(img))
+    _classify_containers(root, images)
+    assert images[0]["container"]["chain"] and "raw view" in images[0]["reason"]
+    save_mount_plan(root, {"images": images})
+    return root, img, rv.view_path(root, images[0])
+
+
+def test_a_raw_image_whose_view_this_host_cannot_serve_is_read_as_it_is(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    import core.paths
+    from core.mount_plan import (_classify_containers, _merge_prior_images, load_mount_plan, raw_device_for,
+                                 save_mount_plan)
+    from tools.sleuthkit import _tsk_readable, tsk_fsstat, tsk_mmls
+    root, img, view = _raw_stub_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(rv, "host_support", lambda: "fusermount3 is not installed")     # the case on another host
+    monkeypatch.setattr(core.paths, "active_case_dir", lambda: str(root))
+    # Before any plan build there: the read is not refused for want of the view.
+    assert raw_device_for(root, img) == (None, "") and _tsk_readable(str(img)) == (str(img), None)
+    assert raw_device_for(root, view) == (str(img), "")          # a call that named the view reads the image
+    # The plan build there: the entry reads as a raw image that never had a view.
+    fresh = _entries(root, str(img))
+    plain = fresh[0]["reason"]
+    images = _merge_prior_images(fresh, load_mount_plan(root)["images"])
+    _classify_containers(root, images)
+    save_mount_plan(root, {"images": images})
+    assert images[0]["reason"] == plain and "raw view" not in plain and images[0].get("status") != "access_failed"
+    mmls = ("DOS Partition Table\nUnits are in 512-byte sectors\n\n"
+            "      Slot      Start        End          Length       Description\n"
+            "002:  000:000   0000000063   0000000162   0000000100   NTFS / exFAT (0x07)\n")
+    ran = []
+
+    def run(cmd, **kw):
+        ran.append(cmd)
+        if cmd[0] == "mmls":
+            return {"success": True, "stdout": mmls, "stderr": ""}
+        return {"success": False, "stdout": "", "stderr": "Cannot determine file system type"}
+
+    with patch("tools.sleuthkit.run", side_effect=run):
+        table = getattr(tsk_mmls, "fn", tsk_mmls)(str(img))
+        out = getattr(tsk_fsstat, "fn", tsk_fsstat)(str(img), 63)
+    assert table["success"] is True and all(str(img) in c for c in ran)      # the image itself, every read
+    assert out["error"].startswith("The NTFS boot sector at sector 63 lacks the 0x55AA end marker")
+    assert "This host serves no raw views (fusermount3 is not installed)" in out["error"]
+    assert "img.vmdk_export_raw" not in out["error"] and "gate" not in out
+
+
+def test_a_raw_image_whose_view_does_not_start_is_read_as_it_is_and_never_marked_failed(tmp_path, monkeypatch):
+    from core.mount_plan import load_mount_plan, raw_device_for
+    root, img, view = _raw_stub_case(tmp_path, monkeypatch)
+    host = Host(monkeypatch, start_ok=False)
+    assert raw_device_for(root, img) == (None, "") and host.started
+    entry = load_mount_plan(root)["images"][0]
+    assert entry.get("status") != "access_failed" and "access_error" not in entry
+    assert entry["mount_result"]["view_error"].startswith(rv.START_FAILED)
+    hint = rv.repair_hint(root, str(img), str(img), 63 * 512)
+    assert "lacks the 0x55AA end marker" in hint and hint.endswith("mark the volume blocked with this reason.")
+    # A container is still refused with the reason: its bytes are not the disk's.
+    croot, centry, _top = _case_with_container(tmp_path / "c")
+    cview, why = rv.ensure(croot, centry)
+    assert cview is None and why.startswith(rv.START_FAILED)
+    assert load_mount_plan(croot)["images"][0]["status"] == "access_failed"
+
+
+def test_a_repaired_view_is_one_daemon_whatever_the_spelling_of_the_case_folder(tmp_path, monkeypatch):
+    from core.mount_plan import live_raw_view
+    real = tmp_path / "real"
+    real.mkdir()
+    os.symlink(str(real), str(tmp_path / "link"))
+    root, entry, top = _case_with_container(real)
+    linked = tmp_path / "link" / "CASE"
+    host = Host(monkeypatch, serve=_stub_disk(False), repaired=_stub_disk(True))
+    assert rv.ensure(root, dict(entry))[1] == "" and len(host.started) == 2      # plain, checked, the overlay
+    stops = list(host.stopped)
+    assert rv.overlay_path(linked, entry) == rv.overlay_path(root, entry)
+    assert rv.ensure(linked, dict(entry))[1] == "" and rv.ensure(root, dict(entry))[1] == ""
+    assert len(host.started) == 2 and host.stopped == stops                      # adopted, never restarted
+    assert live_raw_view(linked, top) and live_raw_view(root, top)
+
+
+def test_a_failed_repair_is_tried_again_after_the_next_plan_build_and_never_per_read(tmp_path, monkeypatch):
+    from core.mount_plan import _PROBE_VERSION, _classify_containers, load_mount_plan, save_mount_plan
+    root, entry, top = _case_with_container(tmp_path)
+    entry["container"].update(files={top: rv._fp(top)}, v=_PROBE_VERSION)       # a probe that stays current
+    save_mount_plan(root, {"images": [entry]})
+    view, overlay = rv.view_path(root, entry), rv.overlay_path(root, entry)
+    host = Host(monkeypatch, serve=_stub_disk(False), repaired=_stub_disk(True),
+                repair_error="the repair overlay could not be built (No space left on device)")
+    assert rv.ensure(root, entry) == (view, "") and rv.ensure(root, entry) == (view, "")
+    assert len(host.overlays) == 1                                               # not per read
+    host.repair_error = ""                                                       # the cause is gone
+    assert rv.ensure(root, entry) == (view, "") and len(host.overlays) == 1      # still not per read
+    plan = load_mount_plan(root)
+    probes = len(host.probed)                                                    # one per start so far
+    _classify_containers(root, plan["images"])                                   # the next plan build
+    assert "repair_error" not in plan["images"][0]["container"] and len(host.probed) == probes   # none of its own
+    save_mount_plan(root, plan)
+    assert rv.ensure(root, load_mount_plan(root)["images"][0]) == (view, "")
+    img = load_mount_plan(root)["images"][0]
+    assert len(host.overlays) == 2 and host.started[-1] == (overlay, view)
+    assert "repair_error" not in img["container"] and img["mount_result"]["raw_view_top"] == overlay
+    assert "the view restores those two bytes and nothing else" in img["reason"]
+
+
+def _overlay_start_fails(monkeypatch, host) -> None:
+    """Every start over the repair overlay fails; a plain start works."""
+    start = host._start
+
+    def _start(chain, v):
+        if os.path.basename(chain[0]["path"]) == rv.REPAIR_NAME:
+            host.started.append((chain[0]["path"], v))
+            return "Could not open the overlay"
+        return start(chain, v)
+
+    monkeypatch.setattr(rv, "_start", _start)
+
+def test_a_start_over_the_overlay_that_fails_serves_the_plain_view_and_records_why(tmp_path, monkeypatch):
+    from core.mount_plan import load_mount_plan
+    from core.report_assemble import _integrity_lines
+    root, entry, top, view, overlay, host = _repaired_case(tmp_path, monkeypatch)
+    _overlay_start_fails(monkeypatch, host)
+    assert rv.ensure(root, entry) == (view, "")
+    assert [s[0] for s in host.started] == [top, overlay, top]                   # plain, the overlay, plain again
+    img = load_mount_plan(root)["images"][0]
+    assert img["container"]["repair_error"] == "the repaired view did not start (Could not open the overlay)"
+    assert img.get("status") != "access_failed" and img["mount_result"]["raw_view_top"] == top
+    assert "no repaired view is served (the repaired view did not start" in img["reason"]
+    assert rv.ensure(root, entry) == (view, "") and len(host.started) == 3       # not per read
+    # The overlay was built and never served: the report claims no repaired view.
+    assert img["container"]["repair_overlay_fp"] and "repair_served" not in img and _integrity_lines(root) == []
+
+def test_a_repair_served_once_stays_on_record_when_a_later_start_fails_and_across_plan_builds(tmp_path, monkeypatch):
+    from core.mount_plan import _classify_containers, _merge_prior_images, load_mount_plan
+    from core.report_assemble import _integrity_lines
+    root, entry, top, view, overlay, host = _repaired_case(tmp_path, monkeypatch)
+    assert rv.ensure(root, entry) == (view, "")
+    assert load_mount_plan(root)["images"][0]["repair_served"] == [63 * 512]
+    host.daemons, host.state = [], "absent"                                      # its daemon died
+    _overlay_start_fails(monkeypatch, host)
+    assert rv.ensure(root, load_mount_plan(root)["images"][0]) == (view, "")
+    img = load_mount_plan(root)["images"][0]
+    assert img["container"]["repair_error"] and img["mount_result"]["raw_view_top"] == top    # plain again
+    assert img["repair_served"] == [63 * 512]
+    assert "sector 63 lacks the 0x55AA end marker" in _integrity_lines(root)[0]
+    # A plan build (a fresh scan merged with the prior entry, a probe that
+    # replaces the container record) leaves it.
+    scanned = {k: v for k, v in img.items() if k not in ("container", "mount_result", "repair_served")}
+    merged = _merge_prior_images([scanned], [img])
+    host.container = {k: v for k, v in img["container"].items() if not k.startswith("repair")}
+    _classify_containers(root, merged)
+    assert "repair" not in merged[0]["container"] and merged[0]["repair_served"] == [63 * 512]
+
+@pytest.mark.parametrize("served_before", [False, True])
+def test_one_ensure_stays_bounded_when_the_plan_cannot_be_written_and_the_overlay_start_fails(
+        tmp_path, monkeypatch, served_before):
+    import core.mount_plan as mp
+    root, entry, top, view, overlay, host = _repaired_case(tmp_path, monkeypatch)
+    if served_before:
+        assert rv.ensure(root, entry) == (view, "")
+        host.daemons, host.state = [], "absent"                                  # its daemon died
+    _overlay_start_fails(monkeypatch, host)
+
+    def _full(*a, **k):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(mp, "save_mount_plan", _full)                            # nothing this ensure learns is stored
+    n = len(host.started)
+    assert rv.ensure(root, mp.load_mount_plan(root)["images"][0]) == (view, "")
+    # The check's restart and the fallback keep the entry in hand: the
+    # overlay is tried once, the plain view started once after it.
+    assert [s[0] for s in host.started[n:]] == ([overlay, top] if served_before else [top, overlay, top])
+
+
+def test_resolve_path_on_a_stub_gets_the_explanation_in_place_of_the_folded_stderr(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    import core.paths
+    from core.mount_plan import save_mount_plan
+    from tools.sleuthkit import tsk_resolve_path
+    root = Path(os.path.realpath(tmp_path)) / "CASE"
+    img = root / "evidence" / "CORP-WS01.dd"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(_stub_disk(False))
+    save_mount_plan(root, {"images": [{"path": str(img), "media_role": "disk", "action": "plan_only"}]})
+    monkeypatch.setattr(core.paths, "active_case_dir", lambda: str(root))
+    monkeypatch.setenv("ATLAS_RAW_VIEWS", "0")
+
+    def run(cmd, **kw):
+        return {"success": False, "stdout": "", "stderr": "Cannot determine file system type", "exit_code": 1}
+
+    with patch("tools.sleuthkit.run", side_effect=run):
+        out = getattr(tsk_resolve_path, "fn", tsk_resolve_path)(str(img), "Windows/System32", 63)
+    assert out["error"].startswith("The NTFS boot sector at sector 63 lacks the 0x55AA end marker")
+    assert out["stderr"] == "Cannot determine file system type"
+    img.write_bytes(_stub_disk(True))                       # a sound sector: the tool's own words stand
+    with patch("tools.sleuthkit.run", side_effect=run):
+        out = getattr(tsk_resolve_path, "fn", tsk_resolve_path)(str(img), "Windows/System32", 63)
+    assert out["error"] == "Cannot determine file system type"
+
+
+_JOB = "20310304T101500_bulk_extractor_1_1"
+_MMLS_63 = ("DOS Partition Table\nUnits are in 512-byte sectors\n\n"
+            "      Slot      Start        End          Length       Description\n"
+            "002:  000:000   0000000063   0000000162   0000000100   NTFS / exFAT (0x07)\n")
+
+
+@pytest.fixture
+def held_stub(tmp_path, monkeypatch):
+    """A container whose repair at sector 63 is on record while the view
+    without it is up (its daemon exports the evidence) and a running
+    background job reads that view: (root, image, view, job folder)."""
+    import core.paths
+    from core.mount_plan import save_mount_plan
+    root = Path(os.path.realpath(tmp_path)) / "CASE"
+    img = root / "evidence" / "CORP-WS01.qcow2"
+    view = root / "mnt" / "CORP-WS01" / "disk"
+    view.parent.mkdir(parents=True)
+    img.parent.mkdir(parents=True)
+    img.write_bytes(b"QFI\xfb")
+    view.write_bytes(_stub_disk(False))
+    monkeypatch.setenv("ATLAS_RAW_VIEWS", "1")
+    monkeypatch.setattr(rv, "host_support", lambda: "")
+    monkeypatch.setattr(core.paths, "active_case_dir", lambda: str(root))
+    save_mount_plan(root, {"images": [{"path": str(img), "basename": "CORP-WS01.qcow2", "stem": "CORP-WS01",
+                                       "mount_stem": "CORP-WS01", "media_role": "disk",
+                                       "container": {"format": "qcow2", "chain": [{"path": str(img), "format": "qcow2"}],
+                                                     "repair": [63 * 512], "repair_checked": True}}]})
+    monkeypatch.setattr(rv, "daemons", lambda proc="/proc": [{"pid": 4242, "mountpoint": rv._norm(str(view)),
+                                                              "source": str(img)}])
+    job_dir = root / "analysis" / "jobs" / _JOB
+    job_dir.mkdir(parents=True)
+    runner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "tools.jobs_runner",
+                               str(job_dir)])
+    (job_dir / "meta.json").write_text(json.dumps({"job_id": _JOB, "supervisor_pid": runner.pid,
+                                                   "mnt_paths": [str(view)]}))
+    yield root, img, view, job_dir
+    runner.kill()
+    runner.wait()
+
+
+def test_a_read_at_a_volume_whose_repaired_view_a_job_holds_back_is_pending(held_stub, monkeypatch):
+    from core.mount_plan import _container_entry, update_container
+    root, img, view, job_dir = held_stub
+    text = rv.repair_pending(root, str(img), 63 * 512)
+    # The step and the job first (a failure latch keeps a message's start).
+    assert text.startswith(f"Run this read again after background job {_JOB} has ended: job.job_wait waits for it, "
+                           "and other evidence can be read first. The read was not run.")
+    assert "NTFS volume at sector 63" in text and "blocked" not in text and "bytes 510" not in text
+    assert rv.repair_pending(root, str(view), 63 * 512) == text          # the image named by its view
+    assert rv.jobs_reading(root, str(view)) == [_JOB] and rv.held_by_running_jobs(root) == {str(view)}
+    assert rv.repair_pending(root, str(img), 0) == ""                    # no repair on record at that sector
+    assert rv.repair_pending(None, str(img), 63 * 512) == ""
+    # The repaired view is the one up: nothing is pending.
+    entry = _container_entry(root, str(img))
+    plain = rv.daemons()
+    monkeypatch.setattr(rv, "daemons", lambda proc="/proc": [dict(plain[0], source=rv.overlay_path(root, entry))])
+    assert rv.repair_pending(root, str(img), 63 * 512) == ""
+    monkeypatch.setattr(rv, "daemons", lambda proc="/proc": list(plain))
+    # A repair that failed is the hint's to explain (the plain view stands).
+    update_container(root, img, dict(entry["container"], repair_error="qemu-io is not installed"))
+    assert rv.repair_pending(root, str(img), 63 * 512) == ""
+    update_container(root, img, entry["container"])
+    assert rv.repair_pending(root, str(img), 63 * 512) == text
+    # The job has ended: the next ensure starts the repaired view, the read runs.
+    (job_dir / "exit_code").write_text("0")
+    assert rv.repair_pending(root, str(img), 63 * 512) == "" and rv.jobs_reading(root, str(view)) == []
+
+
+def test_a_stub_read_on_the_plain_view_of_a_planned_repair_says_to_read_again(held_stub):
+    from core.mount_plan import _container_entry, update_container
+    root, img, view, job_dir = held_stub
+    # A reader that did not ask first, the job still running: the job is named.
+    hint = rv.repair_hint(root, str(img), str(view), 63 * 512)
+    assert hint.startswith(f"Run this read again after background job {_JOB} has ended: ")
+    (job_dir / "exit_code").write_text("0")
+    hint = rv.repair_hint(root, str(img), str(view), 63 * 512)
+    assert hint == ("Run this read again: the repaired view of the image starts with the next read. Atlas reads "
+                    "the NTFS volume at sector 63 through a repaired view of the image (its boot sector lacks the "
+                    "0x55AA end marker every tsk.* tool and plaso check first; the view restores it, the image "
+                    "file stays as received); this read ran on the view without the repair.")
+    # A stub the recorded repair does not cover is served by no repaired view.
+    entry = _container_entry(root, str(img))
+    update_container(root, img, dict(entry["container"], repair=[2048 * 512]))
+    hint = rv.repair_hint(root, str(img), str(view), 63 * 512)
+    assert hint.endswith("No repaired view of it is planned, so no repaired view serves it: mark the volume "
+                         "blocked with this reason.")
+
+
+def test_a_tsk_read_at_a_pending_volume_is_refused_before_it_runs(held_stub):
+    from unittest.mock import patch
+    from core.coverage_ledger import _failed_attempt
+    from core.middleware import _app_level_failure
+    from tools.sleuthkit import tsk_fsstat
+    root, img, view, job_dir = held_stub
+    ran: list[list[str]] = []
+
+    def run(cmd, **kw):
+        ran.append([str(c) for c in cmd])
+        if cmd[0] == "mmls":
+            return {"success": True, "stdout": _MMLS_63, "stderr": ""}
+        return {"success": False, "stdout": "", "stderr": "Cannot determine file system type", "exit_code": 1}
+
+    fsstat = getattr(tsk_fsstat, "fn", tsk_fsstat)
+    with patch("tools.sleuthkit.run", side_effect=run), \
+            patch("core.mount_plan.raw_device_for", return_value=(str(view), "")):
+        out = fsstat(str(img), 63)
+        assert ran == [] and out["success"] is False and out["gate"] == "image_format"
+        assert out["error"].startswith(f"Run this read again after background job {_JOB} has ended")
+        # The trace takes it as a gate's refusal: no failed read of the volume.
+        error, failure_class = _app_level_failure(out)
+        assert failure_class == "gate_refusal"
+        assert not _failed_attempt({"success": False, "failure_class": failure_class, "stderr": error})
+        # No offset named: the one volume is found, the read there is not run.
+        out = fsstat(str(img))
+        assert [c[0] for c in ran] == ["fsstat", "mmls"] and "63" not in ran[0]
+        assert out["gate"] == "image_format" and _JOB in out["error"]
+        # The job has ended: the read runs (a live host's ensure would have
+        # started the repaired view; here the plain bytes are still read).
+        (job_dir / "exit_code").write_text("0")
+        ran.clear()
+        out = fsstat(str(img), 63)
+        assert ran and ran[0][:3] == ["fsstat", "-o", "63"] and "gate" not in out
+        assert out["error"].startswith("Run this read again: the repaired view of the image starts with the next read.")
+
+
+def test_plaso_is_neither_run_nor_started_as_a_job_while_a_repair_is_pending(held_stub, monkeypatch):
+    """log2timeline reads the whole image: both sync tools and both job
+    starts answer with the pending refusal (any recorded repair), run
+    nothing and start no job, and proceed once the holding job has ended."""
+    from unittest.mock import MagicMock, patch
+    from core.call_memo import WAITS_FOR_JOBS
+    from core.execution_log import log
+    from core.mount_plan import _container_entry, update_container
+    from tools import jobs, plaso
+    root, img, view, job_dir = held_stub
+    log.configure("CASE", str(root / "analysis" / "CASE_trace.json"), save_session=False)
+    # A reader of the whole image: the lowest recorded repair is named.
+    whole = rv.pending_refusal(root, str(img))
+    assert whole == rv.pending_refusal(root, str(img), 63 * 512) and whole[WAITS_FOR_JOBS] == [_JOB]
+    entry = _container_entry(root, str(img))
+    update_container(root, img, dict(entry["container"], repair=[2048 * 512, 63 * 512]))
+    assert rv.pending_refusal(root, str(img)) == whole
+    assert "sector 2048" in rv.repair_pending(root, str(img), 2048 * 512)
+    update_container(root, img, entry["container"])
+    ran: list[list[str]] = []
+    deferred: list[str] = []
+
+    def run(cmd, **kw):
+        ran.append([str(c) for c in cmd])
+        return {"success": True, "stdout": "", "stderr": "", "exit_code": 0}
+
+    calls = [
+        (plaso.plaso_create_timeline, (str(img), str(root / "analysis" / "t.plaso"))),
+        (plaso.plaso_create_targeted, (str(img), str(root / "analysis" / "g.plaso"), "WindowsEventLogs")),
+        (jobs.job_start_plaso_timeline, (str(img), str(root / "analysis" / "jt.plaso"))),
+        (jobs.job_start_plaso_targeted, (str(img), str(root / "analysis" / "jg.plaso"), "WindowsEventLogs")),
+    ]
+    with patch("tools.plaso.run", side_effect=run), \
+            patch("tools.plaso.maybe_defer", side_effect=lambda kind, *a: deferred.append(kind)), \
+            patch("core.mount_plan.raw_device_for", return_value=(str(view), "")), \
+            patch("tools.jobs.subprocess.Popen", return_value=MagicMock(pid=12345)) as popen:
+        for tool, args in calls:
+            out = getattr(tool, "fn", tool)(*args)
+            assert out["success"] is False and out["gate"] == "image_format" and out[WAITS_FOR_JOBS] == [_JOB]
+            assert out["error"] == whole["error"]
+        assert ran == [] and deferred == [] and not popen.called
+        assert [d.name for d in (root / "analysis" / "jobs").iterdir()] == [_JOB]
+        # The job has ended: the sync tools run log2timeline on the view,
+        # the job starts write their job folders.
+        (job_dir / "exit_code").write_text("0")
+        for tool, args in calls:
+            out = getattr(tool, "fn", tool)(*args)
+            assert out["success"] is True and "gate" not in out
+        assert deferred == ["plaso_timeline", "plaso_targeted"]
+        assert [c[0] for c in ran] == ["log2timeline.py"] * 2 and all(c[-1] == str(view) for c in ran)
+        assert popen.call_count == 2 and len(list((root / "analysis" / "jobs").iterdir())) == 3
+
+
+def test_a_repeat_of_a_pending_refusal_is_not_called_a_refusal_that_cannot_pass(held_stub):
+    """The same read sent again while the job still runs (job.job_wait
+    returns before a long job ends) meets the same refusal: it still starts
+    with its step, the loop does not mark it a repeat to change or drop,
+    and no failure to diagnose is latched. The same result without the
+    jobs it waits for is marked and latched as any other refusal."""
+    from unittest.mock import patch
+    from core.call_memo import WAITS_FOR_JOBS
+    from tests.agent.test_call_once import _agent, _CountingBox
+    from tools.sleuthkit import tsk_fsstat
+    root, img, view, job_dir = held_stub
+    with patch("core.mount_plan.raw_device_for", return_value=(str(view), "")):
+        out = getattr(tsk_fsstat, "fn", tsk_fsstat)(str(img), 63)
+    assert out[WAITS_FOR_JOBS] == [_JOB]
+    pending = json.dumps(out, indent=2)
+    plain = json.dumps({k: v for k, v in out.items() if k != WAITS_FOR_JOBS}, indent=2)
+    args = {"image": str(img), "offset_sectors": 63}
+    a = _agent(_CountingBox([pending] * 3))
+    for turn in (1, 2, 3):
+        got = a._call_once("tsk_fsstat", dict(args), turn=turn)
+        assert got["result"] == pending and got["issue"] is None
+        assert json.loads(got["result"])["error"].startswith(f"Run this read again after background job {_JOB}")
+    b = _agent(_CountingBox([plain] * 2))
+    first = b._call_once("tsk_fsstat", dict(args), turn=1)
+    again = b._call_once("tsk_fsstat", dict(args), turn=2)
+    assert first["issue"] and "REPEATED REFUSAL (#2)" in again["result"]
+
+
+def test_a_listing_leaves_a_pending_volume_unlisted_and_unsettled(held_stub, monkeypatch):
+    from core import contents_index as ci
+    root, img, view, job_dir = held_stub
+    ran: list[str] = []
+
+    def _run(cmd, timeout):
+        ran.append(cmd[0])
+        if cmd[0] == "mmls":
+            return {"success": True, "stdout": _MMLS_63, "stderr": "", "exit_code": 0}
+        return {"success": False, "stdout": "", "stderr": "Cannot determine file system type", "exit_code": 1}
+
+    monkeypatch.setattr(ci, "_run", _run)
+    out = ci._list_image(root, str(img), readable=str(view))
+    assert "fls" not in ran and not out["listed"] and out["settled"] is False
+    assert out["reason"] == ci._REPAIR_PENDING and ci._REPAIR_PENDING not in ci._SETTLED_REASONS
+    assert out["hint"].startswith(f"Run this read again after background job {_JOB} has ended")
+    # Without the job the listing runs; on these plain bytes it is the
+    # filesystem's own failure, with the step that starts the repaired view.
+    (job_dir / "exit_code").write_text("0")
+    out = ci._list_image(root, str(img), readable=str(view))
+    assert "fls" in ran and out["hint"].startswith("Run this read again: the repaired view")
+
+
+def test_a_repaired_views_daemon_reports_the_overlay_as_its_top_and_the_evidence_below(tmp_path):
+    view = str(tmp_path / "CASE" / "mnt" / "CORP-WS01" / "disk")
+    overlay = str(tmp_path / "CASE" / "mnt" / "CORP-WS01" / rv.REPAIR_NAME)
+    block = json.dumps({"driver": "qcow2", "node-name": "top", "file": {"driver": "file", "filename": overlay},
+                        "backing": {"driver": "vhdx", "file": {"driver": "file", "filename": "/ev/CORP-WS01.vhdx"}}})
+    export = json.dumps({"type": "fuse", "mountpoint": view, "writable": False})
+    _proc(tmp_path, 300, ["/usr/bin/qemu-storage-daemon", "--daemonize", "--blockdev", block, "--export", export])
+    assert rv.daemons(str(tmp_path / "proc")) == [{"pid": 300, "mountpoint": rv._norm(view), "source": overlay,
+                                                   "files": [overlay, "/ev/CORP-WS01.vhdx"], "writable": False}]

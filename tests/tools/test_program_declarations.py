@@ -119,3 +119,23 @@ def test_a_tool_with_alternative_programs_is_available_when_either_exists():
         with patch("core.paths.tool_program", return_value=None):
             missing = tc.missing_binaries()
             assert missing and "rz-bin or r2" in missing[0][1]
+
+
+def test_a_program_that_resolves_and_cannot_start_is_not_installed():
+    """Every availability reader follows the one list: a Python program
+    that dies on an import marks its tool like an absent one."""
+    from unittest.mock import patch
+
+    import tools.tool_capabilities as tc
+
+    tool = sorted(n for n in tc._manifest_names() if "." in n)[0]
+    fault = "its Python module demo_absent_module is not installed"
+    with patch.dict(tc.EXTERNAL_BINARIES, {tool: ("demo.py|demo",)}, clear=True), \
+            patch("core.paths.tool_program", side_effect=lambda n, *a: f"/opt/demo/bin/{n}"):
+        with patch("core.paths.program_fault", side_effect=lambda p: fault if p.endswith("/demo.py") else ""):
+            assert tc.missing_binaries() == [(tool, "demo.py or demo")]
+            assert tc.unavailable_tools()[tool] == "program demo.py or demo not installed"
+            assert tool in tc._not_installed()
+            assert tc.is_installed(tool) is False
+        # The control: the same host with a program that starts.
+        assert tc.missing_binaries() == []

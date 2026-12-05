@@ -65,7 +65,13 @@ def case_needs_windows_session_auth(case_dir: str | os.PathLike | None) -> bool:
 
 
 def _load_trace_tool_blobs(root: Path) -> list[str]:
-    """Collect tool cmd / mcp_tool strings from the case trace (best-effort)."""
+    """What each tool call of the case trace was asked to run: its command,
+    tool names and the head of its argument record
+    (core.execution_log.searched_head), best-effort. The readers (the
+    event-log duties) take every word of it as a read of what it names, the
+    analyst's own included: a recorded leave of a log. The series check
+    reads the calls itself (core.source_sets.series_states)."""
+    from core.execution_log import searched_head
     analysis = root / "analysis"
     if not analysis.is_dir():
         return []
@@ -82,7 +88,7 @@ def _load_trace_tool_blobs(root: Path) -> list[str]:
         except OSError:
             continue
         for row in _iter_trace_rows(text):
-            e = row.get("entry") if isinstance(row.get("entry"), dict) else row
+            e = searched_head(row.get("entry") if isinstance(row.get("entry"), dict) else row)
             if not isinstance(e, dict):
                 continue
             if e.get("type") not in ("tool_call", None) and not e.get("cmd"):
@@ -164,6 +170,7 @@ def list_obligations(case_dir: str | os.PathLike | None) -> list[dict[str, Any]]
     try:
         from core.evidence_access import (
             media_entries,
+            open_call as _open_call,
             pending_media_open,
             profile_has_disk,
             winevt_search_attempted_in_cmds,
@@ -219,8 +226,8 @@ def list_obligations(case_dir: str | os.PathLike | None) -> list[dict[str, Any]]
                 "kind": "search",
                 "met": False,
                 "detail": (
-                    "Disk media still pending open — open image then search "
-                    "the Security event log before complete."
+                    f"Disk media still pending open ({_open_call(root, pending[0])}) — open the "
+                    "image then search the Security event log before complete."
                 ),
             })
 
@@ -306,14 +313,20 @@ def _artifact_value_obligations(root: Path) -> list[dict[str, Any]]:
         (waived, f"{waived} not opened with a recorded reason"),
         (failed, f"{failed} whose read failed")) if n)
     if unread:
+        # A page or a cut read some in part: still unread, said apart.
+        part = sum(1 for a in unread if a.get("read_in_part"))
+        head = ", ".join(x for x in (
+            f"{len(unread) - part} present and never opened" if len(unread) > part else "",
+            f"{part} read in part" if part else "") if x)
         out.append({
             "id": "high_value_artifacts_examined",
             "kind": "analysis",
             "met": False,
             "detail": (
-                f"{len(unread)} high-value artifact(s) present and never "
-                "opened: "
-                + ", ".join(f"{a['name']}({a['score']})" for a in unread[:6])
+                (f"{len(unread)} high-value artifact(s) present and never opened: " if not part else
+                 f"{len(unread)} high-value artifact(s) not read whole ({head}): ")
+                + ", ".join(f"{a['name']}({a['score']})" + (" read in part" if a.get("read_in_part") else "")
+                            for a in unread[:6])
                 + (f"; {settled}" if settled else "")
             ),
         })
@@ -397,10 +410,12 @@ def _ioc_pivot_obligations(root: Path) -> list[dict[str, Any]]:
     """Indicators found mid-run, and those the analyst named, must be
     carried across the evidence.
 
-    See core/ioc_pivots.py — a belief that names an IP, account or host
-    creates a search obligation against the relevant sources the case
-    actually holds, including other hosts' material; so does an indicator
-    in the brief's prior knowledge.
+    See core/ioc_pivots.py — with the estate count off, a belief that names
+    an IP, account or host creates a search obligation against the relevant
+    sources the case actually holds, including other hosts' material; so
+    does an indicator in the brief's prior knowledge. Under the estate
+    count (the default) nothing is owed: ``open_pivots`` is empty, and so
+    is this list.
     """
     try:
         from core.ioc_pivots import _ANALYST_ORIGIN, open_pivots

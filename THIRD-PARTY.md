@@ -42,6 +42,7 @@ relying on it.
 | construct | MIT | binary structures for odl.py (OneDrive sync logs) |
 | pycryptodome | BSD-2-Clause and public domain | AES for odl.py (OneDrive sync logs) |
 | libscca-python | LGPL-3.0-or-later | prefetch parsing — see *Points that need a decision* |
+| libesedb-python | LGPL-3.0-or-later | the thumbnail-id map from an ESE `Windows.edb` (`thumbcache.extract`) — see *Points that need a decision* |
 | pefile | MIT | PE triage |
 | usnparser | Apache-2.0 | `$UsnJrnl` parsing |
 | pyhindsight | Apache-2.0 | Chrome/Chromium profile parsing |
@@ -87,6 +88,7 @@ GIFT (Plaso), the Zeek OBS repository, the Microsoft package repository
 | RegRipper 4.0 | github.com/keydet89/RegRipper4.0 | see upstream |
 | Didier Stevens Suite (pdfid, pdf-parser) | github.com/DidierStevens/DidierStevensSuite | see upstream (per-tool terms) |
 | INDXParse | github.com/williballenthin/INDXParse | see upstream |
+| Vinetto (pip, pinned commit; fetched by install.sh, run as a separate program) | github.com/AtesComp/Vinetto | GPL-3.0 (see upstream) |
 | ccl_chromium_reader, ccl_simplesnappy (pip, pinned commits; with Brotli, zstd from PyPI) | github.com/cclgroupltd | MIT (Brotli MIT, zstd BSD) |
 | DensityScout | cert.at | see upstream (freeware) |
 | EZ Tools (Eric Zimmerman) | ericzimmerman.github.io | freeware, see upstream terms |
@@ -125,7 +127,8 @@ which Atlas as a whole counts as such a wrapper would ask more; this is the
 project's position, not legal advice. Full text:
 https://www.volatilityfoundation.org/license/vsl-v1.0
 
-**libscca-python (LGPL-3.0-or-later).** Imported by the prefetch fallback.
+**libscca-python and libesedb-python (LGPL-3.0-or-later).** Imported by the
+prefetch fallback and by `thumbcache.extract`'s map of an ESE search index.
 Installed by pip, not redistributed here, so nothing is owed today. If Atlas
 is ever shipped as a prebuilt image, container or bundled virtualenv, the
 LGPL's notice and relinking obligations apply to that artifact.

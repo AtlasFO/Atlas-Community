@@ -16,12 +16,15 @@ shows it statement by statement, with ids and the rules for reading it.
 answer the analyst reads is derived from exactly the beliefs you link. So:
 
 1. Record one conclusion with `claim.promote_conclusion(basis_ids=...)` naming every claim it rests on
-   - Record what the responder must do about it with `claim.record_recommendation` (one imperative `action`; `phase` contain|eradicate|recover|harden|investigate (a next examination step, a preservation or legal-process request)|escalate (a decision handed to others); `scope` host|network|estate; `urgency` now|soon|later; `basis_ids` = the claim/conclusion ids it rests on). Do this as findings land, not at report time: the Response view and the report's Recommendations section are projections of these nodes. An estate-scoped recommendation needs a basis beyond one host; a restatement folds into the existing one.
+   - Record what the responder must do about it with `claim.record_recommendation` (one imperative `action`; `phase` contain|eradicate|recover|harden|investigate (a next examination step, a preservation or legal-process request)|escalate (a decision handed to others); `scope` host|network|estate; `urgency` now|soon|later; `basis_ids` = the claim/conclusion ids it rests on). Do this as findings land, not at report time: the Response view and the report's Recommendations section are projections of these nodes. On a victim's estate (`System owner: victim`) the class steps (isolation, blocks, credential steps, log preservation, persistence removal, the owner's decisions) are derived from the CONFIRMED/LIKELY findings and kept current; `claim.list_recommendations` shows them, and you record only a step they do not say. An estate-scoped recommendation needs a basis beyond one host; a step already listed is not added again (`duplicate: true`).
    (what happened, on which host, when and by which mechanism, each part
    stated by a claim it cites).
    One conclusion per question, citing the claims it rests on.
 2. `misc.update_investigation_task(task_id, status="answered",
    related_claim_ids=[<conclusion id>, <supporting claim ids>])`.
+   When the question has several parts (the open work lists them as p1, p2, ...), the same call
+   names the belief that answers each part:
+   `parts={"p1": {"claim_ids": ["C0012"]}, "p2": {"claim_ids": ["C0015"]}}`.
 
 `answered` / `partial` without `related_claim_ids` is refused
 (`task_answer_unsupported`) and the refusal lists candidate ids. A question

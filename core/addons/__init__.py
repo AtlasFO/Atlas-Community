@@ -15,8 +15,8 @@ Addons still register through the same single stable integration point
 (``core.plugins.register_plugins`` → ``server.py``); this package only
 makes the *authoring* side easier.
 """
-from .sdk import (AFTER_TOOL_CALL, EVENTS, REPORT_FINALIZED, Addon,
+from .sdk import (AFTER_TOOL_CALL, EVENTS, REPORT_ASSEMBLING, REPORT_FINALIZED, Addon,
                   declares_event, hook, hooks_for, intel_reader, tool)
 
 __all__ = ["Addon", "tool", "hook", "intel_reader", "EVENTS", "AFTER_TOOL_CALL",
-           "REPORT_FINALIZED", "hooks_for", "declares_event"]
+           "REPORT_FINALIZED", "REPORT_ASSEMBLING", "hooks_for", "declares_event"]

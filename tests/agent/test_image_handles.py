@@ -85,6 +85,12 @@ def tb(case, monkeypatch):
     def tsk_resolve_path(image: str, fs_path: str, offset_sectors: int | None = None) -> dict:
         """Walk a path."""
         calls.append(("walk", {"image": image, "fs_path": fs_path}))
+        name = fs_path.rsplit("/", 1)[-1]
+        if name.startswith("Absent"):         # the walk's own answer for a name not there
+            return {"success": False, "gate": "path_not_found", "missing": name, "near": ["Absint.evtx"],
+                    "error": f"{name!r} not found under {fs_path.rsplit('/', 1)[0]}"}
+        if name.startswith("Unreadable"):
+            return {"success": False, "error": "Cannot determine file system type"}
         return {"success": True, "path": fs_path, "inode": "900-128-1", "type": "r/r"}
 
     ez = FastMCP("ez")
@@ -145,6 +151,28 @@ def test_a_handle_is_extracted_and_the_tool_reads_the_copy(case, tb):
     assert [c[0] for c in tb.calls] == ["parse"] and json.loads(out2)["read_from"]["reused"] is True
 
 
+def test_a_handle_copy_edited_to_the_same_size_is_extracted_again_and_names_the_file(case, tb):
+    """The copy a handle read extracts is registered with its sha256 (the
+    index hashes a file copy that comes without one): an edit in place
+    that keeps the size is another file, by name and for the next read of
+    the handle, which extracts the entry again."""
+    import hashlib
+    from core.evidence_identity import identify, reset_cache
+    tb.call("ez.evtxecmd", {"file_path": H})
+    rel = "analysis/extracted/corp-ws01/C/Windows/System32/winevt/Logs/Security.evtx"
+    src = ci.copy_source(case, rel)
+    assert src["sha256"] == hashlib.sha256(b"x" * 12).hexdigest()
+    reset_cache()
+    assert identify(case, rel) == {("entry", src["entry_id"]), ("file", rel)}
+    (case / rel).write_bytes(b"y" * 12)
+    reset_cache()
+    assert identify(case, rel) == {("file", rel)}
+    tb.calls.clear()
+    out, _ = tb.call("ez.evtxecmd", {"file_path": H})
+    assert [c[0] for c in tb.calls] == ["icat", "parse"] and json.loads(out)["read_from"]["reused"] is False
+    assert (case / rel).read_bytes() == b"x" * 12
+
+
 def test_the_copy_is_credited_to_its_entry(case, tb):
     from core.artifact_value import high_value_state
     before = {i["name"] for i in high_value_state(case)["items"]}
@@ -188,6 +216,23 @@ def test_refusals_name_what_the_case_has(case, tb):
 def test_an_unlisted_image_is_walked(case, tb):
     tb.call("ez.evtxecmd", {"file_path": "evidence/disk/corp-srv02.raw::Windows/System32/winevt/Logs/System.evtx"})
     assert [c[0] for c in tb.calls] == ["walk", "icat", "parse"]
+
+
+def test_an_absent_entry_is_the_lookups_answer_and_no_failure_debt(case, tb):
+    """A complete listing or a walk that says the name is not there words
+    one absence (ABSENT_CLAUSE): no failure latch. A walk that failed for
+    another reason keeps its text and stays a failure."""
+    from agent.tool_investigate import classify_tool_result
+    listed, _ = tb.call("ez.evtxecmd", {"file_path": "CORP-WS01::C/Windows/System32/winevt/Logs/Securty.evtx"})
+    assert ci.is_absence_refusal(listed) and classify_tool_result("ez_evtxecmd", listed) is None
+    walked, _ = tb.call("ez.evtxecmd", {"file_path": "evidence/disk/corp-srv02.raw::Windows/Logs/Absent.evtx"})
+    assert walked.startswith("ERROR: 'Windows/Logs/Absent.evtx' is not in the contents of evidence/disk/corp-srv02.raw: ")
+    assert "Near: Absint.evtx" in walked and classify_tool_result("ez_evtxecmd", walked) is None
+    failed, _ = tb.call("ez.evtxecmd", {"file_path": "evidence/disk/corp-srv02.raw::Windows/Logs/Unreadable.evtx"})
+    assert failed.startswith("ERROR: 'Windows/Logs/Unreadable.evtx' was not found in evidence/disk/corp-srv02.raw")
+    assert not ci.is_absence_refusal(failed)
+    assert classify_tool_result("ez_evtxecmd", failed)["kind"] == "tool_error"
+    assert [c[0] for c in tb.calls] == ["walk", "walk"]
 
 
 # ── 16: which parameters, the root folder, a mounted volume ───────────────
@@ -321,11 +366,11 @@ def test_a_mount_of_another_partition_is_not_read_in_place(case, tmp_path):
     (mnt / INNER).write_bytes(b"x")
     vol = [{"path": str(case / "evidence/disk/corp-ws01.raw"), "mount_point": str(mnt)}]
     plan = json.loads((case / ".atlas" / "mount_plan.json").read_text())
-    plan["images"][0]["mount_result"] = {"ntfs_offset_sectors": 206848}
+    plan["images"][0]["mount_result"] = {"volume_offset_sectors": 206848}
     (case / ".atlas" / "mount_plan.json").write_text(json.dumps(plan))
     with patch("core.mount_plan.mounted_volumes", return_value=vol):
         assert ci.resolve(case, f"corp-ws01.raw@0::{INNER}")["mounted_path"] == ""
-        plan["images"][0]["mount_result"] = {"ntfs_offset_sectors": 0}
+        plan["images"][0]["mount_result"] = {"volume_offset_sectors": 0}
         (case / ".atlas" / "mount_plan.json").write_text(json.dumps(plan))
         assert ci.resolve(case, f"corp-ws01.raw@0::{INNER}")["mounted_path"].startswith(str(mnt))
 
@@ -416,3 +461,188 @@ def test_prose_with_a_double_colon_in_a_path_parameter_is_refused_not_read(case,
     out, _ = tb.call("ez.evtxecmd", {"file_path": "notes on std::string usage"})
     assert out.startswith("ERROR:") and "names no image of this case" in out
     assert tb.calls == []
+
+
+# ── an entry 7-Zip listed (a UDF volume's) is copied by 7-Zip ─────────────
+
+def _udf_disc(case, monkeypatch, listing: str, extract):
+    """An Expert Witness image of a UDF disc, read through its raw device
+    and listed by 7-Zip as ``listing``; ``extract(base, path)`` is 7-Zip's
+    copy run and gives the result's fields. The calls seen are returned."""
+    from tests.core.test_artifact_kind_and_obligations import optical_volume
+    e01 = case / "evidence" / "disk" / "corp-disc01.E01"
+    e01.write_bytes(b"EVF\x09\x0d\x0a\xff\x00" + bytes(64))
+    dev = case / "mnt" / "corp-disc01" / "ewf" / "ewf1"
+    dev.parent.mkdir(parents=True)
+    dev.write_bytes(optical_volume((b"BEA01", b"NSR03", b"TEA01")))
+    plan = json.loads((case / ".atlas" / "mount_plan.json").read_text(encoding="utf-8"))
+    plan["images"].append({"path": str(e01), "media_role": "disk", "action": "plan_only", "image_type": "ewf",
+                           "mount_result": {"success": False, "ewf_device": str(dev)}})
+    (case / ".atlas" / "mount_plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    seen: list = []
+
+    def run(cmd, timeout, **kw):
+        seen.append((list(cmd), kw))
+        res = {"success": False, "stdout": "", "stderr": "", "exit_code": 1}
+        if cmd[:2] == ["7z", "l"]:
+            res = {"success": True, "stdout": "--\nPath = ewf1\nType = Udf\n\n----------\n" + listing, "exit_code": 0}
+        elif cmd[:2] == ["7z", "x"]:
+            res = {"stdout": "", "stderr": "", "exit_code": 0,
+                   **extract(Path(next(a[2:] for a in cmd if a.startswith("-o"))), cmd[-1])}
+            res["success"] = res["exit_code"] == 0
+        res["_atlas_call_id"] = elog.log.record_tool_call(cmd=" ".join(cmd), success=res["success"], truncated=False,
+                                                          retries=0, exit_code=res["exit_code"])
+        return res
+    monkeypatch.setattr(ci, "_run", run)
+    ci.build(case)
+    return seen
+
+
+def _write(base: Path, path: str, data: bytes) -> None:
+    (base / path).parent.mkdir(parents=True, exist_ok=True)
+    (base / path).write_bytes(data)
+
+
+NO_END = {"exit_code": 2, "stderr": "\nERRORS:\nHeaders Error\n\n"}       # a volume without its end anchor
+
+
+def test_a_copy_stands_on_an_error_of_the_volume_only_at_its_listed_size(case, tb, monkeypatch):
+    """7-Zip ends with exit code 2 on a volume it names an error of as a
+    whole and still writes each item whole: the copy at its listed size
+    stands and the read's note carries the error. A short copy, or an error
+    7-Zip names for the item, is no copy: it is removed and the read
+    refused."""
+    listing = ("Path = Logs\nFolder = +\n\nPath = Logs/App.evtx\nFolder = -\nSize = 12\n\n"
+               "Path = Logs/Short.evtx\nFolder = -\nSize = 12\n\nPath = Logs/Bad.evtx\nFolder = -\nSize = 12\n")
+
+    def extract(base, path):
+        _write(base, path, b"y" * (5 if "Short" in path else 12))
+        if "Bad" in path:
+            return {"exit_code": 2, "stderr": NO_END["stderr"] + f"ERROR: Data Error : {path}\n",
+                    "stdout": "Sub items Errors: 1\n"}
+        return NO_END
+    seen = _udf_disc(case, monkeypatch, listing, extract)
+    base = case / "analysis" / "extracted" / "corp-disc01"
+    _write(base, "Logs/App.evtx", b"old")                              # not this call's: removed before the copy
+    out, _ = tb.call("ez.evtxecmd", {"file_path": "corp-disc01::Logs/App.evtx"})
+    note = json.loads(out)["read_from"]
+    assert note["copied_with"] == "7-Zip reported on the volume: Headers Error" and note["reused"] is False
+    assert (base / "Logs" / "App.evtx").read_bytes() == b"y" * 12
+    assert ci.copy_source(case, str(base / "Logs" / "App.evtx"))["inner_path"] == "Logs/App.evtx"
+    for name, why in (("Short", "7-Zip reported: Headers Error"), ("Bad", "ERROR: Data Error : Logs/Bad.evtx")):
+        refused, _ = tb.call("ez.evtxecmd", {"file_path": f"corp-disc01::Logs/{name}.evtx"})
+        assert refused.startswith(f"ERROR: extracting corp-disc01::Logs/{name}.evtx failed") and why in refused
+        assert not (base / "Logs" / f"{name}.evtx").exists()
+        assert ci.copy_source(case, str(base / "Logs" / f"{name}.evtx")) is None
+    assert [c[0] for c in tb.calls] == ["parse"] and len([s for s in seen if s[0][:2] == ["7z", "x"]]) == 3
+
+
+@pytest.mark.parametrize("exit_code", [0, 2])
+def test_a_listed_name_with_a_parent_part_is_never_copied_or_removed(case, tb, monkeypatch, exit_code):
+    """A volume's own name with ".." parts would, joined to the extraction
+    folder, name a file of the case: the handle is refused before 7-Zip or
+    icat runs, whatever 7-Zip's exit would be; the case file is neither
+    taken for the copy nor removed, no copy is recorded, and the entry
+    stays in the listing."""
+    crafted = "a/../../../../CASE.md"
+    (case / "CASE.md").write_text("the case brief", encoding="utf-8")
+
+    def extract(base, path):                                           # 7-Zip drops the ".." parts of what it writes
+        _write(base, "/".join(p for p in path.split("/") if p != ".."), b"disc file")
+        return {"exit_code": exit_code, "stderr": NO_END["stderr"] if exit_code else ""}
+    seen = _udf_disc(case, monkeypatch, f"Path = a\nFolder = +\n\nPath = {crafted}\nFolder = -\nSize = 9\n", extract)
+    refused, _ = tb.call("ez.evtxecmd", {"file_path": f"corp-disc01::{crafted}"})
+    assert refused == "ERROR: " + ci.parent_part_refusal("evidence/disk/corp-disc01.E01", crafted)
+    assert "'..' part" in refused and "tsk_index_find" in refused
+    # A guessed name for the file parameter is renamed before the handle is read: the same refusal, no argument error.
+    assert tb.call("ez.evtxecmd", {"evtx_path": f"corp-disc01::{crafted}"})[0] == refused
+    assert (case / "CASE.md").read_text(encoding="utf-8") == "the case brief"
+    assert not [s for s in seen if s[0][:2] == ["7z", "x"]] and tb.calls == []
+    assert ci.copy_source(case, str(case / "CASE.md")) is None
+    assert ci.resolve(case, f"corp-disc01::{crafted}")["entry_id"]     # still an entry of the listing
+    # A path the walk gave (an image not listed) is held to the same rule: no icat.
+    refused, _ = tb.call("ez.evtxecmd", {"file_path": "corp-srv02.raw::Logs/../../../../CASE.md"})
+    assert "'..' part" in refused and [c[0] for c in tb.calls] == ["walk"]
+    assert (case / "CASE.md").read_text(encoding="utf-8") == "the case brief"
+
+
+def test_an_entry_without_an_inode_is_copied_by_7zip_from_the_images_device(case, tb, monkeypatch):
+    """The listing of a UDF disc (an Expert Witness image read through its
+    raw device) names no metadata address: the handle's file is copied by
+    7-Zip by its path, read from the device, into the copy target; a copy
+    7-Zip did not write is a failed extraction."""
+    listing = ("Path = Logs\nFolder = +\n\n"
+               "Path = Logs/App events.evtx\nFolder = -\nSize = 12\nModified = 2031-01-02 03:04:05\n\n"
+               "Path = Logs/-gone.evtx\nFolder = -\nSize = 7\n")
+
+    def extract(base, path):
+        if "gone" not in path:
+            _write(base, path, b"y" * 12)
+        return {"stdout": "Everything is Ok"}
+    seen = _udf_disc(case, monkeypatch, listing, extract)
+    dev = case / "mnt" / "corp-disc01" / "ewf" / "ewf1"
+    out, _ = tb.call("ez.evtxecmd", {"file_path": "corp-disc01::Logs/App events.evtx"})
+    base = case / "analysis" / "extracted" / "corp-disc01"
+    cmd, kw = next(s for s in seen if s[0][:2] == ["7z", "x"])
+    assert cmd == ["7z", "x", "-y", "-bd", "-spd", "-tUdf", f"-o{base}", "--", str(dev), "Logs/App events.evtx"]
+    assert kw["env"]["TZ"] == "UTC"
+    copy = base / "Logs" / "App events.evtx"
+    assert [c[0] for c in tb.calls] == ["parse"] and tb.calls[0][1]["file_path"] == str(copy)
+    note = json.loads(out)["read_from"]
+    assert note["copy"] == "analysis/extracted/corp-disc01/Logs/App events.evtx" and note["reused"] is False
+    assert note["extracted_by_call"] == _entry(note["extracted_by_call"])["call_id"]
+    assert ci.copy_source(case, str(copy))["inner_path"] == "Logs/App events.evtx"
+    failed, _ = tb.call("ez.evtxecmd", {"file_path": "corp-disc01::Logs/-gone.evtx"})
+    assert failed.startswith("ERROR: extracting corp-disc01::Logs/-gone.evtx failed") and "7-Zip" in failed
+    assert next(s for s in reversed(seen) if s[0][:2] == ["7z", "x"])[0][-3:] == ["--", str(dev), "Logs/-gone.evtx"]
+
+
+# ── a one-file tool on a folder handle: the files it names are callable ──
+
+def test_a_shape_refusal_of_a_folder_handle_names_files_a_call_reads_as_given(case, monkeypatch):
+    """The gate judges the folder copy a handle stands for; the files its
+    refusal names are paths of that copy, and a call on one passes."""
+    from core.input_kind import check_tool_input_kind
+    calls: list[str] = []
+    tsk, table = FastMCP("tsk"), FastMCP("table")
+
+    @tsk.tool
+    def tsk_recover(image: str, output_dir: str, dir_inode: int | None = None,
+                    offset_sectors: int | None = None) -> dict:
+        """Extract a folder."""
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        (Path(output_dir) / "TOOL.EXE-1A2B3C4D.pf").write_bytes(b"MAM\x04" + b"\0" * 60)
+        (Path(output_dir) / "runs.csv").write_text("name,count\nTOOL.EXE,2\n", encoding="utf-8")
+        cid = elog.log.record_tool_call(cmd=f"tsk_recover {image}", success=True, truncated=False, retries=0,
+                                        exit_code=0)
+        return {"success": True, "_atlas_call_id": cid}
+
+    @table.tool(meta={"input_shape": "file"})
+    def table_query(path: str) -> dict:
+        """Query one table."""
+        try:
+            check_tool_input_kind("table_table_query", {"path": path})
+        except ValueError as e:
+            return json.loads(str(e))
+        calls.append(path)
+        return {"success": True}
+
+    root = FastMCP("fixture")
+    root.mount(tsk, namespace="tsk")
+    root.mount(table, namespace="table")
+
+    class FakeServer:
+        mcp = root
+    monkeypatch.setitem(sys.modules, "server", FakeServer)
+    monkeypatch.setattr("tools.tool_capabilities._REGISTERED", None)
+    from agent.toolbox import Toolbox
+    box = Toolbox(loaded=("tsk", "table"))
+    out, _ = box.call("table.table_query", {"path": "corp-ws01::C/Windows/Prefetch"})
+    assert out.startswith("[corp-ws01::C/Windows/Prefetch was read from its copy]") and "wrong input shape" in out
+    body = json.JSONDecoder().raw_decode(out[out.index("{"):])[0]
+    named = body["discovery_next"]["arguments"]["path"]
+    # The table among the copy's files; the prefetch file is none its body reads.
+    assert named.endswith("analysis/extracted/corp-ws01/C/Windows/Prefetch/runs.csv") and calls == []
+    assert "reads 1 of the 2 files" in body["error"]
+    box.call("table.table_query", {"path": named})
+    assert calls == [named]

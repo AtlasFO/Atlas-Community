@@ -22,6 +22,10 @@ from core.envfile import env_flag
 TIER_RANK = {"UNCONFIRMED": 1, "SUSPECTED": 2, "LIKELY": 3, "CONFIRMED": 4}
 REVIEW_CAP = "LIKELY"
 _ID_RE = re.compile(r"[A-Z]\d{4,6}")
+# A claim's citation status and what it came with (core.claim_graph
+# ._set_citation_fields): a conclusion that keeps a claim's words carries
+# all three.
+_CITATION_KEYS = ("citation_status", "citation_detail", "citation_records")
 
 
 def door_on() -> bool:
@@ -108,7 +112,13 @@ def _bound_pass(nodes: dict) -> None:
         if node.get("kept_words") and len(basis) == 1:
             src, _cur = _successor(nodes, basis[0])
             if isinstance(src, dict) and src.get("citation_status"):
-                node["citation_status"] = src["citation_status"]
+                # The status with what it came with: the detail and the
+                # records name the rows the kept words rest on.
+                for key in _CITATION_KEYS:
+                    if src.get(key):
+                        node[key] = src[key]
+                    else:
+                        node.pop(key, None)
 
 
 def basis_changed(graph: dict, old_id: str, new_id: str = "") -> None:
@@ -152,6 +162,51 @@ def kept_words_basis(node: dict, nodes: dict) -> Optional[dict]:
             node.get("statement")):
         return src
     return None
+
+
+def basis_moved(node: dict, nodes: dict) -> tuple[list[tuple[str, str]], list[str]]:
+    """The bases a conclusion no longer stands on as it was recorded, and
+    the current beliefs it still rests on. The first list holds (basis id,
+    what became of it): "withdrawn", or, for the one basis whose words the
+    conclusion keeps, the id of the successor that states something else.
+    Both empty for any other node and with the door off.
+
+    A conclusion with such a basis is recorded again from its current basis
+    (promote with supersedes=), never re-validated: a re-read of evidence
+    shows nothing about a basis that is gone or that now says something
+    else. Ids sorted."""
+    if not door_on() or node.get("kind") != "conclusion":
+        return [], []
+    basis = [str(b) for b in node.get("basis_ids") or []]
+    moved: list[tuple[str, str]] = []
+    standing: list[str] = []
+    for b in basis:
+        cur_node, cur = _successor(nodes, b)
+        if not isinstance(cur_node, dict):
+            continue
+        if cur_node.get("status") == "withdrawn":
+            moved.append((cur, "withdrawn"))
+        else:
+            standing.append(cur)
+    if not moved and node.get("kept_words") and len(standing) == 1:
+        cur_node = nodes.get(standing[0]) or {}
+        if _norm(cur_node.get("statement")) != _norm(node.get("statement")):
+            # The words kept are those of the first basis in the line the
+            # door carried the conclusion along.
+            origin = str((node.get("basis_carried_from") or basis)[0])
+            moved.append((origin, standing[0]))
+    return sorted(moved), sorted(set(standing))
+
+
+def repromote_call(node_id: str, standing: list[str]) -> str:
+    """The call that records conclusion ``node_id`` again from the beliefs
+    it still rests on (basis_moved's second list), as the report gate and
+    the re-validation refusal name it."""
+    if not standing:
+        return (f"claim.promote_conclusion(basis_ids=<the finding that carries it now>, "
+                f"supersedes={node_id})")
+    words = ", statement=<what they show>" if len(standing) > 1 else ""
+    return f"claim.promote_conclusion(basis_ids={','.join(standing)}{words}, supersedes={node_id})"
 
 
 # ── the door ─────────────────────────────────────────────────────────────
@@ -368,30 +423,79 @@ def _absence_objections(statement: str, basis_nodes: list[dict], log, case_dir,
     return out
 
 
-def absence_scope_missing(node: dict, need_text: str, case_dir) -> list[str]:
-    """The case hosts a question's scope needs that an absence belief does
-    not cover (the absence scope rule above, applied to a belief that answers
-    a yes/no part "no"). The scope is the hosts ``need_text`` names, or every
-    case host when it names none. The belief covers the hosts its absence
-    sentences name; with none named, the host it was recorded on (a
-    host-scoped claim), else every case host. Empty when the case lists no
-    hosts."""
+def _absence_named(node: dict, hosts: list[str]) -> Optional[list[str]]:
+    """The hosts of ``hosts`` an absence belief says it holds for: those
+    its absence sentences name (forensic_citation.names_host: a short name
+    two hosts share names neither); with none named, the host it was
+    recorded on, by any name that host owns (WS01 for CORP-WS01), for a
+    host-scoped claim. None when it names no host and is recorded on none
+    (or as an estate claim)."""
     from tools._gates.universal_from_truncated import _P_ABSENCE_RE, _universal_sentences, is_prescription
-    from core.forensic_citation import host_mentioned
-    hosts = _case_hosts(case_dir)
-    if not hosts:
-        return []
-    need = [h for h in hosts if host_mentioned(h, need_text or "")] or hosts
+    from core.forensic_citation import names_host
     statement = str(node.get("statement") or "")
     sentences = [x for x in _universal_sentences(statement)
                  if _P_ABSENCE_RE.search(x) and not is_prescription(x)] or [statement]
-    covered = {h for h in hosts if any(host_mentioned(h, x) for x in sentences)}
-    if not covered:
-        own = str(node.get("host") or "")
-        covered = ({h for h in hosts if h.casefold() == own.casefold()}
-                   if own and node.get("scope") != "estate" else set(hosts))
-    return [h for h in need if h not in covered]
+    covered = [h for h in hosts if any(names_host(h, x, hosts) for x in sentences)]
+    own = str(node.get("host") or "")
+    if covered or not own or node.get("scope") == "estate":
+        return covered or None
+    return [h for h in hosts if names_host(h, own, hosts)]
 
+
+def absence_reads(node: dict, hosts: Iterable[str]) -> list[str]:
+    """The hosts of ``hosts`` an absence belief's searches read: the labels
+    of its read stamps (``call_hosts``, one list per call, a call over
+    several hosts with each of them), of the calls the analyst cited when
+    the node names them (``analyst_call_ids``): a call Atlas located or
+    filled in shows rows that match the words, which is no search that
+    found nothing. Empty for a belief with no such stamp on any of them.
+    Limit: a record that cites no call takes the lineage the record path
+    infers, and its stamps count."""
+    stamps = node.get("call_hosts") if isinstance(node.get("call_hosts"), dict) else {}
+    cited = {str(c) for c in node.get("analyst_call_ids") or [] if c}
+    if cited:
+        stamps = {k: v for k, v in stamps.items() if str(k) in cited}
+    read = {str(h).casefold() for labels in stamps.values() if isinstance(labels, list) for h in labels if h}
+    return [h for h in dict.fromkeys(hosts) if h and h.casefold() in read]
+
+
+def absence_cover(node: dict, hosts: Iterable[str]) -> Optional[list[str]]:
+    """The hosts of ``hosts`` an absence belief holds for: the hosts it
+    names or was recorded on (_absence_named) that its searches read
+    (absence_reads), the same reach the door asks of a conclusion's
+    absence. A belief whose stamps name none of ``hosts`` is judged by
+    what it names alone (limit: an absence recorded with no cited read, a
+    claim.add_claim one among them). None when it names no host and is
+    recorded on none: what such an absence covers is the caller's rule."""
+    hosts = [h for h in dict.fromkeys(hosts) if h]
+    named = _absence_named(node, hosts)
+    read = absence_reads(node, hosts)
+    return named if named is None or not read else [h for h in named if h in read]
+
+
+def absence_unread(node: dict, hosts: Iterable[str]) -> tuple[list[str], list[str]]:
+    """What absence_cover drops, for the refusal that says so: (the hosts
+    the absence names or was recorded on that its searches did not read,
+    the hosts they read); both empty when it drops none."""
+    hosts = [h for h in dict.fromkeys(hosts) if h]
+    read = absence_reads(node, hosts)
+    unread = [h for h in _absence_named(node, hosts) or [] if h not in read] if read else []
+    return (unread, read) if unread else ([], [])
+
+
+def absence_hosts_missing(node: dict, need_text: str, hosts: Iterable[str]) -> list[str]:
+    """The hosts ``need_text`` names (every host when it names none) that
+    an absence belief does not cover (absence_cover, applied to a belief
+    that answers a yes/no part "no"; an absence over no stated host covers
+    every host here, the rule for a question that is on no single host).
+    Empty when ``hosts`` is."""
+    from core.forensic_citation import hosts_named
+    hosts = [h for h in dict.fromkeys(hosts) if h]
+    if not hosts:
+        return []
+    need = hosts_named(need_text or "", hosts) or hosts
+    cover = absence_cover(node, hosts)
+    return [] if cover is None else [h for h in need if h not in cover]
 
 _VERDICT_RE = re.compile(r"VERDICT\W{0,12}(SUPPORTED|CHALLENGED|UNCERTAIN)", re.I)
 
@@ -409,12 +513,17 @@ def _evaluated(statement: str, log) -> bool:
     return bool(m and m.group(1).upper() == "SUPPORTED")
 
 
-def _statement_gates(statement: str, tier: str, basis_nodes: list[dict], log) -> list[dict]:
+def _statement_gates(statement: str, tier: str, basis_nodes: list[dict], log,
+                     nodes: Optional[dict] = None) -> list[dict]:
     """The record-time gates that judge a statement, on a conclusion
     context built from the bases. Plumbing and finding-shape gates and the
     evidence-strength contract are not run (the tier is bounded instead).
-    Prescription sentences are left out of the universal gate's text."""
-    from tools._gates import GateContext, contracts, quoted_text_grounding, universal_from_truncated
+    Prescription sentences are left out of the universal gate's text. The
+    host-count gate reads the bases with their own current bases
+    (_expanded): a conclusion on a conclusion counts the hosts its bases'
+    bases sight, a withdrawn one none (as claim_graph.belief_hosts)."""
+    from tools._gates import (GateContext, contracts, host_count_grounding, quoted_text_grounding,
+                              universal_from_truncated)
     from tools._gates.mitre_technique_validation import check as mitre_check
     cited, analyst, located, support = [], [], [], []
     for n in basis_nodes:
@@ -432,7 +541,7 @@ def _statement_gates(statement: str, tier: str, basis_nodes: list[dict], log) ->
             tested_hypothesis_id="", log=log, idx=log.index(), window=log.last_n_window(30),
             reason_window=log.gate_window(30), input_call_ids=list(dict.fromkeys(cited)),
             analyst_call_ids=list(dict.fromkeys(analyst)), located_call_ids=list(dict.fromkeys(located)),
-            supporting_evidence="\n".join(s for s in support if s), host=host)
+            supporting_evidence="\n".join(s for s in support if s), host=host, basis_nodes=list(basis_nodes))
     from tools._gates.universal_from_truncated import _universal_sentences, is_prescription
     prescriptions = [s for s in _universal_sentences(statement) if is_prescription(s)]
     universal_text = statement
@@ -444,6 +553,14 @@ def _statement_gates(statement: str, tier: str, basis_nodes: list[dict], log) ->
         if hit:
             out.append(hit)
     ctx = ctx_for(statement)
+    from core.claim_graph import CURRENT_BELIEF_STATUSES
+    top = {id(n) for n in basis_nodes}
+    current = [n for n in _expanded(basis_nodes, nodes or {})
+               if id(n) in top or n.get("status") in CURRENT_BELIEF_STATUSES | {"needs_review"}]
+    counted = GateContext(**{**ctx.__dict__, "notes": {}, "basis_nodes": current})
+    hit = host_count_grounding.check(counted)
+    if hit:
+        out.append(hit)
     for check in (quoted_text_grounding.check, mitre_check):
         hit = check(ctx)
         if hit:
@@ -514,7 +631,7 @@ def promote(case_dir, *, basis_ids: str = "", statement: str = "", confidence: s
         cap = "" if _evaluated(statement, log) else REVIEW_CAP
         if log is not None:
             bound_for_gates = _weaker(_weaker(requested, worst), cap or "CONFIRMED")
-            refusals += _statement_gates(statement, bound_for_gates, basis_nodes, log)
+            refusals += _statement_gates(statement, bound_for_gates, basis_nodes, log, nodes)
     if refusals:
         # Every objection at once, so one corrected call can clear them all.
         out = {"success": False, "gate": refusals[0].get("gate") or "conclusion_basis",
@@ -539,7 +656,13 @@ def promote(case_dir, *, basis_ids: str = "", statement: str = "", confidence: s
     if revise:
         extra["supersedes"] = revise[0]
     if kept and first.get("citation_status"):
-        extra["citation_status"] = first["citation_status"]
+        extra.update({key: first[key] for key in _CITATION_KEYS if first.get(key)})
+    if bound == "CONFIRMED":
+        # Every basis of a CONFIRMED conclusion is CONFIRMED: it carries the
+        # evaluation of the first that has one, so a conclusion can stand as
+        # the basis of the evidence frame (core.indicators.evidence_frame_qualifies).
+        extra["evaluate_call_id"] = next(
+            (n["evaluate_call_id"] for n in basis_nodes if n.get("evaluate_call_id")), None)
     res = add_node(case_dir, kind="conclusion", statement=statement, confidence=bound,
                    host=str(first.get("host") or ""), scope=str(first.get("scope") or "host"),
                    evidence=evidence, reasoning=reasoning or str(first.get("reasoning") or ""),
@@ -548,9 +671,10 @@ def promote(case_dir, *, basis_ids: str = "", statement: str = "", confidence: s
     if not res.get("success"):
         return res
     nid = res.get("node_id")
-    if revise and nid:
-        supersede(case_dir, revise[0], nid, reason="revised through the conclusion door")
+    revised = supersede(case_dir, revise[0], nid, reason="revised through the conclusion door") if revise and nid else {}
     out = {"success": True, "node_id": nid, "kind": "conclusion", "confidence": bound, "basis_ids": basis}
+    if revised.get("task_parts_not_answered"):
+        out["task_parts_not_answered"] = revised["task_parts_not_answered"]
     if bound != requested:
         if TIER_RANK[worst] <= TIER_RANK.get(cap or "CONFIRMED", 4):
             out["note"] = (f"recorded at {bound}: a conclusion is no stronger than its weakest basis "
@@ -558,6 +682,21 @@ def promote(case_dir, *, basis_ids: str = "", statement: str = "", confidence: s
         else:
             out["note"] = (f"recorded at {bound}: its words are not one basis claim's own, and no "
                            "reason.evaluate_finding of this statement found it SUPPORTED.")
+    # A scale word in the statement above the tier it is recorded at: the
+    # report prints both side by side. A note, never a refusal: the tier
+    # moves after record time too, and every reader holds its own text.
+    from core.tier_words import above, wording_note
+    words = above(statement, bound)
+    if words:
+        if bound == requested:
+            why = " (the tier asked for)"
+        elif TIER_RANK[worst] <= TIER_RANK.get(cap or "CONFIRMED", 4):
+            why = f" (its weakest basis {by} is {worst})"
+        else:
+            why = " (no reason.evaluate_finding of this statement found it SUPPORTED)"
+        out["tier_language_warning"] = wording_note(
+            "statement", words, bound, why,
+            f"Reword the statement to that grade with claim.promote_conclusion(supersedes={nid}, ...).")
     if revise:
         out["supersedes"] = revise[0]
     return out

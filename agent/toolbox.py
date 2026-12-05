@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.envfile import env_int
+from core.shown_rows import HEAD_NOTES_RE
 
 # Namespaces exposed from the first turn when no evidence profile is available.
 # With a case profile, ``suggested_core_namespaces`` replaces this so we do not
@@ -58,7 +59,8 @@ CONTROL_TOOLS = frozenset({
 
 TOOL_OUTPUT_LIMIT = env_int("ATLAS_AGENT_TOOL_OUTPUT_LIMIT", 12000)
 # OpenAI chat.completions rejects tool arrays longer than 128. Other providers
-# may be looser; override via env when needed. Refuse loads that would exceed
+# may be looser: their profile declares the limit ([request] max_tools, see
+# hard_tool_cap), or the env overrides it. Refuse loads that would exceed
 # this rather than aborting the run on the next LLM turn.
 MAX_OPENAI_TOOLS = env_int("ATLAS_AGENT_MAX_OPENAI_TOOLS", 128)
 
@@ -379,6 +381,33 @@ def _path_param(name: str) -> bool:
     return is_path_param(name)
 
 
+def _hidden_mount_paths(arguments: dict) -> tuple[dict, list[str]]:
+    """Path arguments under a mounted filesystem that the mount does not
+    show, rewritten to the image handle of the one entry the index lists
+    there (core.contents_index.hidden_mount_handle), with a note each: the
+    file is then read through the image like any handle."""
+    try:
+        from core.contents_index import hidden_mount_handle, image_handles_on
+        from core.paths import active_case_dir
+        case = active_case_dir()
+        if not case or not image_handles_on():
+            return arguments, []
+    except Exception:  # noqa: BLE001
+        return arguments, []
+    out, notes = dict(arguments or {}), []
+    for k, v in (arguments or {}).items():
+        if not isinstance(v, str) or not _path_param(k):
+            continue
+        try:
+            handle, inner = hidden_mount_handle(case, v)
+        except Exception:  # noqa: BLE001
+            handle, inner = "", ""
+        if handle:
+            out[k] = handle
+            notes.append(f"{k}: read through the image as {handle}: the mount does not show {inner}")
+    return out, notes
+
+
 def _handles_in(arguments: dict) -> tuple[list[tuple[str, int | None, str]], list[str]]:
     """(param, list index or None, handle) for every handle in a path
     parameter, and the names of other parameters that hold a value whose
@@ -440,19 +469,42 @@ def take_shown_source() -> str:
     return src
 
 
-def _note_shown(tool: str, arguments: dict, data, shown_row_ids=None, text: str | None = None) -> None:
+def take_shown_records() -> tuple[list, list | None, list[str]] | None:
+    """The records the last call on this thread showed the model, the
+    records its result returned (None: no row list), as data with every
+    cell whole, and the payload's no-row terms (core.shown_rows.no_row_terms,
+    whole where the view or the cut clipped them), once; None when the call
+    noted none. The pivot ledger reads them (core.ioc_pivots.observe_search)."""
+    rec = getattr(_SHOWN, "records", None)
+    _SHOWN.records = None
+    return rec
+
+
+def _note_shown(tool: str, arguments: dict, data, shown_row_ids=None, text: str | None = None,
+                returned: list | None = None, payload=None) -> None:
+    """What the call showed: the row identities (progress) and the records
+    themselves (``_SHOWN.records``: the shown ones, every returned one and
+    the payload's no-row terms; ``returned`` when the caller holds more rows
+    than ``data`` lists, a record view's flat rows; ``payload`` the tool's
+    data behind a ``text``)."""
     try:
         from core import shown_rows as S
         if text is not None:
+            rows = S.records_of_text(text)
+            _SHOWN.records = (list(rows or []), rows, S.no_row_terms(payload))
             try:
                 data = json.loads(str(text).strip()) if str(text).strip().startswith("{") else None
             except ValueError:
                 data = None
+        else:
+            _SHOWN.records = (list(S.shown_records(data, shown_row_ids) or []),
+                              returned if returned is not None else S.shown_records(data, None),
+                              S.no_row_terms(data))
         _SHOWN.keys = (S.row_keys(tool, arguments, data, shown_row_ids) if text is None
                        else S.from_text(tool, arguments, text))
         _SHOWN.source = S.source_of(arguments, data) if _SHOWN.keys else ""
     except Exception:  # noqa: BLE001 - progress accounting never costs the result
-        _SHOWN.keys, _SHOWN.source = None, ""
+        _SHOWN.keys, _SHOWN.source, _SHOWN.records = None, "", None
 
 
 def _observe_rows(tool: str, arguments: dict, data, shown_row_ids, call_id) -> None:
@@ -469,11 +521,12 @@ def _observe_rows(tool: str, arguments: dict, data, shown_row_ids, call_id) -> N
         pass
 
 
-def _record_view(data, rendered: str, notes: list[str]) -> tuple[str, dict, int, list] | None:
+def _record_view(data, rendered: str, notes: list[str]) -> tuple[str, dict, int, list, list] | None:
     """The row view of a result whose call saved a JSON array of records (a
     plugin's JSON rendering), read from what the trace saved so its "#n"
     names a saved row (core.tool_result_view.render_record_view): (text,
-    trace annotation, the call id, the records it showed), None for any
+    trace annotation, the call id, the records it showed, every flat
+    record), None for any
     other result. The shown records go to progress (shown_rows) by their
     content, without "_row" and "_depth": those are places within this one
     call, and the progress key reads a "_row" as a row of the call's source,
@@ -495,9 +548,9 @@ def _record_view(data, rendered: str, notes: list[str]) -> tuple[str, dict, int,
         if not view:
             return None
         ids = set(view[1].get("view_row_ids") or [])
-        shown = [{k: v for k, v in r.items() if k not in ("_row", "_depth")}
-                 for r in flat_rows_of(entry) or [] if r.get("_row") in ids]
-        return (*view, cid, shown)
+        flat = flat_rows_of(entry) or []
+        shown = [{k: v for k, v in r.items() if k not in ("_row", "_depth")} for r in flat if r.get("_row") in ids]
+        return (*view, cid, shown, [{k: v for k, v in r.items() if k not in ("_row", "_depth")} for r in flat])
     except Exception:  # noqa: BLE001
         return None
 
@@ -523,14 +576,104 @@ def _primary_call_id(call_ids: list[int], data) -> int | None:
         return None
 
 
+def _cap_lists(value, k: int):
+    """``value`` with each list a dict holds cut to its first ``k`` items
+    and the count of the rest in the sibling key ``<key>_not_shown`` right
+    after it. Dicts and list items are walked; strings and scalars stay
+    whole. A list directly inside a list is walked, never cut itself."""
+    if isinstance(value, dict):
+        out = {}
+        for key, x in value.items():
+            if isinstance(x, list) and len(x) > k:
+                out[key] = [_cap_lists(i, k) for i in x[:k]]
+                out[f"{key}_not_shown"] = f"+{len(x) - k} more, cut to fit the context"
+            else:
+                out[key] = _cap_lists(x, k)
+        return out
+    if isinstance(value, list):
+        return [_cap_lists(i, k) for i in value]
+    return value
+
+
+def _longest_list(value) -> int:
+    if isinstance(value, dict):
+        return max([0, *((max(len(x), _longest_list(x)) if isinstance(x, list) else _longest_list(x))
+                         for x in value.values())])
+    if isinstance(value, list):
+        return max([0, *(_longest_list(i) for i in value)])
+    return 0
+
+
+def _cut_lists(text: str, limit: int) -> str | None:
+    """A gate refusal with every list cut to the largest common ``k`` that
+    fits ``limit`` (the text before and after its object kept, the object
+    written as it was: indented when it spans lines). When even the form
+    with every list empty is over the limit, its strings overflow on their
+    own and the head and tail cut follows: the top-level values that fit
+    whole in the head that cut keeps stay whole (a writer puts its guidance
+    first), and from the first that does not, every list is empty. None
+    for any text that is not a gate refusal whose object parses."""
+    if not refusal_gate(text):
+        return None
+    data = result_object(text)
+    if not data:
+        return None
+    a, b = text.find("{"), text.rfind("}")
+    indent = 2 if "\n" in text[a:b + 1] else None
+
+    def render(k: int) -> str:
+        return (text[:a] + json.dumps(_cap_lists(data, k), indent=indent, ensure_ascii=False, default=str)
+                + text[b + 1:])
+    lo, hi = 0, _longest_list(data)
+    if len(render(0)) > limit:
+        keys, n = list(data), 0
+        while n < len(keys) and a + len(json.dumps({k: data[k] for k in keys[:n + 1]}, indent=indent,
+                                                   ensure_ascii=False, default=str)) <= limit * 3 // 4:
+            n += 1
+        form = {**{k: data[k] for k in keys[:n]}, **_cap_lists({k: data[k] for k in keys[n:]}, 0)}
+        return text[:a] + json.dumps(form, indent=indent, ensure_ascii=False, default=str) + text[b + 1:]
+    while lo < hi:
+        m = (lo + hi + 1) // 2
+        lo, hi = (m, hi) if len(render(m)) <= limit else (lo, m - 1)
+    return render(lo)
+
+
 def _truncate(text: str, limit: int | None = None,
               call_ids: list[int] | None = None) -> str:
+    """``text`` as the model is shown it: whole within ``limit``. Over it, a
+    gate refusal keeps every string whole and has its lists cut (_cut_lists):
+    the instruction a refusal carries is a string, the bulk that grows with
+    a case is a list, and each cut list is followed by its ``<key>_not_shown``
+    count. How to reach what a cut list left out is said by the refusal
+    whose list it is, where that is true (update_task: a later reply lists
+    the open parts not shown); the cut itself states only the count. Any
+    other result keeps its first three quarters and last quarter with the
+    cut marker between.
+
+    Limits: a refusal in plain text, one that is no gate refusal
+    (refusal_gate), or one whose bulk is one string or a dict of scalars is
+    not shortened by lists; when the form with every list empty is still
+    over the limit, that form (the values that fit whole in the head kept
+    whole, _cut_lists) takes the head and tail cut (for update_task's
+    replies on a thirty-host task that form is 1.4k to 2.1k characters).
+    One ``k`` serves every list of the object, so a reason unique to one
+    part forms its own group under ``refused`` and is capped by it (at 2500
+    characters one of two such groups shows). shown_rows.parse_text reads
+    a list-cut refusal as whole (cut False): its records are the ``k`` rows
+    shown, and its ``_not_shown`` keys name what was left out."""
     if limit is None:
         limit = tool_output_limit()
     if len(text) <= limit:
         return text
-    head, tail = text[: limit * 3 // 4], text[-(limit // 4):]
-    omitted = len(text) - len(head) - len(tail)
+    from core.shown_rows import cut_marker
+    shown = _cut_lists(text, limit)
+    if shown is not None and len(shown) <= limit:
+        omitted, out = len(text) - len(shown), shown
+    else:
+        src = shown if shown is not None else text
+        head, tail = src[: limit * 3 // 4], src[-(limit // 4):]
+        omitted = len(text) - len(head) - len(tail)
+        out = f"{head}{cut_marker(len(src) - len(head) - len(tail))}{tail}"
     # The trace must know the model saw only part of this result: a finding
     # that says "all rows …" on the strength of it is refused
     # (tools/_gates/universal_from_truncated.py).
@@ -546,8 +689,7 @@ def _truncate(text: str, limit: int | None = None,
                                        view_omitted_chars=omitted)
         except Exception:  # noqa: BLE001 - annotation must never break a call
             pass
-    return (f"{head}\n[... {omitted} characters omitted — full output is in "
-            f"the execution trace / exports ...]\n{tail}")
+    return out
 
 
 
@@ -561,13 +703,15 @@ def _truncate(text: str, limit: int | None = None,
 # them apart from a tool that actually failed, or a self-correcting call
 # reads as damage.
 #
-# Kept next to the code that emits them, and pinned by a test that walks
-# every pre-dispatch return in call(), so the wording and this list cannot
-# drift apart.
+# Kept next to the code that emits them. tests/agent/test_toolbox.py
+# (TestCallShapeRefusals) pins each refusal's wording to its marker, one
+# test per refusal: a refusal added to call() needs its marker here and a
+# test there, or run_status counts it as a tool failure.
 CALL_SHAPE_REFUSALS = (
     "unknown tool '",
     "tool-budget: cannot auto-load namespace",
     "were not valid JSON",
+    "must be a JSON object; got",
     "unexpected keyword argument(s) for '",
 )
 
@@ -582,15 +726,105 @@ CHAT_VIEWER_DENY_RE = re.compile(
     re.IGNORECASE)
 
 
+def result_head(result: str) -> str:
+    """The result as its first line says it: past leading blanks and the
+    notes the toolbox and the loop put before it (core.shown_rows.
+    HEAD_NOTES_RE: the copy note of Toolbox.call, the auto-load line), or
+    a note hides what the result says."""
+    s = str(result or "").lstrip()
+    m = HEAD_NOTES_RE.match(s)
+    return s[m.end():].lstrip() if m else s
+
+
 def is_call_shape_refusal(result: str) -> bool:
     """True when a result is the toolbox refusing the *shape* of a call
     rather than reporting that a tool failed."""
     if not isinstance(result, str):
         return False
-    head = result.lstrip()
+    head = result_head(result)
     if not head.startswith("ERROR"):
         return False
     return any(marker in head for marker in CALL_SHAPE_REFUSALS)
+
+
+def malformed_reply(name: str, arguments: dict) -> str:
+    """What a call whose arguments did not parse (agent.llm.malformed_arguments)
+    is answered: nothing ran, and the head of what was sent."""
+    longest = arguments.get("_longest_argument")
+    if arguments.get("_not_object"):
+        return (f"ERROR: arguments for '{name}' must be a JSON object; got {arguments['_not_object']}: "
+                f"{arguments['_malformed_arguments'][:500]}")
+    return (f"ERROR: arguments for '{name}' were not valid JSON: {arguments['_malformed_arguments'][:500]}"
+            + (f" Longest parameter: {longest}." if longest else ""))
+
+
+def result_object(result: str) -> dict:
+    """The JSON object a rendered tool result carries ({} when none): the
+    text from its first "{" to its last "}", so a handle note or a
+    ``TOOL ERROR:`` head before the object and a note line after it do
+    not hide it."""
+    s = str(result or "")
+    a, b = s.find("{"), s.rfind("}")
+    if a < 0 or b <= a:
+        return {}
+    try:
+        d = json.loads(s[a:b + 1])
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
+# A cut refusal no longer parses; its top-level keys still stand as lines
+# of the toolbox's indent-2 rendering (Toolbox._render, _with_adjustment_notes),
+# where a nested entry's keys are indented deeper.
+_GATE_LINE_RE = re.compile(r'^  "gate": "([^"]+)"', re.M)
+_FAILED_LINE_RE = re.compile(r'^  "success": false\b', re.M)
+
+
+def refusal_gate(result: str) -> str:
+    """The gate that declined the call this result reports, "" for any
+    other result. A gate refusal is a JSON object whose top level says
+    ``success`` false and names a ``gate``: the shape every gate writes
+    and the trace reads (core.middleware._app_level_failure), wherever in
+    the object the keys stand. A result that parses is read whole, top
+    level only, so a successful result that quotes a refused entry is
+    none. A cut result (its object no longer parses) is one only when,
+    past the head notes, it opens a JSON object on its first line and
+    both keys stand as top-level lines; a cut tool error or plain text
+    that quotes a refusal is none. Limit: a cut refusal whose top-level
+    gate line fell in the omitted middle, or one rendered on one line, is
+    not counted; nor is a cut ``TOOL ERROR`` whose own body is a gate
+    refusal (its first line is the error head, not the object), which the
+    loop counts as a tool failure."""
+    if not isinstance(result, str):
+        return ""
+    if '"success": false' not in result or '"gate"' not in result:
+        return ""
+    data = result_object(result)
+    if data:
+        return str(data.get("gate") or "") if data.get("success") is False else ""
+    if not result_head(result).startswith("{") or not _FAILED_LINE_RE.search(result):
+        return ""
+    m = _GATE_LINE_RE.search(result)
+    return m.group(1) if m else ""
+
+
+def declined_by(result: str) -> str:
+    """What declined the call this result reports, "" when nothing did:
+    the gate a refusal names (refusal_gate, a protocol block's own gate
+    first), ``protocol_block`` for any other TOOL INFO (a protocol gate
+    declined the call; Toolbox._render), ``call_shape`` for the toolbox
+    refusing the call's shape (is_call_shape_refusal). The one reader of
+    "was this call declined" for the loop's counters and its deadlock
+    streak."""
+    if not isinstance(result, str):
+        return ""
+    gate = refusal_gate(result)
+    if gate:
+        return gate
+    if result_head(result).startswith("TOOL INFO"):
+        return "protocol_block"
+    return "call_shape" if is_call_shape_refusal(result) else ""
 
 
 def split_call_syntax(name: str) -> tuple[str, dict]:
@@ -1147,7 +1381,7 @@ class Toolbox:
         """Execute a tool; returns (result_text, auto_loaded_namespace).
         ``budget_free``: the caller lists its own tools (a frontier item), so
         the call loads no namespace into the conversation's budget."""
-        _SHOWN.keys, _SHOWN.source = None, ""
+        _SHOWN.keys, _SHOWN.source, _SHOWN.records = None, "", None
         if self.deny is not None and self.deny.search(name or ""):
             return (f"ERROR: '{name}' changes case state and is not available "
                     f"in this chat session (read-only role). Answer from what "
@@ -1188,14 +1422,7 @@ class Toolbox:
                 )
             auto_loaded = info.namespace in (budget.get("newly_loaded") or [])
         if "_malformed_arguments" in arguments:
-            longest = arguments.get("_longest_argument")
-            if arguments.get("_not_object"):
-                return (f"ERROR: arguments for '{name}' must be a JSON object; got {arguments['_not_object']}: "
-                        f"{arguments['_malformed_arguments'][:500]}", auto_loaded)
-            return (f"ERROR: arguments for '{name}' were not valid JSON: "
-                    f"{arguments['_malformed_arguments'][:500]}"
-                    + (f" Longest parameter: {longest}." if longest else ""),
-                    auto_loaded)
+            return malformed_reply(name, arguments), auto_loaded
 
         # Pre-flight unknown kwargs: FastMCP/pydantic would fail anyway, but
         # without listing allowed parameters the agent retries sibling-tool
@@ -1259,6 +1486,9 @@ class Toolbox:
         read_from: list[dict] = []
         lineage: tuple[int, ...] = ()
         handle_names: list[str] = []
+        arguments, hidden = _hidden_mount_paths(arguments)
+        if hidden:
+            _coerce_notes = list(_coerce_notes or []) + hidden
         found, elsewhere = _handles_in(arguments)
         if found:
             out = self._read_handles(resolved, arguments, found)
@@ -1329,9 +1559,9 @@ class Toolbox:
         if not view_tool:
             view = _record_view(data, rendered, list(_coerce_notes or []))
             if view:
-                text, note, rcid, rows = view
+                text, note, rcid, rows, flat = view
                 _annotate_view(rcid, call_ids, note)
-                _note_shown(resolved, arguments, {"rows": rows})
+                _note_shown(resolved, arguments, {"rows": rows}, returned=flat)
                 return text, auto_loaded
         if isinstance(data, dict) and resolved in ROW_VIEW_TOOLS:
             # No compact view: every returned row counts as shown (an upper
@@ -1354,7 +1584,7 @@ class Toolbox:
         except Exception:
             pass
         text = _truncate(rendered, call_ids=_trace_calls_since(seq_before))
-        _note_shown(resolved, arguments, None, text=text)
+        _note_shown(resolved, arguments, None, text=text, payload=data)
         return _with_instruction_text_note(text), auto_loaded
 
     def _tool_call(self, name: str, args: dict):
@@ -1366,8 +1596,9 @@ class Toolbox:
 
     def _read_handles(self, tool: str, arguments: dict, found: list):
         """Resolve each handle of a call: a mounted volume's file in place,
-        else a copy extracted by tsk.icat (tsk.recover for a folder) under
-        the extraction root, reused while it exists with its size. Returns
+        else a copy extracted by tsk.icat (tsk.recover for a folder; 7-Zip
+        by its path for an entry with no metadata address) under the
+        extraction root, reused while it exists with its size. Returns
         (arguments with the copies, read_from notes, the extraction call
         ids) or the refusal text. Every refusal is recorded in the trace."""
         from core import contents_index as ci
@@ -1401,10 +1632,21 @@ class Toolbox:
                               "data", None)
                 if not isinstance(res, dict) or not res.get("success"):
                     err = (res or {}).get("error") if isinstance(res, dict) else ""
+                    if isinstance(res, dict) and res.get("gate") == "path_not_found":
+                        # The walk read the directories and the name is not
+                        # there: the same absence a complete listing states.
+                        where = r["image"] + (f"@{r['offset']}" if r.get("offset") else "")
+                        near = [str(n) for n in res.get("near") or []]
+                        return _refuse(ci.absence_refusal(r["path"], where) + f": {err}."
+                                       + (" Near: " + ", ".join(near) if near else ""))
                     return _refuse(f"'{r['path']}' was not found in {r['image']}: {err or 'the walk failed'}")
                 r.update(inode=str(res.get("inode") or res.get("meta_addr")), path=str(res.get("path") or r["path"]),
                          is_dir=str(res.get("type") or "").startswith("d"), size=None, entry_id=None,
                          offset=res.get("offset_sectors_used") or r.get("offset") or 0, mounted_path="")
+            if ci.has_parent_part(r.get("path")):
+                # Before its mounted path, a kept copy or a new copy is
+                # used: joined to a folder, the name leaves that folder.
+                return _refuse(ci.parent_part_refusal(r["image"], r["path"]))
             note: dict = {"handle": handle}
             if r.get("mounted_path"):
                 target = r["mounted_path"]
@@ -1420,14 +1662,19 @@ class Toolbox:
                     target = ci.copy_target(case, r)
                     seq = _trace_seq()
                     offset = {"offset_sectors": int(r["offset"])} if r.get("offset") else {}
-                    if r.get("is_dir"):
+                    if not str(r.get("inode") or ""):
+                        # An entry 7-Zip listed (a UDF volume's) has no
+                        # metadata address: 7-Zip copies it by its path.
+                        res, data = None, ci.extract_by_path(case, r)
+                    elif r.get("is_dir"):
                         res = self._tool_call(recover, {"image": r["abs"], "output_dir": target,
                                                         "dir_inode": int(str(r["inode"]).split("-")[0]), **offset})
                     else:
                         Path(target).parent.mkdir(parents=True, exist_ok=True)
                         res = self._tool_call(icat, {"image": r["abs"], "inode": str(r["inode"]),
                                                      "output_path": target, **offset})
-                    data = getattr(res, "data", None)
+                    if res is not None:
+                        data = getattr(res, "data", None)
                     ids = _trace_calls_since(seq)
                     if getattr(res, "is_error", False) or not isinstance(data, dict) or not data.get("success"):
                         err = (data or {}).get("error") if isinstance(data, dict) else self._render(res)
@@ -1446,6 +1693,8 @@ class Toolbox:
                                 size = None
                             ci.record_copy(case, target, int(r["entry_id"]), cid, size)
                     note.update(extracted_by_call=cid, copy=ci._rel(Path(case), target), reused=False)
+                    if res is None and data.get("note"):
+                        note["copied_with"] = data["note"]     # 7-Zip's error on the volume as a whole
                     if ci.extract_job_on():
                         from core.input_scale import MAX_FILE_BYTES
                         try:

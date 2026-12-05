@@ -9,8 +9,38 @@ import sys
 import threading
 import time
 
+import pytest
+
 import core.execution_log as elog
 import tools.tool_capabilities as tc
+
+_ABSENT = object()                   # "no such module", apart from a None entry
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _the_server_name_is_left_as_found():
+    """After this module's tests the name ``server`` holds the object it held
+    before them, or nothing when it held nothing: a stand-in left there is
+    what the next registry read of the process would cache as the tools."""
+    before = sys.modules.get("server", _ABSENT)
+    yield
+    assert sys.modules.get("server", _ABSENT) is before
+
+
+@pytest.fixture
+def free_server_name():
+    """The name ``server`` is free for a stand-in during the test. Teardown
+    removes whatever the test imported under it and puts back the module the
+    name held, the same object and never a second import (that would register
+    the real tools twice). monkeypatch.delitem cannot do this: on an absent
+    key it records nothing to undo, so the stand-in would stay."""
+    saved = sys.modules.pop("server", _ABSENT)
+    try:
+        yield
+    finally:
+        sys.modules.pop("server", None)
+        if saved is not _ABSENT:
+            sys.modules["server"] = saved
 
 FAKE_SERVER = '''
 from core.execution_log import log
@@ -30,7 +60,7 @@ class mcp:
 '''
 
 
-def test_a_lock_holder_gets_the_registry_promptly(tmp_path, monkeypatch):
+def test_a_lock_holder_gets_the_registry_promptly(tmp_path, monkeypatch, free_server_name):
     (tmp_path / "server.py").write_text(FAKE_SERVER, encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.delitem(sys.modules, "server", raising=False)
@@ -48,7 +78,7 @@ def test_a_lock_holder_gets_the_registry_promptly(tmp_path, monkeypatch):
     assert [r[0] for r in got[0]] == ["misc_example_tool"]
 
 
-def test_an_import_error_is_no_registry_and_no_block(tmp_path, monkeypatch):
+def test_an_import_error_is_no_registry_and_no_block(tmp_path, monkeypatch, free_server_name):
     (tmp_path / "server.py").write_text("raise ImportError('no server here')\n", encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.delitem(sys.modules, "server", raising=False)

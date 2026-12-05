@@ -373,6 +373,12 @@ const AtlasShell = (() => {
         out.push('<tr>' + cells.map(c => `<td>${inline(c.trim())}</td>`).join('') + '</tr>');
         continue;
       }
+      // A thematic break: three or more of one of - * _ and nothing else
+      // but spaces. Asked before the list rule, which `* * *` and `- - -`
+      // would match as an item.
+      if (/^ {0,3}([-*_])[ \t]*(?:\1[ \t]*){2,}$/.test(raw)) {
+        closeAll(); out.push('<hr class="divider">'); continue;
+      }
       const li = raw.match(/^\s*[-*+]\s+(.*)$/);
       if (li) {
         if (inTable) { out.push('</table>'); inTable = false; }
@@ -506,6 +512,9 @@ const AtlasShell = (() => {
   function renderHeader() {
     const el = document.createElement('div');
     el.className = 'atlas-shell';
+    // The header is translated on every page, so it carries the UI language
+    // whatever the page's own lang says.
+    el.lang = AtlasI18n.getLang();
     const caseTabs = CASE_NAV.map(v =>
       `<a href="${href(v.file)}" data-nav="${v.id}"
           data-requires-plugin="${v.requiresPlugin || ''}"
@@ -686,7 +695,9 @@ const AtlasShell = (() => {
       // already on screen instead of letting it read like an unrelated case.
       const here = r.case_dir === S.activeCase
         ? `<span class="ap-here">${esc(t('shell.thisCase'))}</span>` : '';
-      const what = r.activity ? `<span class="ap-what">${esc(r.activity)}</span>` : '';
+      // The run writes its activity line in English (code text, never
+      // translated), so it is marked English inside the translated header.
+      const what = r.activity ? `<span class="ap-what" lang="en">${esc(r.activity)}</span>` : '';
       return `<a class="ap-row" href="overview.html?case=${encodeURIComponent(r.case_dir)}">
                 <span class="ap-dot"></span>
                 <span class="ap-body">
@@ -751,15 +762,18 @@ const AtlasShell = (() => {
       const el = document.createElement('div');
       el.className = 'atlas-chat';
       el.id = 'atlas-chat';
+      // The panel's own words carry the UI language; the messages hold the
+      // user's, the model's and the server's text and keep the page's.
+      const lang = AtlasI18n.getLang();
       el.innerHTML = `
-        <div class="chat-head">
+        <div class="chat-head" lang="${lang}">
           <span class="chat-title">${t('chat.title')}</span>
           <span class="chat-case" id="atlas-chat-case"></span>
           <button class="chat-close" id="atlas-chat-close" title="${t('chat.close')}">${ICON.close}</button>
         </div>
         <div class="chat-messages" id="atlas-chat-messages"></div>
-        <div class="chat-activity" id="atlas-chat-activity"></div>
-        <div class="chat-input-row">
+        <div class="chat-activity" id="atlas-chat-activity" lang="${lang}"></div>
+        <div class="chat-input-row" lang="${lang}">
           <textarea id="atlas-chat-input" rows="2"
             placeholder="${t('chat.placeholder')}"></textarea>
           <button id="atlas-chat-send" class="chat-send">${t('chat.send')}</button>
@@ -777,6 +791,7 @@ const AtlasShell = (() => {
       fab.className = 'chat-fab';
       fab.id = 'atlas-chat-toggle';
       fab.title = t('shell.chatTitle');
+      fab.lang = lang;
       fab.innerHTML = `<span class="fab-icon">${ICON.chat}</span>`
         + `<span>${esc(t('shell.chat'))}</span>`;
       fab.hidden = !canChat();
@@ -814,7 +829,7 @@ const AtlasShell = (() => {
       if (!cd) this.setActivity(t('chat.selectCaseToChat'));
     },
 
-    appendEvent(ev) {
+    appendEvent(ev, keyed) {
       const host = document.getElementById('atlas-chat-messages');
       if (!host) return;
       const empty = host.querySelector('.chat-empty');
@@ -831,7 +846,10 @@ const AtlasShell = (() => {
           + `<span class="tname">${esc(ev.name || '')}</span> `
           + `<span style="opacity:.7">${esc(args)}</span>`;
       } else if (ev.type === 'error') {
-        el.className = 'chat-err'; el.textContent = ev.message || 'error';
+        // A server's error text is its own (English) and stays unmarked; a
+        // text this file writes from a key carries the UI language.
+        el.className = 'chat-err'; el.textContent = ev.message || t('chat.error');
+        if (keyed || !ev.message) el.lang = AtlasI18n.getLang();
       } else { return; }
       host.appendChild(el);
       host.scrollTop = host.scrollHeight;
@@ -854,7 +872,7 @@ const AtlasShell = (() => {
         data = await r.json();
       } catch (_e) {
         this._inflight = false;
-        this.setActivity('connection lost — retrying…');
+        this.setActivity(t('chat.connectionLost'));
         this.pollTimer = setTimeout(() => this.poll(), 2000);
         return;
       }
@@ -866,7 +884,7 @@ const AtlasShell = (() => {
       if (typeof data.total === 'number') this.cursor = data.total;
       if (data.busy) {
         this.setBusy(true);
-        this.setActivity('working…');
+        this.setActivity(t('chat.working'));
         clearTimeout(this.pollTimer);
         this.pollTimer = setTimeout(() => this.poll(), 1000);
       } else {
@@ -884,7 +902,7 @@ const AtlasShell = (() => {
       if (!text) return;
       input.value = '';
       this.setBusy(true);
-      this.setActivity('sending…');
+      this.setActivity(t('chat.sending'));
       try {
         const r = await fetch(`${API}chat/send`, {
           method: 'POST',
@@ -895,15 +913,15 @@ const AtlasShell = (() => {
         if (!r.ok || d.ok === false) {
           this.setBusy(false); this.setActivity('');
           this.appendEvent({ type: 'error',
-            message: d.error || `send failed (HTTP ${r.status})` });
+            message: d.error || t('chat.sendFailedStatus', { status: r.status }) }, !d.error);
           return;
         }
       } catch (e) {
         this.setBusy(false); this.setActivity('');
-        this.appendEvent({ type: 'error', message: `send failed: ${e.message}` });
+        this.appendEvent({ type: 'error', message: t('chat.sendFailed', { detail: e.message }) }, true);
         return;
       }
-      this.setActivity('working…');
+      this.setActivity(t('chat.working'));
       this.poll();
     },
 
@@ -915,9 +933,8 @@ const AtlasShell = (() => {
       const host = document.getElementById('atlas-chat-messages');
       if (host) {
         const cd = activeCase();
-        host.innerHTML = cd
-          ? '<div class="chat-empty">Ask about this case — Atlas runs its forensic tools as needed.</div>'
-          : '<div class="chat-empty">Select a case to ask Atlas about it.</div>';
+        host.innerHTML = `<div class="chat-empty" lang="${AtlasI18n.getLang()}">${
+          esc(t(cd ? 'chat.emptyCase' : 'chat.emptyNoCase'))}</div>`;
       }
       this.renderStatus();
       if (!this.hidden() && activeCase()) this.poll();

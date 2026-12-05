@@ -13,6 +13,7 @@ re-implementing it — a different trust model, noted per-tool below.
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import shutil
 import struct
@@ -20,14 +21,15 @@ import tarfile
 import zipfile
 from typing import Optional
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from tools import media_types as MT
 
 from core import output_safe, run
 from core.candidates import candidates
+from core.paths import MAX_TOOL_OUTPUT_LINES
 
-mcp = FastMCP("archives")
+mcp = ToolServer("archives")
 
 # A single member (or many small ones) inflating past this before extraction
 # finishes is almost certainly a zip bomb, not legitimate evidence — refuse
@@ -51,8 +53,13 @@ def _safe_dest(output_dir: str, member_name: str) -> Optional[str]:
 # and 7-Zip then guesses "Wrong password?" — the structural cause wins.
 _ARCHIVE_DIAGNOSES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("misaligned_carve",
+     # "can not ..." is p7zip 16.02's spelling, "cannot ..." and "is not
+     # archive" 7-Zip 23 and later's. Never "cannot open the file as [":
+     # 7-Zip warns so when the type an extension names does not open and
+     # then opens the file as another type.
      ("headers error", "unconfirmed start of archive", "bad magic number",
-      "can not open the file as archive", "is not a supported archive",
+      "can not open the file as archive", "cannot open the file as archive", "is not archive",
+      "is not a supported archive",
       "not a zip file", "missing central directory", "invalid header"),
      "The archive's start or length is wrong, not the password: find the real "
      "archive header in the source (bin.binwalk_scan reports offsets) and carve "
@@ -74,6 +81,17 @@ def diagnose_extraction(text: str) -> tuple[str, str]:
     """``(diagnosis, next_step)`` for an extractor's output, ``("", "")`` when
     nothing recognisable is in it."""
     low = (text or "").lower()
+    # 7-Zip decrypts encrypted headers with the key it was given. Where the
+    # headers are stored uncompressed, the bytes a wrong key yields fail
+    # their checksum and 7-Zip adds "Headers Error" to "Cannot open encrypted
+    # archive. Wrong password?" ("Can not" in p7zip 16.02); compressed
+    # headers as a rule fail in the decoder first, which adds nothing. Damage
+    # inside the encrypted headers prints the same two lines under the right
+    # key, so beside that line "Headers Error" says nothing about the
+    # structure. A fault 7-Zip sees without the key (not an archive, a cut,
+    # an unconfirmed start) is still in the text.
+    if "open encrypted archive" in low:
+        low = low.replace("headers error", "")
     for diagnosis, needles, next_step in _ARCHIVE_DIAGNOSES:
         if any(n in low for n in needles):
             return diagnosis, next_step
@@ -384,14 +402,36 @@ def gzip_extract(archive_path: str, output_path: str) -> dict:
     return {"success": True, "output_path": output_path, "uncompressed_bytes": written}
 
 
-@mcp.tool(meta={"reads": list(MT.SEVEN_ZIP)})
+# What archive_extract_7z declares it reads (7-Zip's published format list:
+# universal knowledge, no case's). In: the containers 7-Zip unpacks into
+# their files where no other tool here opens every file of the type. A lone
+# .bz2 or .xz stream is one (tar_extract opens only the tars among them),
+# and so is an optical-disc image met as a file (a nested .iso has no other
+# reader). Out: zip, tar and gzip (zip_extract, tar_extract and gzip_extract
+# open every valid one, with their member checks); rar (Debian's 7zip
+# package ships no RAR codec); disk and file-system images (vhd, vhdx, vmdk,
+# qcow, vdi, dmg, ntfs, fat, ext, hfs, apfs: disk items the image tools
+# open, their raw forms without an extension of their own); executables and
+# OLE documents other than an msi (their parsers read them).
+_SEVEN_ZIP_READS = (MT.SEVEN_ZIP + MT.CAB + MT.MSI + MT.CHM + MT.WIM + MT.CPIO + MT.RPM + MT.DEB + MT.XAR
+                    + MT.LZH + MT.ARJ + MT.COMPRESS + MT.LZMA + MT.ISO9660 + MT.BZIP2 + MT.XZ)
+
+
+@mcp.tool(meta={"reads": list(_SEVEN_ZIP_READS)})
 @output_safe
 def archive_extract_7z(archive_path: str, output_dir: str,
                        password: str | list[str] | None = None) -> dict:
     """
-    Extract a .7z archive via the external `7z` binary (p7zip-full).
-    Relies on 7-Zip's own extraction safety rather than re-validating
-    members here — a different trust model than zip_extract/tar_extract.
+    Extract an archive 7-Zip opens, via the external `7z` binary
+    (p7zip-full): 7z, cab, msi, chm, wim (esd, swm), cpio, rpm, deb, xar,
+    lzh (lha), arj, an optical-disc image (iso), an NSIS installer, and a
+    single compressed stream (.bz2, .xz, .lzma, .Z).
+    For zip, tar and gzip use zip_extract, tar_extract and gzip_extract,
+    which check every member's path and size; this tool relies on 7-Zip's
+    own extraction safety instead.
+    To see what an archive holds and how many bytes it unpacks to before
+    anything is written, call archive_list_7z first.
+
     password: one password, or a list of candidates tried in turn.
     """
     binary = shutil.which("7z") or shutil.which("7za")
@@ -409,6 +449,191 @@ def archive_extract_7z(archive_path: str, output_dir: str,
                                str(result.get("stderr") or ""))
     return _with_candidates(_extract, password)
 
+
+# 7-Zip names the one stream of a tar's compressed form by the tar it holds
+# (its handlers' own rule: a .tbz2 stream is <stem>.tar), so the name says
+# that tar_extract reads what an extraction writes.
+_TAR_STREAM_EXTS = frozenset({".tgz", ".tpz", ".taz", ".tbz", ".tbz2", ".txz", ".tlz", ".tzst"})
+
+
+def _whole_output(res: dict):
+    """A call's output line by line: the full copy the executor kept
+    whenever there is one (``stdout`` is cut at the byte cap), read as a
+    stream, never held whole."""
+    try:
+        fh = open(str(res.get("stdout_file") or ""), encoding="utf-8", errors="replace")
+    except OSError:
+        yield from str(res.get("stdout") or "").splitlines()
+        return
+    with fh:
+        yield from fh
+
+
+def _seven_zip_listing(res: dict, archive_path: str) -> dict:
+    """A ``7z l -slt`` call as the list tool's result, from one pass over
+    the whole output: the archive's type, the member and folder counts, the
+    members' uncompressed bytes (a lower bound when 7-Zip states no size
+    for a member, which is counted apart, never as 0), the encrypted
+    members, 7-Zip's verdict lines, and one line per member while the lines
+    fit the toolbox's view, else one line per directory and the file that
+    holds the listing. The call stands on 7-Zip's exit 0 or 1 (a warning).
+    A failure is diagnosed from 7-Zip's own words alone: its error stream
+    and the lines above the first item that are no Key = Value pair, the
+    archive's path removed. Never from an item's block, and never from the
+    archive's name: either could be written to read like a needle.
+    The result fits the characters the toolbox shows whole this session
+    (it cuts a longer one in its middle, a window-scaled limit), with its
+    notes and counts: member lines when all of them fit, else the
+    directories that fit and the number left out."""
+    from core.contents_index import _7z_ok, directory_summary, iter_7z_listing, summary_lines
+    from tools.image_extract_runner import seven_zip_said
+    from tools.network import _result_chars
+    room = _result_chars()
+    head: list[tuple[str, str]] = []
+    lines: list[str] = []
+    n = {"members": 0, "folders": 0, "bytes": 0, "unknown": 0, "encrypted": 0, "chars": 0}
+
+    def counted(entries):
+        for e in entries:
+            # The time as 7-Zip printed it under TZ=UTC, with no zone mark:
+            # it is UTC where the format stores UTC; a zip, cab, arj or lzh
+            # member's time may be the packing machine's local time, with
+            # no zone.
+            e["mtime"] = e["mtime"].replace("T", " ").rstrip("Z")
+            if e["is_dir"]:
+                n["folders"] += 1
+            else:
+                n["members"] += 1
+                n["encrypted"] += e["encrypted"]
+                if e["size"] is None:
+                    n["unknown"] += 1
+                else:
+                    n["bytes"] += e["size"]
+                if len(lines) <= MAX_TOOL_OUTPUT_LINES and n["chars"] <= room:
+                    facts = ("size not stated" if e["size"] is None else f"{e['size']} bytes",
+                             e["mtime"], "encrypted" if e["encrypted"] else "")
+                    lines.append(f"{e['path']} ({', '.join(f for f in facts if f)})")
+                    n["chars"] += len(json.dumps(lines[-1], ensure_ascii=False))
+            yield e
+    # A single compressed stream is one item 7-Zip prints without a name:
+    # it is listed under the name an extraction writes, the archive's own
+    # without its last extension.
+    stem, ext = os.path.splitext(os.path.basename(archive_path))
+    stream = (stem + ".tar" if ext.lower() in _TAR_STREAM_EXTS else stem) or os.path.basename(archive_path)
+    shape = directory_summary(counted(iter_7z_listing(_whole_output(res), head=head, unnamed=stream)))
+    spill = str(res.get("stdout_file") or "")
+    whole = os.path.isfile(spill) or not res.get("truncated")
+    errors, warnings, _item = seven_zip_said(str(res.get("stderr") or ""),
+                                             [f"{k} = {v}" if k else v for k, v in head])
+    out = dict(res)
+    # The full copy is named listing_file when a summary points to it.
+    out.pop("stdout_file", None)
+    out["success"] = _7z_ok(res)
+    out["truncated"] = not whole
+    listed = bool(n["members"] or n["folders"])
+    if out["success"] or listed:
+        # An archive 7-Zip did not open has no counts: zeros would read as
+        # an archive that holds nothing.
+        out.update({"type": ", ".join(v for k, v in head if k == "Type"), "members": n["members"],
+                    "folders": n["folders"], "uncompressed_bytes": n["bytes"],
+                    "encrypted_members": n["encrypted"]})
+    if n["unknown"]:
+        out["members_of_unknown_size"] = n["unknown"]
+        out["uncompressed_bytes_note"] = (f"a lower bound: the archive states no size for {n['unknown']} of "
+                                          "its members, so an extraction writes more than this")
+    if warnings:
+        out["warnings"] = warnings
+    if errors:
+        out["errors"] = errors
+    notes = []
+    if not whole:
+        notes.append("The output was cut at the output cap and no full copy could be kept: the counts and "
+                     "lines cover its first part only.")
+    if not out["success"]:
+        own = " ".join([str(res.get("stderr") or ""), *(v for k, v in head if not k)])
+        for path in sorted({archive_path, os.path.realpath(archive_path)}, key=len, reverse=True):
+            own = own.replace(path, "") if path else own
+        _with_diagnosis(out, own)
+        if listed:
+            notes.append("7-Zip reported an error: what it listed before that is above and may be incomplete.")
+
+    def shown(stdout: str, first: list[str]) -> dict:
+        view = {**out, "stdout": stdout}
+        if first or notes:
+            view["note"] = " ".join(first + notes)
+        return view
+    inline = shown("\n".join(lines), [])
+    if n["members"] <= MAX_TOOL_OUTPUT_LINES and len(lines) == n["members"] and len(json.dumps(inline)) <= room:
+        return inline
+    out["listing_summary"] = True
+    first = ["The listing is longer than a result shows: above is one line per directory of the whole listing."]
+    if os.path.isfile(spill):
+        out["listing_file"] = spill
+        first.append("Every member is in listing_file as 7-Zip's Key = Value block (Path, Size, Modified, "
+                     "Encrypted): search that file by text for a name or a folder.")
+    rows = summary_lines({**shape, "total_dirs": len(shape["dirs"])})
+    where = "in the listing file" if os.path.isfile(spill) else "not shown"
+
+    def summary(k: int) -> dict:
+        more = shape["total_dirs"] - k
+        return shown("\n".join(
+            [f"{shape['total_files']:,} members in {shape['total_dirs']:,} directories (the whole listing, summarised)",
+             *rows[:k], *([f"{more:,} more directories are {where}"] if more > 0 else [])]), first)
+    # One render per row dropped, at most directory_summary's bound of them.
+    k = len(rows)
+    while k and len(json.dumps(summary(k))) > room:
+        k -= 1
+    return summary(k)
+
+
+@mcp.tool()
+@output_safe
+def archive_list_7z(archive_path: str, password: str | list[str] | None = None) -> dict:
+    """
+    List what an archive holds without writing anything: one line per
+    member (path, uncompressed size, modified time, encrypted or not),
+    the archive's type, the member and folder counts and the uncompressed
+    bytes an extraction would write. It reads the archive's directory,
+    not the members' data: call it before archive_extract_7z to decide
+    whether to extract and how much space that needs.
+    Times are UTC, except in the formats that can store a time without a
+    zone (zip, cab, arj, lzh): there a time may be the packing machine's
+    local time, with no zone.
+    Opens what 7-Zip opens: 7z, zip, tar, cab, msi, chm, wim, cpio, rpm,
+    deb, xar, lzh, arj, iso and single compressed streams.
+    A long listing comes back as one line per directory, with the whole
+    listing in a file.
+    A listing that opens without a password has checked none: a password
+    for encrypted members is verified only by archive_extract_7z.
+
+    archive_path: the archive file.
+    password: needed only when the archive encrypts its member names; one
+        password, or a list of candidates tried in turn.
+    """
+    binary = shutil.which("7z") or shutil.which("7za")
+    if not binary:
+        return {"success": False, "error": "7z not installed — apt install p7zip-full"}
+    from core.contents_index import utc_env
+
+    def _list(pw):
+        # Bare -p (an empty password) refuses instead of prompting when the
+        # member names are encrypted; "--" ends the switches. 7-Zip prints
+        # times in local time and names in the locale's charset: the call
+        # runs with TZ=UTC and the C.utf8 locale.
+        cmd = [binary, "l", "-slt", f"-p{pw}" if pw is not None else "-p", "--", archive_path]
+        return _seven_zip_listing(run(cmd, timeout=1800, env=utc_env(), line_cap=None), archive_path)
+    # A listing checks a password only when the member names are encrypted:
+    # without one first, and the candidates only when 7-Zip asks for one, so
+    # no candidate is named as the password of an archive that never asked.
+    given = candidates(password)
+    result = _list(None)
+    if given and result.get("diagnosis") == "wrong_password":
+        return _with_candidates(_list, given)
+    if given and result.get("success"):
+        result["password_note"] = ("The listing opened without a password, so it checked none of the "
+                                   "candidates: a password for encrypted members is verified only by "
+                                   "archive_extract_7z.")
+    return result
 
 @mcp.tool(meta={"reads": list(MT.RAR)})
 @output_safe

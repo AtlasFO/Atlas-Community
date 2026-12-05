@@ -60,9 +60,10 @@ _ENGAGEMENT_LINE_RE = _field_line_re(r"engagement(?:[ \t]+type)?")
 # (labels: system owner, device owner, Systeminhaber, Geräteeigentümer; a
 # bare "Owner:" line names the case owner and is not read). The value's
 # first word decides, a possessive included ("suspect's own laptop");
-# free text may follow. Absent or unrecognised, the owner is unknown: no side
-# is assumed (the neutral frame, core.indicators.frame_for) and the report
-# states the frame.
+# free text may follow. Absent or unrecognised, the owner is unknown: the
+# device is examined as a named subject's (the subject frame,
+# core.indicators.frame_for), else no side is assumed (the neutral frame),
+# and the report states the frame.
 SYSTEM_OWNERS = ("victim", "suspect", "unknown")
 DEFAULT_SYSTEM_OWNER = "unknown"
 _OWNER_WORDS = {
@@ -362,14 +363,22 @@ def get_system_owner(case_dir: str | os.PathLike) -> str:
 
 
 def is_suspect_device(case_dir: str | os.PathLike | None) -> bool:
-    """True when the evidence comes from the device of the person under
-    investigation, so no remediation is recommended to its owner."""
-    return bool(case_dir) and get_system_owner(case_dir) == "suspect"
+    """True when the evidence is examined as the device of the person
+    under investigation, so no remediation is recommended to its owner:
+    the subject frame (core.indicators.frame_for), entered by a stated
+    suspect owner or by a brief that states no owner and names a subject.
+    Every owner-keyed reader asks this one predicate."""
+    if not case_dir:
+        return False
+    from core.indicators import frame_for
+    return frame_for(case_dir) == "subject"
 
 
 def unrecognized_system_owner(case_dir: str | os.PathLike | None) -> str | None:
     """A warning when the brief states a system owner Atlas does not
-    know, which it reads as unknown; None when absent or known."""
+    know, which it reads as unknown; None when absent or known. Its tail
+    says what the unknown owner leaves the case as (the frame): the
+    named subject's device, or no side at all."""
     if not case_dir:
         return None
     try:
@@ -379,9 +388,13 @@ def unrecognized_system_owner(case_dir: str | os.PathLike | None) -> str | None:
     if not present or canonical:
         return None
     shown = raw or "(empty)"
-    return (f"CASE.md states a system owner Atlas does not recognise: {shown!r} "
-            f"(the first word must be one of: {', '.join(SYSTEM_OWNERS)}); the "
-            "owner is treated as unknown, so no victim or suspect side is assumed")
+    head = (f"CASE.md states a system owner Atlas does not recognise: {shown!r} "
+            f"(the first word must be one of: {', '.join(SYSTEM_OWNERS)}); the ")
+    if is_suspect_device(case_dir):
+        return head + ("owner is treated as unknown and the brief names a subject, so the "
+                       "device is examined as that person's: no remediation is recommended "
+                       "to its owner")
+    return head + "owner is treated as unknown, so no victim or suspect side is assumed"
 
 
 def unrecognized_engagement(case_dir: str | os.PathLike | None) -> str | None:
@@ -419,67 +432,107 @@ def engagement_status(case_dir: str | os.PathLike) -> dict[str, Any]:
                 "raw": o_raw, "unrecognized": bool(o_present and not o_canonical)}}
 
 
+# The block of the neutral frame (no owner named and no subject named), whole:
+# the loop finds it in the system prompt and replaces it once the evidence
+# has switched the frame (agent.loop._frame_turn).
+NEUTRAL_OWNER_BLOCK = (
+    "# SYSTEM OWNER: NOT NAMED\n"
+    "The brief names no system owner. Assume no side: record what the "
+    "evidence shows, and type a value's side (attacker, victim) only "
+    "where the finding's cited output shows it. There is no owner to "
+    "remediate for: a recommendation is an investigative next step, a "
+    "preservation or legal-process request for a named account or "
+    "provider, or an escalation, never a containment, blocking, "
+    "eradication or hardening step for an owner.\n"
+)
+
+_EXAMINATION_BLOCK = (
+    "# ENGAGEMENT: EXAMINATION AFTER THE FACT\n"
+    "This case examines a device or image after the event, but the "
+    "owner's systems are still in service and the owner's duties remain. "
+    "Record the containment, eradication, recovery and hardening steps "
+    "the findings warrant for the owner's own live estate (the named "
+    "accounts to reset, the named persistence to remove, the named "
+    "addresses to block), each applying only if the owner has not already "
+    "taken it. What a finding names as still to be recovered, hashed or "
+    "preserved from a system is kept until that is done: the step that "
+    "removes it comes after the step that secures it. A mitigation from "
+    "the ATT&CK table is a lesson for the owner (phase harden, urgency "
+    "later), not a first-hour step."
+    "\n"
+)
+
+
+def _evidence_owner_block(basis: dict[str, Any]) -> str:
+    """The block of an incident frame the evidence established under a
+    brief that names no owner (core.indicators.evidence_frame_basis): it
+    names the beliefs the frame rests on by the ids the tools take, and
+    keeps that the brief named nobody."""
+    ids = ", ".join(basis.get("standing_ids") or basis.get("node_ids") or [])
+    return (
+        "# SYSTEM OWNER: NOT NAMED, INCIDENT ESTABLISHED BY THE EVIDENCE\n"
+        "The brief names no system owner, and the evidence has established "
+        f"an incident (basis: {ids}, CONFIRMED with a supported evaluation "
+        "and a value typed as the attacker's). The systems the case's "
+        "evidence comes from and those the brief lists belong to the party "
+        "the attacker acted against; that owner, whom the brief does not "
+        "name, is the party the recommendations address. Each of those "
+        "systems sides with that owner (victim), also where a row typed it "
+        "attacker: it is scoped, contained or hunted, never blocked. A value "
+        "typed attacker that names none of those systems is a block or hunt "
+        "item. Record the containment, eradication, recovery "
+        "and hardening steps the findings warrant for that owner, each "
+        "applying only if the owner has not already taken it. Name no "
+        "owner, organisation or person the brief does not name: write "
+        "\"the owner\".\n"
+    )
+
+
 def engagement_prompt_note(case_dir: str | os.PathLike | None) -> str:
-    """The block the analyst's prompt carries when the engagement or the
-    system owner changes what a recommendation may be: nothing on a plain
-    incident on a victim's systems."""
+    """The block the analyst's prompt carries when the case's frame
+    (core.indicators.frame_for) or the engagement changes what a
+    recommendation may be: nothing on a plain incident on a victim's
+    systems. The frame is read, never worked out again from the owner."""
     if not case_dir:
         return ""
-    owner = get_system_owner(case_dir)
+    from core.indicators import evidence_frame_basis, frame_for
+    frame = frame_for(case_dir)
     after = is_examination(case_dir)
-    if owner not in ("suspect", "victim") and not names_subject(case_dir):
-        # The neutral frame (core.indicators.frame_for): no owner named.
+    if frame == "neutral":
+        return NEUTRAL_OWNER_BLOCK
+    if frame == "subject":
+        # Two ways in: the owner stated as the suspect, or no owner stated
+        # and a subject named. The second claims no ownership the brief
+        # does not state. The seizure sentence follows the intake's own
+        # rule for the seizure steps (ir_playbook.seed_from_intake): a
+        # live evidence entry, never the engagement's default.
+        from core.ir_playbook import _arrived_live
+        head = ("# SYSTEM OWNER: THE PERSON UNDER INVESTIGATION\n"
+                "The device or image belongs to the person under investigation. "
+                if get_system_owner(case_dir) == "suspect" else
+                "# SYSTEM OWNER: NOT NAMED, SUBJECT NAMED\n"
+                "The brief names the person under investigation and does not say "
+                "whose device this is: it is examined as that person's. ")
         return (
-            "# SYSTEM OWNER: NOT NAMED\n"
-            "The brief names no system owner. Assume no side: record what the "
-            "evidence shows, and type a value's side (attacker, victim) only "
-            "where the finding's cited output shows it. There is no owner to "
-            "remediate for: a recommendation is an investigative next step, a "
-            "preservation or legal-process request for a named account or "
-            "provider, or an escalation, never a containment, blocking, "
-            "eradication or hardening step for an owner.\n"
-        )
-    if owner == "suspect":
-        return (
-            "# SYSTEM OWNER: THE PERSON UNDER INVESTIGATION\n"
-            "The device or image belongs to the person under investigation. "
+            head +
             "Record no containment, isolation, blocking, eradication, recovery "
             "or hardening step as a recommendation: there is no owner to "
             "remediate. A recommendation, where one is warranted, is an "
             "investigative next step, a preservation or legal-process request "
             "for a named account or provider, notification of an identified "
             "third party, or an escalation of ongoing harm."
-            + ("" if after else
+            + ("" if after or not _arrived_live(case_dir) else
                " The device was seized running: preserving memory before "
                "power-off and isolating it from networks without powering it "
                "off are the first-hour steps that apply.")
             + "\n"
         )
-    if not after:
-        return ""
-    return (
-        "# ENGAGEMENT: EXAMINATION AFTER THE FACT\n"
-        "This case examines a device or image after the event, but the "
-        "owner's systems are still in service and the owner's duties remain. "
-        "Record the containment, eradication, recovery and hardening steps "
-        "the findings warrant for the owner's own live estate (the named "
-        "accounts to reset, the named persistence to remove, the named "
-        "addresses to block), each applying only if the owner has not already "
-        "taken it. What a finding names as still to be recovered, hashed or "
-        "preserved from a system is kept until that is done: the step that "
-        "removes it comes after the step that secures it. A mitigation from "
-        "the ATT&CK table is a lesson for the owner (phase harden, urgency "
-        "later), not a first-hour step."
-        + ("" if owner == "victim" else
-           " The brief does not say whose system this is; assume the owner is "
-           "the victim and say so where it matters. A system the brief does "
-           "not place with the owner (a third party's server, a provider's "
-           "service) is not the owner's estate: a step that would alter or "
-           "remove what is on it is a request to that system's operator "
-           "(phase investigate or escalate), recorded after the preservation "
-           "and follow-up steps the findings open, never a first-hour step.")
-        + "\n"
-    )
+    # Incident. By the brief: only the examination changes anything. By the
+    # evidence: the block says so, and the examination note follows it
+    # where the engagement is one.
+    basis = evidence_frame_basis(case_dir)
+    exam = _EXAMINATION_BLOCK if after else ""
+    return (_evidence_owner_block(basis) + ("\n" if exam else "") + exam) if basis else exam
 
 
 def _utcnow() -> str:

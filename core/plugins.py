@@ -28,7 +28,7 @@ from typing import Protocol, runtime_checkable
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _PLUGINS_PKG = "plugins"
-ATLAS_VERSION = "1.0.3"
+ATLAS_VERSION = "1.1.0"
 
 # Matches agent/cli.py's cmd_addon_create — an addon name is a Python
 # package name (plugins/<name>/ becomes `import plugins.<name>`).
@@ -235,12 +235,23 @@ def dispatch_event(event: str, **payload) -> list[dict]:
     visible as switched off rather than as nothing at all. Never raises:
     core calls this at moments (a report has just been written) where an
     addon's problem must not become the run's problem.
+
+    The hooks run inside report_exit.addon_writes_followed for the
+    payload's ``case_dir``: what a hook writes into a report core stamped
+    is followed in the stamp, whether or not the addon says so.
     """
-    from core.addons import hooks_for
     from core.addons.sdk import EVENTS
+    from core.report_exit import addon_writes_followed
 
     if event not in EVENTS:
         raise ValueError(f"unknown addon event {event!r} — one of {sorted(EVENTS)}")
+    with addon_writes_followed(payload.get("case_dir")):
+        return _run_hooks(event, payload)
+
+
+def _run_hooks(event: str, payload: dict) -> list[dict]:
+    """dispatch_event's delivery: one entry per addon that declares the event."""
+    from core.addons import hooks_for
 
     out: list[dict] = []
     for mod_path in discover_plugin_modules():

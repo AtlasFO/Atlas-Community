@@ -396,31 +396,36 @@ def plane_a_scan(
                            "evidence_marked": mark_result.get("marked") or [],
                            "context_marked": ctx_mark.get("marked") or []}
 
-        # CASE.md → investigation tasks (deterministic exact-match reconcile)
-        from core.investigation_tasks import (
-            reconcile_case_md,
-            reopen_tasks_for_claims,
-        )
-        task_reconcile = reconcile_case_md(
-            root, persist=True, case_id=case_id,
-        )
-        # Linked answered tasks → reopened when their claims need_review
-        stale_for_tasks = list(mark_result.get("marked") or stale or [])
-        reopen_result = reopen_tasks_for_claims(root, stale_for_tasks)
-        task_reconcile["reopened_via_claims"] = reopen_result.get("reopened") or []
-
-        # CASE.md Evidence Links → .atlas/evidence_links.json (host/path map)
+        # CASE.md Evidence Links → .atlas/evidence_links.json (host/path
+        # map), before the reconcile: a request's per-host standard parts
+        # are given from these hosts (investigation_tasks._computer_hosts).
+        # A failed sync leaves the previous file, which the reconcile reads.
+        links_note: dict[str, Any] = {}
         try:
             from core.evidence_links import sync_evidence_links
             elinks = sync_evidence_links(root, persist=True)
-            task_reconcile["evidence_links"] = {
+            links_note["evidence_links"] = {
                 "entries": len(elinks.get("entries") or []),
                 "hosts": list(elinks.get("hosts") or []),
                 "paths": list(elinks.get("paths") or [])[:20],
                 "aliases": dict(elinks.get("aliases") or {}),
             }
         except Exception as e:
-            task_reconcile["evidence_links_error"] = str(e)[:200]
+            links_note["evidence_links_error"] = str(e)[:200]
+
+        # CASE.md → investigation tasks (deterministic exact-match reconcile)
+        from core.investigation_tasks import (
+            reconcile_case_md,
+            reopen_tasks_for_claims,
+        )
+        task_reconcile = reconcile_case_md(
+            root, persist=True, case_id=case_id, rescope_settled=True,
+        )
+        task_reconcile.update(links_note)
+        # Linked answered tasks → reopened when their claims need_review
+        stale_for_tasks = list(mark_result.get("marked") or stale or [])
+        reopen_result = reopen_tasks_for_claims(root, stale_for_tasks)
+        task_reconcile["reopened_via_claims"] = reopen_result.get("reopened") or []
 
         # Mount plan (safe E01 auto-mount); skip auto-mount in dry contexts
         _say("planning how to open the disk images")
@@ -471,13 +476,15 @@ def plane_a_scan(
             task_reconcile["contents_index_error"] = str(e)[:200]
 
         # The system baseline: every Windows installation under a live
-        # mount or a collected tree states its own facts once, as
-        # observations, before the analyst's first turn. Installations
-        # already profiled are skipped, so this costs nothing on a re-scan.
+        # mount, in a collected tree or in an image the contents index
+        # lists (its hives copied out through the raw form) states its own
+        # facts once, as observations, before the analyst's first turn.
+        # Installations already profiled are skipped, so a re-scan copies
+        # and reads nothing again.
         _say("recording the system baseline")
         try:
             from core.baseline import run_baseline
-            baseline = run_baseline(root)
+            baseline = run_baseline(root, progress=_say)     # a stage line per image it copies hives of
             if baseline.get("taken") or baseline.get("errors"):
                 task_reconcile["baseline"] = {
                     "taken": [t.get("installation") for t in baseline.get("taken") or []],
@@ -547,6 +554,21 @@ def plane_a_scan(
                                    "coverage_marked": coverage_marked}
             except Exception as e:  # noqa: BLE001 - the recount stands without the review
                 coverage_error = str(e)[:200]
+
+        # A part limitation is the gate's verdict when it was recorded. It is
+        # judged again by that gate against this start's plan, index, brief
+        # and recounted trace (all built above): on every pass, since a
+        # source delivered or an image opened between two runs moves no
+        # count. A part whose limitation no longer holds is open again.
+        try:
+            from core.investigation_tasks import recheck_limitations
+            relimited, unjudged = recheck_limitations(root)
+            if relimited:
+                task_reconcile["limitations_reopened"] = relimited
+            if unjudged:
+                task_reconcile["limitations_unjudged"] = unjudged
+        except Exception as e:  # noqa: BLE001 - the stored limitations stand without it
+            task_reconcile["limitations_recheck_error"] = str(e)[:200]
 
         qpath = atlas_dir(root) / "invalidation_queue.json"
         qpath.write_text(json.dumps({
@@ -794,7 +816,10 @@ def summarize_work(result: dict[str, Any], *, open_tasks: list[dict[str, Any]]) 
     conflicts = [c.get("id") for c in (result.get("open_conflicts") or []) if c.get("id")]
     reconcile = result.get("task_reconcile") or {}
     new_questions = [str(t) for t in (reconcile.get("added") or [])]
-    reopened = [str(t) for t in (reconcile.get("reopened_via_claims") or [])]
+    # Reopened: an answer whose beliefs went under review, or a part whose
+    # limitation no longer holds (recheck_limitations).
+    reopened = list(dict.fromkeys(str(t) for t in [*(reconcile.get("reopened_via_claims") or []),
+                                                   *(reconcile.get("limitations_reopened") or {})]))
     open_questions: list[str] = []
     followups: list[str] = []
     for t in open_tasks or []:
@@ -916,6 +941,10 @@ def format_plane_a_report(result: dict[str, Any]) -> str:
         reopened = tr.get("reopened_via_claims") or []
         if reopened:
             lines.append(f"  reopened:  {', '.join(reopened)}")
+        for tid, pids in (tr.get("limitations_reopened") or {}).items():
+            lines.append(f"  limitation no longer holds: {tid} ({', '.join(pids)})")
+        for part in tr.get("limitations_unjudged") or []:
+            lines.append(f"  limitation not judged (the gate failed): {part}")
         lines.append("")
     plan = result.get("investigation_plan") or {}
     steps = plan.get("steps") or []

@@ -313,6 +313,42 @@ def test_resource_options_belong_to_volatility_only(case, tmp_path):
     assert P.call_provenance(py, root)["class"] == "own"      # a script run stays scripted
 
 
+def test_hindsights_log_and_copy_folder_are_its_own_files_not_inputs(case, tmp_path, monkeypatch):
+    """hindsight is told where to log and where to copy a profile's stores
+    (-l, --temp_dir): the tool's own files beside the run's spills, the copy
+    folder gone once the call ends. Neither is an input, so the call stays a
+    read of the profile; read as inputs they make it the run's own material.
+    For unzip, -l lists an archive, which stays an input."""
+    root, log = case
+    profile = root / "evidence" / "Default"
+    profile.mkdir()
+    (profile / "History").write_text("x")
+    (root / "evidence" / "a.zip").write_text("x")
+    spills = root / "analysis" / "tool-output"
+    spills.mkdir()
+    (spills / "hindsight.log").write_text("x")
+    copies = spills / "hindsight-temp-0a1b"                   # removed after the call: not on disk
+    tool = tmp_path / "opt" / "hindsight.py"
+    tool.parent.mkdir()
+    tool.write_text("print(1)")
+    log.record_tool_call("<py>:misc_start_execution_log", True, False, 0, 0)
+    log._entries[0]["ts"] = "2031-01-01T00:00:00+00:00"      # the run began after the tool was installed
+    P.reset_cache()
+    cmds = [f"python3 {tool} -i {profile} -l {spills / 'hindsight.log'} {temp}"
+            for temp in (f"--temp_dir {copies}", f"--temp_dir={copies}")]
+    cmds.append(f"/opt/atlas/.venv/bin/hindsight -i {profile} -l {spills / 'hindsight.log'} --temp_dir {copies}")
+    for cmd in cmds:
+        e = _entry(log, cmd)
+        assert not P.is_scripted(e, root)
+        assert P.call_provenance(e, root)["class"] == "evidence", cmd
+    listing = _entry(log, f"unzip -l {root / 'evidence' / 'a.zip'}")
+    assert P.call_provenance(listing, root)["class"] == "evidence"
+    monkeypatch.delitem(P._OWN_FILE_OPTIONS, "hindsight")
+    P.reset_cache()
+    for cmd in (cmds[0], cmds[-1]):
+        assert P.call_provenance(_entry(log, cmd), root)["class"] == "own", cmd
+
+
 def test_an_installed_tool_script_is_a_fixed_tool_and_a_new_script_is_own(case, tmp_path):
     """An interpreter running a script installed before the run (outside the
     case, older than the trace's first entry) runs a tool; a script written
@@ -638,3 +674,160 @@ def test_a_record_rewritten_in_place_makes_the_folder_own(case):
     assert P.load_ledger(root)[CARVED[0]].get("rewritten_by") == writer["call_id"]
     again = _entry(log, "<py>:hash_hash_directory", args={"directory": "analysis/carved"})
     assert P.call_provenance(again, root)["class"] == "own"
+
+
+def test_ledger_paths_under_stops_at_the_folder_boundary_and_answers_for_the_ledger_in_hand(case):
+    """"a/jpg/" never reaches "a/jpg2/"; nested paths are under; an unknown
+    prefix is empty. The sorted list belongs to the version load_ledger
+    returned: a dict from elsewhere, one a caller added to, and a copy of a
+    version since replaced on disk are scanned, and answer for themselves."""
+    root, _log = case
+    files = {p: {"call": 1, "class": "derived"} for p in (
+        "analysis/carved/jpg/00000101.jpg", "analysis/carved/jpg/deep/00000102.jpg",
+        "analysis/carved/jpg2/x", "analysis/carved/jpf", "analysis/carved/ole/1.ole", "analysis/zzz/1")}
+    _ledger(root, files)
+    led = P.load_ledger(root)
+    want = ["analysis/carved/jpg/00000101.jpg", "analysis/carved/jpg/deep/00000102.jpg"]
+    for ledger in (led, dict(files)):
+        assert P.ledger_paths_under(ledger, "analysis/carved/jpg/") == want
+        assert P.ledger_paths_under(ledger, "analysis/carved/") == sorted(p for p in files if p.startswith("analysis/carved/"))
+        assert P.ledger_paths_under(ledger, "analysis/none/") == []
+    assert P._LEDGER_MEMO[str(root / ".atlas" / "output_provenance.json")][2] == sorted(files)
+    led["analysis/carved/jpg/added.jpg"] = {"call": 2, "class": "own"}          # a caller's addition: scanned
+    assert P.ledger_paths_under(led, "analysis/carved/jpg/") == sorted(want + ["analysis/carved/jpg/added.jpg"])
+    old = P.load_ledger(root)
+    _ledger(root, {"analysis/carved/jpg/other.jpg": {"call": 3, "class": "own"}, "analysis/q": {"call": 3, "class": "own"}})
+    assert P.ledger_paths_under(P.load_ledger(root), "analysis/carved/jpg/") == ["analysis/carved/jpg/other.jpg"]
+    assert P.ledger_paths_under(old, "analysis/carved/jpg/") == want                # the old copy, not the disk
+
+
+def test_a_folder_of_copies_is_derived_while_they_stand_and_own_once_a_recorded_call_rewrote_one(case):
+    """The folder verdict asks the files, as the file verdict does: copies
+    still their entries make the folder derived with their hosts; a copy a
+    recorded own call rewrote is walked by its record, and makes it own."""
+    root, log = case
+    sec = _copy(root, f"{LOGS}/Security.evtx", "CORP-WS01")
+    sys_ = _copy(root, f"{LOGS}/System.evtx", "CORP-SRV02")
+    _in_run(root, log, root / LOGS)
+    _ledger(root, {"analysis/extracted/corp-ws00/a.evtx": {"call": 1, "class": "own"},
+                   "analysis/extracted/corp-ws01/Logs2/b.evtx": {"call": 1, "class": "own"}})
+    prov = P.call_provenance(_evtxecmd(log, LOGS), root)
+    assert prov["class"] == "derived" and prov["hosts"] == {"CORP-WS01", "CORP-SRV02"}
+    assert sec.exists()
+    prog = _entry(log, "python3 -c 'open(\"x\",\"w\")'")
+    sys_.write_text("rewritten by a program")                       # another size: no longer the copy
+    _ledger(root, {"analysis/extracted/corp-ws00/a.evtx": {"call": 1, "class": "own"},
+                   "analysis/extracted/corp-ws01/Logs2/b.evtx": {"call": 1, "class": "own"},
+                   f"{LOGS}/System.evtx": {"call": prog["call_id"], "class": "own"}})
+    assert P.call_provenance(_evtxecmd(log, LOGS), root)["class"] == "own"
+    # Rewritten by nobody the ledger knows: no record, so the folder is own too.
+    _ledger(root, {})
+    assert P.call_provenance(_evtxecmd(log, LOGS), root)["class"] == "own"
+    # Every copy rewritten: the folder falls through to the mtime rule (in-run: own).
+    sec.write_text("also rewritten")
+    P.reset_cache()
+    assert P.call_provenance(_evtxecmd(log, LOGS), root)["class"] == "own"
+
+
+def test_a_copy_removed_from_a_folder_of_copies_is_no_input(case):
+    """A registered copy no longer on disk is not a file the tool reads: it
+    never makes the folder own (a rewritten one does), for a parser of its
+    format and for a tool the registry does not know, and the hosts come
+    from the copies standing. No copy of the two has a record."""
+    root, log = case
+    _copy(root, f"{LOGS}/Security.evtx", "CORP-WS01")
+    sys_ = _copy(root, f"{LOGS}/System.evtx", "CORP-SRV02")
+    _in_run(root, log, root / LOGS)
+    _ledger(root, {})
+    os.remove(sys_)
+    P.reset_cache()
+    for entry in (_evtxecmd(log, LOGS), _entry(log, f"sometool --dir {LOGS}")):
+        prov = P.call_provenance(entry, root)
+        assert prov["class"] == "derived" and prov["hosts"] == {"CORP-WS01"}
+
+
+def test_a_file_edited_in_place_with_no_record_and_no_directory_change_turns_the_folder_own(case):
+    """The folder memo stamps the files it saw, not only their directories:
+    an own record re-derived from a fixed producer is derived while the
+    file is as the producer left it; touched past the producer's end, with
+    no ledger write and no directory mtime change, the folder is own at the
+    next look without a cache reset."""
+    root, log = case
+    (root / "evidence" / "usb01.dd").write_bytes(b"\0" * 512)
+    carver = _entry(log, "foremost -i evidence/usb01.dd -o analysis/carved", ref="evidence/usb01.dd")
+    records = {}
+    for rel in CARVED:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"\xff\xd8\xff" + rel.encode())
+        records[rel] = {"call": carver["call_id"], "class": "own"}      # a stale record of a fixed tool
+    _ledger(root, records)
+    _in_run(root, log, root / "analysis" / "carved")
+    first = _entry(log, "<py>:hash_hash_directory", args={"directory": "analysis/carved"})
+    assert P.call_provenance(first, root)["class"] == "derived"
+    jpg = root / "analysis" / "carved" / "jpg"
+    stamp = os.stat(jpg).st_mtime_ns
+    ledger_stat = os.stat(root / ".atlas" / "output_provenance.json")
+    later = time.time() + 600
+    os.utime(root / CARVED[0], (later, later))
+    assert os.stat(jpg).st_mtime_ns == stamp
+    again = _entry(log, "<py>:hash_hash_directory", args={"directory": "analysis/carved"})
+    assert P.call_provenance(again, root)["class"] == "own"
+    assert os.stat(root / ".atlas" / "output_provenance.json") == ledger_stat
+
+
+def test_a_quoted_argument_holding_shell_operators_is_one_word():
+    from core.executor import command_line
+    f = "/cases/CASE-A/analysis/x.txt"
+    assert P._not_inputs(command_line(["grep", "-E", "(a|b)", f])) == {"grep"}
+    assert not P.is_scripted({"cmd": command_line(["grep", "-E", "(python|perl)", f])})
+
+
+# ── sources: the evidence file behind a parsed table ───────────────────────
+
+def _parse_and_read(root, log, src="evidence/CORP-DC01/System.evtx"):
+    """EvtxECmd over ``src`` writes analysis/dc/sys.csv; a query reads it."""
+    before = P.output_snapshot(root)
+    parser = _entry(log, f"dotnet /opt/tools/EvtxECmd.dll -f {src} --csv analysis/dc --csvf sys.csv")
+    (root / "analysis" / "dc").mkdir(exist_ok=True)
+    (root / "analysis" / "dc" / "sys.csv").write_text("TimeCreated,EventId\n2031-03-04 10:16:00,9711\n")
+    P.record_outputs(root, parser, before, P.output_snapshot(root))
+    return parser, _entry(log, "<py>:table_table_query", args={"path": "analysis/dc/sys.csv", "where": ["EventId=9711"]})
+
+
+def _bases(prov) -> set[str]:
+    return {os.path.basename(s) for s in prov["sources"]}
+
+
+def test_a_read_of_a_parsed_table_has_the_evidence_file_it_was_parsed_from_as_a_source(case):
+    root, log = case
+    (root / "evidence" / "CORP-DC01").mkdir()
+    (root / "evidence" / "CORP-DC01" / "System.evtx").write_text("ElfFile")
+    parser, read = _parse_and_read(root, log)
+    assert P.load_ledger(root)["analysis/dc/sys.csv"]["class"] == "derived"
+    assert _bases(P.call_provenance(parser, root)) == {"System.evtx"}
+    assert _bases(P.call_provenance(read, root)) == {"System.evtx", "sys.csv"}
+
+
+def test_a_re_written_table_and_a_later_producer_credit_no_source(case):
+    root, log = case
+    (root / "evidence" / "CORP-DC01").mkdir()
+    (root / "evidence" / "CORP-DC01" / "System.evtx").write_text("ElfFile")
+    parser, read = _parse_and_read(root, log)
+    # A second writer marked: the table is own and names nothing behind it.
+    other = _entry(log, "python3 fix.py analysis/dc/sys.csv")
+    _ledger(root, {"analysis/dc/sys.csv": {"call": parser["call_id"], "class": "own",
+                                           "rewritten_by": other["call_id"]}})
+    assert P.call_provenance(read, root)["sources"] == frozenset()
+    # A producer recorded after the read: its input is not behind what was read.
+    later = _entry(log, "dotnet /opt/tools/EvtxECmd.dll -f evidence/CORP-DC01/System.evtx --csv analysis/dc")
+    _ledger(root, {"analysis/dc/sys.csv": {"call": later["call_id"], "class": "derived"}})
+    assert _bases(P.call_provenance(read, root)) == {"sys.csv"}
+
+
+def test_a_table_parsed_from_a_folder_credits_the_folder_only(case):
+    root, log = case
+    (root / "evidence" / "CORP-DC01" / "Logs").mkdir(parents=True)
+    (root / "evidence" / "CORP-DC01" / "Logs" / "System.evtx").write_text("ElfFile")
+    _parser, read = _parse_and_read(root, log, src="evidence/CORP-DC01/Logs")
+    assert _bases(P.call_provenance(read, root)) == {"Logs", "sys.csv"}

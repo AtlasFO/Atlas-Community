@@ -4,13 +4,13 @@ import os
 import shutil
 import uuid
 from typing import Optional, Union
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from tools import media_types as MT
-from core import run, output_safe, DEFAULT_TIMEOUT
+from core import run, run_with_output_file, output_safe, DEFAULT_TIMEOUT
 from core.paths import assert_output_safe
 
-mcp = FastMCP("strings")
+mcp = ToolServer("strings")
 
 
 def _refuse_directory(file_path: str, tool: str) -> Optional[dict]:
@@ -27,7 +27,7 @@ def _refuse_directory(file_path: str, tool: str) -> Optional[dict]:
             "use_instead": "misc.list_evidence_dir to list the directory, then this tool on one file of it"}
 
 
-@mcp.tool()
+@mcp.tool(meta={"input_shape": "file"})
 @output_safe
 def strings_extract(
     file_path: str,
@@ -104,19 +104,6 @@ def strings_extract(
     }
 
 
-def _full_output(res: dict) -> str:
-    """Everything a call printed: the spill file when the executor cut the
-    in-memory copy, else the buffer."""
-    spill = (res or {}).get("stdout_file") or ""
-    if spill and os.path.isfile(spill):
-        try:
-            with open(spill, "r", encoding="utf-8", errors="replace") as fh:
-                return fh.read()
-        except OSError:
-            pass
-    return (res or {}).get("stdout", "") or ""
-
-
 def _kept_path(file_path: str, min_length: int, wide: bool) -> tuple[str, str]:
     """``(path, identity prefix)`` of the kept extraction of one strings pass,
     beside the run's spills (analysis/tool-output, which no evidence walk
@@ -135,7 +122,10 @@ def _kept_path(file_path: str, min_length: int, wide: bool) -> tuple[str, str]:
         return "", ""
     d = os.path.join(spills, "strings-cache")
     ident = f"{st.st_dev}-{st.st_ino}-"
-    name = f"{ident}{st.st_size}-{st.st_mtime_ns}-{st.st_ctime_ns}-n{min_length}-{'el' if wide else 'a'}.txt"
+    # "-t": the kept lines carry their byte offsets (strings -t d). The mark
+    # sits in the state prefix, so a kept file of offset-less lines is never
+    # read as offset lines and is removed like a file of another state.
+    name = f"{ident}{st.st_size}-{st.st_mtime_ns}-{st.st_ctime_ns}-t-n{min_length}-{'el' if wide else 'a'}.txt"
     return os.path.join(d, name), ident
 
 
@@ -177,26 +167,50 @@ def _keep_extraction(res: dict, path: str, ident: str) -> None:
 
 
 def _strings_pass(file_path: str, min_length: int, wide: bool, timeout: int) -> tuple[str, dict]:
-    """``(full output, result)`` of one strings pass. Within a case the
-    output of a pass over the same file state, length and encoding is read
-    from the kept extraction instead of running again: a hunt of several
-    calls over one disk image extracts it once, and its output is stored
-    once, not once per call."""
+    """``(file holding the pass's full output, result)`` of one strings pass
+    run with byte offsets (``-t d``): the kept extraction or the call's
+    spill, "" when the whole output is the result's ``stdout``. Within a
+    case the output of a pass over the same file state, length and encoding
+    is read from the kept extraction instead of running again: a hunt of
+    several calls over one disk image extracts it once, and its output is
+    stored once, not once per call."""
     path, ident = _kept_path(file_path, min_length, wide)
-    if path and os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                return fh.read(), {"success": True, "stdout": "", "extraction_reused": True}
-        except OSError:
-            pass
-    res = run(["strings", "-a", *(["-el"] if wide else []), "-n", str(min_length), file_path],
+    if path and os.access(path, os.R_OK) and os.path.isfile(path):
+        return path, {"success": True, "stdout": "", "extraction_reused": True}
+    res = run(["strings", "-a", *(["-el"] if wide else []), "-t", "d", "-n", str(min_length), file_path],
               timeout=timeout)
     if path:
         _keep_extraction(res, path, ident)
-    return _full_output(res), res
+    spill = str((res or {}).get("stdout_file") or "")
+    return (spill if spill and os.path.isfile(spill) else ""), res
 
 
-@mcp.tool()
+def _pass_lines(source: str, res: dict):
+    """The lines of one pass, one at a time: from the file that holds its
+    full output, else from the result's in-memory ``stdout`` (a pass the
+    executor did not cut). The extraction of a disk or memory image is
+    never held whole: its text is as large as the strings it found. A file
+    that cannot be read raises: the cut preview searched in its place would
+    report a string absent that the file holds."""
+    if source:
+        with open(source, "r", encoding="utf-8", errors="replace", newline="\n") as fh:
+            for line in fh:
+                yield line.rstrip("\n")
+        return
+    yield from ((res or {}).get("stdout") or "").splitlines()
+
+
+def _offset_and_string(line: str) -> tuple[str, str]:
+    """``(decimal byte offset, string)`` of a ``strings -t d`` line (the
+    offset right-aligned, one space, then the string with its own leading
+    spaces); ("", line) for a line with no offset in front."""
+    head, sep, rest = line.lstrip(" ").partition(" ")
+    if sep and head.isascii() and head.isdigit():
+        return head, rest
+    return "", line
+
+
+@mcp.tool(meta={"input_shape": "file"})
 @output_safe
 def strings_grep(file_path: str, pattern: Union[str, list[str]], min_length: int = 4,
                  case_insensitive: bool = True) -> dict:
@@ -208,6 +222,11 @@ def strings_grep(file_path: str, pattern: Union[str, list[str]], min_length: int
         Extraction is what costs time on a large input, not matching, so
         hunting six indicators in one call is six times cheaper than six
         calls. ``matches_by_pattern`` reports the hit count per pattern.
+
+    Each match is "@<offset> <string>": the decimal byte offset of the
+    string in the file, then the string. A pattern is matched against the
+    string only, so "^" anchors at the string's start. The offset is where
+    to read the bytes around the string (hexdump's offset).
 
     The timeout scales with the size of the input: a disk image needs far
     more than the default, and a search that is killed returns nothing.
@@ -249,8 +268,8 @@ def strings_grep(file_path: str, pattern: Union[str, list[str]], min_length: int
     timeout = scale_timeout(DEFAULT_TIMEOUT, file_path)
     # Run strings twice: ASCII and UTF-16LE (memory images and Windows
     # artifacts carry many strings only as UTF-16LE)
-    ascii_text, ascii_result = _strings_pass(file_path, min_length, False, timeout)
-    unicode_text, unicode_result = _strings_pass(file_path, min_length, True, timeout)
+    ascii_source, ascii_result = _strings_pass(file_path, min_length, False, timeout)
+    unicode_source, unicode_result = _strings_pass(file_path, min_length, True, timeout)
     if not ascii_result["success"] and not ascii_result["stdout"] \
             and not unicode_result["success"] and not unicode_result["stdout"]:
         return ascii_result
@@ -259,24 +278,28 @@ def strings_grep(file_path: str, pattern: Union[str, list[str]], min_length: int
     # the rest to a file; grepping the preview reports a name absent
     # from a long directory listing that holds it, and the model then
     # records the directory as missing. Same fault class as strings_extract's output file.
-    by_pattern: dict[str, list[str]] = {p: [] for p, _rx in regexes}
+    # Each pass is read line by line, one pass at a time: only the matches
+    # are held. A pattern sees the string without its offset, so an anchor
+    # or a digit pattern means what it meant before the offsets.
+    by_pattern: dict[str, int] = {p: 0 for p, _rx in regexes}
     ascii_matches: list[str] = []
     unicode_matches: list[str] = []
-    for lines, bucket in (
-        (ascii_text.splitlines(), ascii_matches),
-        (unicode_text.splitlines(), unicode_matches),
+    for source, result, bucket in (
+        (ascii_source, ascii_result, ascii_matches),
+        (unicode_source, unicode_result, unicode_matches),
     ):
-        for line in lines:
+        for line in _pass_lines(source, result):
+            offset, text = _offset_and_string(line)
             hit = False
             for p, rx in regexes:
-                if rx.search(line):
-                    by_pattern[p].append(line)
+                if rx.search(text):
+                    by_pattern[p] += 1
                     hit = True
             if hit:
                 # The line is reported once; every indicator it carries is
                 # counted, or hunting six IOCs at once would understate five
                 # of them whenever one line matched several.
-                bucket.append(line)
+                bucket.append(f"@{offset} {text}" if offset else text)
     return {
         "success": True,
         "file": file_path,
@@ -285,7 +308,8 @@ def strings_grep(file_path: str, pattern: Union[str, list[str]], min_length: int
         "ascii_match_count": len(ascii_matches),
         "unicode_match_count": len(unicode_matches),
         "matches": ascii_matches + unicode_matches,
-        "matches_by_pattern": {p: len(v) for p, v in by_pattern.items()},
+        "line_format": "@<decimal byte offset of the string in the file> <string>",
+        "matches_by_pattern": dict(by_pattern),
         "timeout_seconds": timeout,
         **({"extraction_reused": True} if ascii_result.get("extraction_reused")
            or unicode_result.get("extraction_reused") else {}),
@@ -306,7 +330,7 @@ def file_identify_directory(directory: str) -> dict:
     return run(["file", "-r", directory], timeout=120)
 
 
-@mcp.tool()
+@mcp.tool(meta={"input_shape": "file"})
 @output_safe
 def hexdump(file_path: str, length: int = 256, offset: int = 0) -> dict:
     """
@@ -322,7 +346,7 @@ def hexdump(file_path: str, length: int = 256, offset: int = 0) -> dict:
     return run(cmd)
 
 
-@mcp.tool()
+@mcp.tool(meta={"input_shape": "file"})
 @output_safe
 def xxd_dump(file_path: str, length: int = 256, offset: int = 0) -> dict:
     """
@@ -368,7 +392,7 @@ def stat_file(file_path: str) -> dict:
     return run(["stat", file_path])
 
 
-@mcp.tool(meta={"reads": list(MT.PE)})      # FLOSS: PE files (its documented input)
+@mcp.tool(meta={"input_shape": "file", "reads": list(MT.PE)})      # FLOSS: PE files (its documented input)
 @output_safe
 def floss_extract(
     file_path: str,
@@ -394,7 +418,9 @@ def floss_extract(
                 "floss not installed — pip install flare-floss"}
     cmd = [binary, "-n", str(min_length)]
     if output_path:
-        cmd += ["-j", output_path]
+        # -j is a flag (JSON on stdout) and takes no path: the report is the
+        # run's stdout, written to output_path by the executor.
+        return run_with_output_file([*cmd, "-j", file_path], output_path=output_path, timeout=600)
     cmd.append(file_path)
     return run(cmd, timeout=600)
 
@@ -424,7 +450,7 @@ def _detect_text_encoding(head: bytes) -> str:
     return "latin-1"
 
 
-@mcp.tool()
+@mcp.tool(meta={"input_shape": "file"})
 @output_safe
 def read_text(
     file_path: str,

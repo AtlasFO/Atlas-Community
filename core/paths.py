@@ -8,8 +8,9 @@ import re
 import shutil
 import stat as stat_mod
 import subprocess
+import threading
 import time
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 
 from core.envfile import env_int
@@ -77,14 +78,39 @@ MIN_THROUGHPUT_MB_S = env_int("ATLAS_MIN_THROUGHPUT_MB_S", 20)
 # <= 0 disables the cap (always full-hash).
 FULL_HASH_MAX_GB = env_int("ATLAS_FULL_HASH_MAX_GB", 16)
 
-# Segment glob cap for multi-part E01 sets — guards against pathological dirs.
+# Folder listing cap for split-image sets: guards against pathological dirs.
 _MAX_EWF_SEGMENTS = 1000
+
+
+def image_set(path: str) -> list[str]:
+    """The files of the split image or archive whose first segment is
+    ``path``: ``path`` first, then each name beside it that the coverage
+    ledger folds into it (core.evidence_items._head: EWF, L01 and S01
+    continuations, `.002` and on under a bare, image or archive stem, VMDK
+    `-sNNN`/`-fNNN`/`-flat` extents), unstatted. ``[path]`` for a file that
+    heads no set. The sibling rule of every reader that treats a split image
+    as one set (tool timeouts, the mount plan's set identity); the evidence
+    catalog applies the same _head to its own file list.
+
+    Limits, as in the ledger: digit extensions only, so an EWF set that runs
+    past `.E99` (`.EAA` on) counts its first 99 segments; and the folder is
+    listed by the stem, at most _MAX_EWF_SEGMENTS names, so a folder with
+    more names of that stem can drop segments."""
+    from core.evidence_items import _head
+    folder, name = os.path.split(path)
+    stem = os.path.splitext(name)[0]
+    listed = [os.path.basename(f) for f in itertools.islice(
+        glob.iglob(glob.escape(os.path.join(folder, stem)) + "*"), _MAX_EWF_SEGMENTS)]
+    present = set(listed) | {name}
+    return [path] + [os.path.join(folder, n) for n in sorted(listed)
+                     if n != name and _head(n, present) == name]
 
 
 def _input_size_bytes(path: str) -> int:
     """Best-effort size of a tool input. Directories and unstatable paths
-    contribute 0. A `.E01` first segment sums its sibling segments (`.E02`,
-    `.EX01`, …) since ewfverify/log2timeline read the whole set."""
+    contribute 0. The first segment of a split set (image_set) sums its
+    segments, since ewfverify, log2timeline and the archive tools read the
+    whole set."""
     try:
         p = os.path.expanduser(path)
         st = os.stat(p)
@@ -92,12 +118,10 @@ def _input_size_bytes(path: str) -> int:
         return 0
     if stat_mod.S_ISDIR(st.st_mode):
         return 0
-    stem, ext = os.path.splitext(p)
-    if ext.lower() == ".e01":
+    segments = image_set(p)
+    if len(segments) > 1:
         total = 0
-        for i, seg in enumerate(glob.iglob(glob.escape(stem) + ".[eE]*")):
-            if i >= _MAX_EWF_SEGMENTS:
-                break
+        for seg in segments:
             try:
                 seg_st = os.stat(seg)
                 if not stat_mod.S_ISDIR(seg_st.st_mode):
@@ -794,37 +818,143 @@ MOUNT_PARAM_NAMES = (
 # case directory before the tool body runs, or refuses when no case is active.
 CASE_PATH_PARAM_NAMES = _OUTPUT_PARAM_NAMES + MOUNT_PARAM_NAMES + ("link_dir",)
 
-# Input filesystem arguments that must already exist when provided. Symmetric
-# to @_OUTPUT_PARAM_NAMES / @output_safe: without a shared gate, tools treat a
-# missing directory/file as "empty success" (hash_directory on a nonexistent
-# path returned success=True, file_count=0). Middleware refuses these before
-# the tool body runs. Mount/output params are intentionally excluded — those
-# are created by the tool.
-INPUT_PATH_PARAM_NAMES = (
-    "file_path",
-    "file1",
-    "file2",
-    "directory",
-    "dir_path",
-    "path",
-    "image_path",
-    "memory_path",
-    "evtx_path",
-    "hive_path",
-    "pcap_path",
-    "evidence_path",
-    "input_path",
-    "source_path",
-    "target_path",
-    "dump_path",
-    "artifact_path",
-    "timeline_path",
-    "csv_path",
-    "json_path",
-    "rules_path",
-    "yara_path",
-    "binary_path",
-)
+# What each input parameter of the registered tools names, by role. This is
+# wiring (what Atlas's own tool signatures mean), not analysis: which tools
+# take a name is pinned against the registry by
+# tests/core/test_input_path_registry.py, so a new tool's parameter is
+# classified here or the suite fails.
+#   evidence:  a file or folder of the case the tool reads in place (delivered
+#              evidence, a mounted volume, Atlas's own exports). It must exist
+#              when given (without a shared gate a tool treats a missing path
+#              as an empty success); the case-scope gate and discovery_first
+#              check it.
+#   container: a whole disk or memory image, its raw view or a block device.
+#              Its reader opens and resolves it (restarts a raw view that is
+#              down, refuses a missing image naming the case's images), so no
+#              gate stands in front of it.
+#   resource:  the tool's own material (rules, maps, configuration), which may
+#              legitimately live outside the case and is no case evidence.
+# Mount and output parameters are not here: the tool creates them
+# (CASE_PATH_PARAM_NAMES).
+_E, _C, _R = "evidence", "container", "resource"
+INPUT_PATH_PARAMS: dict[str, str] = {
+    **dict.fromkeys((
+        "file_path", "file1", "file2", "directory", "path", "image_path", "evtx_path", "hive_path",
+        "evidence_path", "input_path", "target_path", "pcap_file", "archive_path", "mft_path", "db_path",
+        "mft_csv_path", "bodyfile", "hives_dir", "office_path", "pdf_path", "pst_path", "amcache_csv_path",
+        "amcache_path", "appcompat_csv_path", "dump_file", "eml_path", "emlx_path", "evt_path",
+        "evtx_csv_path", "evtx_dir", "hayabusa_jsonl_path", "index_path", "j_path", "jump_list_path",
+        "lnk_path", "msg_path", "odl_dir", "pecmd_csv_path", "prefetch_path", "profile_path",
+        "recycle_bin_path", "resources_dir", "rfc_path", "settings_dir", "setupapi_log_path",
+        "software_hive", "srum_path", "stream_path", "sum_dir", "system_hive", "tasks_dir", "usn_csv_path",
+        "usrclass_path", "volume_dir", "mount_root", "target", "target_directory", "file_a", "file_b",
+        "usn_journal", "timeline_db", "unallocated_raw", "system_hive_csv", "quarantine_path",
+        "thumbcache_path", "edb_path", "search_index_path",
+    ), _E),
+    **dict.fromkeys((
+        "image", "memory_image", "input_image", "image_e01", "image_or_device", "descriptor_path", "images",
+        "device", "ewf_device", "loop_device",
+    ), _C),
+    **dict.fromkeys((
+        "rules_path", "sigma_dir", "rules_dir", "rules_file", "maps_dir", "batch_file", "config_file",
+        "table_path", "ground_truth_path", "hash_db", "manifest_file", "recovery_key_file",
+    ), _R),
+}
+
+# Path-shaped parameter names that name no input path of this machine.
+NOT_INPUT_PATHS: dict[str, str] = {
+    "case_dir": "the case selector, resolved by the tool layer",
+    "fs_path": "a path inside a disk image",
+    "paths": "paths inside a volume",
+    "target_dir": "a path on the live endpoint",
+    "file_hash": "a hash value",
+    "file_types": "carver type names",
+    "path_substring": "a text pattern",
+    "profile": "a profile name",
+    "profiles": "reconciliation category names",
+    "hive_offset": "an offset in memory",
+}
+
+# Every input path name (the call memo keys them by file, the dev smoke
+# probes them); the case's material (evidence first, so a reader of the
+# first match takes the evidence input of a tool that takes both); and the
+# names the existence and case-scope gates check.
+INPUT_PATH_PARAM_NAMES = tuple(INPUT_PATH_PARAMS)
+CASE_MATERIAL_PARAM_NAMES = tuple(
+    [n for n, r in INPUT_PATH_PARAMS.items() if r == _E] + [n for n, r in INPUT_PATH_PARAMS.items() if r == _C])
+EVIDENCE_PATH_PARAM_NAMES = tuple(n for n, r in INPUT_PATH_PARAMS.items() if r == _E)
+
+
+def remote_paths(tool_name: str) -> bool:
+    """Whether a tool's path arguments name paths on another machine: the
+    live family reads them on the endpoint over SSH (tools/live.py), so no
+    gate of this machine may check, resolve or rewrite them. Any spelling of
+    the name counts: the server's (live_live_read_file), the listed
+    (live_read_file), dotted (live.read_file), ``live__read_file`` and
+    ``<server>:<tool>`` (core.coverage_ledger.listed_tool_name's rule,
+    inlined: core.paths imports no core module that imports it), and
+    ``<namespace>:<tool>`` (live:read_file, toolbox.resolve's form)."""
+    raw = str(tool_name or "").strip().lower()
+    return any(n.replace(".", "_").replace("__", "_").startswith("live_")
+               for n in (raw.rsplit(":", 1)[-1], raw.replace(":", "_")))
+
+
+def path_args(tool_name: str, args: dict | None, names) -> list[tuple[str, str]]:
+    """``(name, value)`` of each of ``names`` the arguments set to a
+    non-empty text, stripped, in the order of ``names``; none for a tool
+    whose paths are remote (remote_paths). An empty ``tool_name`` is no
+    tool: every name is read."""
+    if remote_paths(tool_name):
+        return []
+    out: list[tuple[str, str]] = []
+    for key in names:
+        v = (args or {}).get(key)
+        if isinstance(v, str) and v.strip():
+            out.append((key, v.strip()))
+    return out
+
+
+def allowed_input_roots(case_dir: str | None) -> list[str]:
+    """Where a tool may read from: the case, attached evidence roots, the
+    tool installation itself (rules, symbols, wrappers) and the temp dir.
+    ``ATLAS_EVIDENCE_ROOTS`` (colon-separated) extends it per site. The
+    case-scope gate checks inputs against it, and discovery_first resolves
+    a missing input only to a path inside it."""
+    import tempfile
+    roots = [os.path.realpath(r.rstrip("/")) for r in READ_ONLY_PREFIXES]
+    roots.append(os.path.realpath(tempfile.gettempdir()))
+    roots.append(os.path.realpath(os.path.join(os.path.dirname(__file__), "..")))
+    roots.append("/opt")
+    if case_dir:
+        roots.append(os.path.realpath(case_dir))
+        # Attached evidence: the evidence folder wherever it resolves (a
+        # mirror run links it to the real case's), and each entry linked
+        # directly below it (an image or collection attached in place). A
+        # link deeper inside a delivered tree is the suspect system's own
+        # and stays checked: an absolute one resolves on this machine.
+        evidence = os.path.join(case_dir, "evidence")
+        roots.append(os.path.realpath(evidence))
+        try:
+            with os.scandir(evidence) as entries:
+                roots.extend(os.path.realpath(e.path) for e in entries if e.is_symlink())
+        except OSError:
+            pass
+    for extra in os.environ.get("ATLAS_EVIDENCE_ROOTS", "").split(":"):
+        if extra.strip():
+            roots.append(os.path.realpath(extra.strip()))
+    return roots
+
+
+# Where evidence lives: the case-scope refusal and discovery's hint for a
+# path outside the roots both say it.
+OUTSIDE_ROOTS_HINT = ("Evidence lives under the case directory, an attached collection under /cases, /mnt "
+                      "or /media, or a root listed in ATLAS_EVIDENCE_ROOTS — read from there.")
+
+
+def within_roots(path: str, roots) -> bool:
+    """Whether ``path`` resolves (realpath) to one of ``roots`` or below one."""
+    real = os.path.realpath(os.path.expanduser(path))
+    return any(real == r or real.startswith(r + "/") for r in roots)
 
 
 # The suffixes of a tool's path parameter (mft_path, recycle_bin_path,
@@ -938,6 +1068,14 @@ def ensure_venv_on_path() -> str:
     scripts installed with the Python dependencies (capa, floss, olevba,
     mraptor, …) are found by the tool wrappers whatever PATH the service
     or shell started with. Returns the resulting PATH."""
+    os.environ["PATH"] = venv_path()
+    return os.environ["PATH"]
+
+
+def venv_path() -> str:
+    """The PATH ensure_venv_on_path sets, without setting it: the PATH every
+    tool call runs under. Idempotent, so it is the same string before and
+    after ensure_venv_on_path has run."""
     import sys
 
     parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
@@ -952,8 +1090,7 @@ def ensure_venv_on_path() -> str:
         if (os.path.isdir(directory) and directory not in parts
                 and directory not in prepend):
             prepend.append(directory)
-    os.environ["PATH"] = os.pathsep.join(prepend + parts)
-    return os.environ["PATH"]
+    return os.pathsep.join(prepend + parts)
 
 
 # ── one way to find a forensic program ───────────────────────────────────────
@@ -1099,3 +1236,134 @@ def missing_module_result(tool: str, program: str, result: dict, install_hint: s
         "stderr": "",
         "exit_code": 127,
     }
+
+
+# ── does a Python program start ──────────────────────────────────────────────
+# tool_program answers "a file of that name exists". For a compiled program
+# that is the whole question. A Python program can resolve and still die on
+# an import its package metadata never declared, before it reads an argument:
+# every call of it is then the refusal above, so the availability readers
+# (the tool board, the manifest marks, the enrichment flags) ask it to start
+# once. `--help` and the ModuleNotFoundError line are how any Python program
+# behaves, no knowledge of one tool.
+
+# One spawn's deadline. Its expiry counts as "starts": a slow start is no
+# missing library. No limit on a run, only on one `--help`.
+_START_PROBE_SECONDS = 10
+
+# One global lock, so one probe process runs at a time (one
+# `--help` beside a live run on a small host) and a thread that waited reads
+# the filled memo; per-path locks if a host shows waits. The first reader of
+# a process pays for every program in turn, and every process does (the
+# dashboard, each chat worker, each run, the installer's check); a warm-up
+# thread at dashboard start if a host's first Tool health load passes the
+# page's fetch deadline, a verdict store shared across processes keyed by
+# (path, mtime_ns, site mtime_ns) from a library already in the venv if a
+# chat worker's start shows the wait.
+_START_PROBE_LOCK = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _site_dir() -> str:
+    """Where this interpreter's packages are installed, resolved once per
+    process. Its mtime changes when pip adds or removes a distribution."""
+    import sysconfig
+    return sysconfig.get_paths().get("purelib") or ""
+
+
+def _python_program(path: str) -> bool:
+    """Whether a Python interpreter runs ``path``: a ``.py`` suffix, or a
+    ``#!`` file whose first two lines name python (an env line, pip's
+    ``#!/bin/sh`` + ``'''exec'`` trampoline, a sh wrapper that execs it).
+    Reads at most 256 bytes, and past the first two only of a ``#!`` file,
+    so a compiled program is never read as lines.
+    A trampoline whose interpreter path ends past the prefix is
+    not probed and counts as starting; a longer prefix if one shows up."""
+    if path.endswith(".py"):
+        return True
+    try:
+        with open(path, "rb") as f:
+            if f.read(2) != b"#!":
+                return False
+            head = f.read(254)
+    except OSError:
+        return False
+    return b"python" in b"\n".join(head.split(b"\n")[:2]).lower()
+
+
+@lru_cache(maxsize=1024)
+def _start_fault(path: str, mtime_ns: int, site_mtime_ns: int) -> str:
+    """program_fault's memo, one entry per program file and state of the
+    package directory. Only _program_fault calls it, under the probe lock."""
+    if not _python_program(path):
+        return ""
+    import tempfile
+    try:
+        # A directory of its own, removed after: a program that writes where
+        # it stands, or takes --help for a file name, leaves nothing behind.
+        # The PATH every tool call runs under, not the reader's: an env line
+        # (`#!/usr/bin/env python3`) has to find the interpreter its tool
+        # call would, also when the reader never prepared PATH.
+        with tempfile.TemporaryDirectory(prefix="atlas-start-probe-") as cwd:
+            done = subprocess.run(
+                [*program_argv(os.path.abspath(path)), "--help"], cwd=cwd, stdin=subprocess.DEVNULL,
+                env={**os.environ, "PATH": venv_path()},
+                capture_output=True, text=True, errors="replace", timeout=_START_PROBE_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    # The refusal's own reading of a failed run: only a failed exit whose
+    # last stderr line is the ModuleNotFoundError is a fault. An import
+    # error caught, logged and survived (exit 0) is none.
+    refusal = missing_module_result("", path, {"success": done.returncode == 0, "stderr": done.stderr})
+    return f"its Python module {refusal['missing_module']} is not installed" if refusal else ""
+
+
+def _program_fault(path: str) -> str:
+    """Why the Python program at ``path`` cannot start, else "".
+
+    "" for everything that is no proven fault: an empty path, a program
+    that is not Python, one that starts, one that fails for any other
+    reason, one that outlives the deadline, and remote mode (the program
+    runs on the remote host, a local start says nothing about it). The
+    start runs under venv_path(), the PATH every tool call runs under,
+    whatever PATH the reader started with (the installer's check, a shell,
+    a run started without bin/atlas); the rest of its environment is the
+    reader's.
+
+    Availability judges the program the wrapper runs: of a tool's
+    alternative names the first that resolves, which is the pick of the
+    wrappers of a Python pair (pdfid.py then pdfid). When that one faults
+    the tool is unavailable, whether or not a later name would start. A
+    compiled pair is never started, so its order says nothing here.
+
+    The program is started once per process and state: the memo is keyed
+    by the file's mtime (a reinstall asks again) and the package
+    directory's mtime (so does a pip install or uninstall while the process
+    runs). Each call costs those two stats. The start is a plain
+    subprocess, not core.executor: it is no tool call and leaves no trace
+    entry.
+    A program another interpreter runs is asked again only when
+    its own file changes or the process restarts; purelib only, platlib
+    beside it where a distribution keeps the two apart.
+    """
+    if not path:
+        return ""
+    from core import remote
+    if remote.is_enabled():
+        return ""
+    try:
+        mtime_ns = os.stat(path).st_mtime_ns
+    except OSError:
+        return ""
+    try:
+        site_ns = os.stat(_site_dir()).st_mtime_ns
+    except OSError:
+        site_ns = 0
+    with _START_PROBE_LOCK:
+        return _start_fault(path, mtime_ns, site_ns)
+
+
+# The name every reader calls, looked up on the module at call time
+# (``from core.paths import program_fault`` inside the reading function), so
+# a process that must not start programs replaces this one attribute.
+program_fault = _program_fault

@@ -83,85 +83,62 @@ class TestTimelineMapper:
         assert "Hayabusa" not in events[0].source_artifact
         assert events[1].title == "Failed logon"
 
-    def test_builder_dedupe(self, evtx_csv):
-        from plugins.timeline_builder.builder import TimelineBuilder
-        from plugins.timeline_builder.config import TimelineConfig
-        from plugins.timeline_builder.mapper.dispatch import process_tool_result
-
-        case = evtx_csv.parent
-        (case / "analysis").mkdir()
+    @staticmethod
+    def _seeded_case(evtx_csv, calls=()):
+        """A case whose one table is the fixture's, named by ``calls``
+        (trace entries): the store has one producer, the seed, which reads
+        the tables and the trace when a report is assembled."""
+        case = evtx_csv.parent / "case"
+        (case / "analysis").mkdir(parents=True)
         (case / "CASE.md").write_text("**Case ID**: TEST\n")
+        table = case / "analysis" / evtx_csv.name
+        table.write_bytes(evtx_csv.read_bytes())
+        (case / "analysis" / "TEST_trace.json").write_text(json.dumps({"entries": [
+            {"call_id": i, "type": "tool_call", "cmd": f"<py>:{tool}", "mcp_tool": tool, "success": True,
+             "args": json.dumps({"path": str(table)}),
+             "stdout_excerpt": json.dumps({"success": True, "path": str(table), key: rows})}
+            for i, (tool, key, rows) in enumerate(calls, 1)]}))
+        return case, table
 
-        from core.execution_log import log
-        log.configure("TEST", str(case / "analysis" / "T_trace.json"),
-                      save_session=False)
-        payload = {"success": True, "path": str(evtx_csv), "rows": []}
-        n = process_tool_result(
-            "table_table_query",
-            {"path": str(evtx_csv)},
-            payload,
-        )
-        assert n == 2
-        builder = TimelineBuilder.for_case(case)
-        merged = builder.merged_sorted_deduped()
-        assert len(merged) == 2
-
-    def test_a_second_read_of_the_same_rows_adds_no_event(self, evtx_csv):
-        """Every call naming the table maps its rows again; the builder
-        holds each event once, in memory and in events.jsonl, and the
-        count reported is of the events added. A row shown inline carries
-        the file's row number (_row), so it is the artifact row's event,
-        not a second one at its place in the result."""
-        import csv
+    def test_the_store_holds_each_row_of_a_table_once(self, evtx_csv):
         from plugins.timeline_builder.builder import TimelineBuilder
-        from plugins.timeline_builder.mapper.dispatch import process_tool_result
+        from plugins.timeline_builder.seed import seed_case_timeline
 
-        case = evtx_csv.parent
-        (case / "analysis").mkdir()
-        (case / "CASE.md").write_text("**Case ID**: TEST\n")
-        from core.execution_log import log
-        log.configure("TEST", str(case / "analysis" / "T_trace.json"),
-                      save_session=False)
-        TimelineBuilder.for_case(case).clear()
+        case, _table = self._seeded_case(evtx_csv, [("table_table_query", "rows", [])])
+        assert seed_case_timeline(case)["analysis_csv_events"] == 2
+        assert seed_case_timeline(case)["changed"] is False
+        assert len(TimelineBuilder.for_case(case).merged_sorted_deduped()) == 2
+
+    def test_a_row_two_calls_returned_is_its_tables_one_event(self, evtx_csv):
+        """A row shown inline carries the file's row number (_row): it is
+        the table row's event, with the calls that showed it, not a second
+        event at its place in the result."""
+        from plugins.timeline_builder.builder import TimelineBuilder
+        from plugins.timeline_builder.seed import seed_case_timeline
+
         with open(evtx_csv, newline="", encoding="utf-8") as fh:
             rows = list(csv.DictReader(fh))
         shown = [{"_sheet": "-", "_row": 2, **rows[1]}]      # the second data row, as table_query shows it
-        path = str(evtx_csv)
-        first = process_tool_result("table_table_query", {"path": path},
-                                    {"success": True, "path": path, "rows": shown})
-        assert first == 2
-        again = process_tool_result("table_table_grep", {"path": path},
-                                    {"success": True, "path": path, "hits": shown})
-        assert again == 0
+        case, _table = self._seeded_case(evtx_csv, [("table_table_query", "rows", shown),
+                                                    ("table_table_grep", "hits", shown)])
+        seed_case_timeline(case)
         builder = TimelineBuilder.for_case(case)
-        assert len(builder.all_events()) == 2
-        assert len(builder.events_path.read_text(encoding="utf-8").splitlines()) == 2
-        assert len(builder.merged_sorted_deduped()) == 2
+        events = builder.all_events()
+        assert len(events) == 2 and len(builder.events_path.read_text(encoding="utf-8").splitlines()) == 2
+        assert [e.facts.get("calls") for e in events if e.facts.get("row") == 2] == [[1, 2]]
 
-    def test_a_restart_holds_the_stored_events_keys(self, evtx_csv):
+    def test_a_restart_finds_the_stored_events(self, evtx_csv):
         """A new builder over the same directory (a resumed run, nothing in
-        memory) loads events.jsonl and refuses the same events again."""
-        import os
-        from plugins.timeline_builder import builder as B
-        from plugins.timeline_builder.config import TimelineConfig
-        from plugins.timeline_builder.mapper.forensic import MapContext, map_record
-        from plugins.timeline_builder.mapper.readers import EvtxCsvReader
+        memory) reads events.jsonl, and a seed over the unchanged case adds
+        nothing to it."""
+        from plugins.timeline_builder.builder import TimelineBuilder
+        from plugins.timeline_builder.seed import seed_case_timeline
 
-        case = evtx_csv.parent
-        builder = B.TimelineBuilder.for_case(case)
-        builder.clear()
-        builder = B.TimelineBuilder.for_case(case)
-        ctx = MapContext(original_tool="table_table_query", evidence_reference="evidence/x")
-        events = []
-        for rec in EvtxCsvReader.read_rows(evtx_csv):
-            ev = map_record(rec, ctx, TimelineConfig())
-            events.extend(ev if isinstance(ev, list) else [ev])
-        assert builder.append_many(events) == 2
-        B._INSTANCES.pop(os.path.abspath(str(case)), None)       # a fresh process
-        fresh = B.TimelineBuilder.for_case(case)
-        assert fresh is not builder
-        assert fresh.append_many(events) == 0
+        case, _table = self._seeded_case(evtx_csv)
+        seed_case_timeline(case)
+        fresh = TimelineBuilder.for_case(case)
         assert len(fresh.all_events()) == 2
+        assert seed_case_timeline(case)["changed"] is False
         assert len(fresh.events_path.read_text(encoding="utf-8").splitlines()) == 2
 
     def test_export_tsv(self, tmp_path):

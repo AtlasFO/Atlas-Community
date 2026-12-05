@@ -79,3 +79,30 @@ def test_acquire_raises_runlockederror_for_a_second_holder(tmp_path):
             run_lock.acquire(tmp_path)
     finally:
         run_lock.release(fd)
+
+
+def test_the_probe_creates_nothing_where_no_run_ever_locked(tmp_path):
+    """A folder with no lock file is not locked, and the probe leaves it as
+    it found it: .atlas/ alone makes a folder a case root, so a probe that
+    creates it defeats every case-root check made after it."""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert run_lock.is_locked(plain) is False
+    assert run_lock.held_elsewhere(plain) is False
+    assert run_lock.is_locked(tmp_path / "missing") is False
+    assert list(plain.iterdir()) == [] and not (tmp_path / "missing").exists()
+
+
+def test_clear_case_run_refuses_a_folder_that_is_no_case_root(tmp_path):
+    """clear_case_run probes the run lock before its case-root check: a
+    folder that only holds reports/ is refused, keeps its files and gets no
+    .atlas/."""
+    from tools.misc import clear_case_run
+    plain = tmp_path / "plain"
+    (plain / "reports").mkdir(parents=True)
+    report = plain / "reports" / "report.md"
+    report.write_text("# Report\n", encoding="utf-8")
+    result = clear_case_run(str(plain), clear_memory=False)
+    assert result["success"] is False
+    assert "does not look like a case root" in result["errors"][0]
+    assert report.exists() and not (plain / ".atlas").exists()

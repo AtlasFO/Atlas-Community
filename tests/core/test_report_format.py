@@ -54,8 +54,10 @@ def test_standard_spine_and_f_ids(tmp_path: Path):
         "section:detailed_findings",
     ):
         assert needle in text, needle
-    # Key Findings table
-    assert "| ID | Statement | Host | When | Confidence |" in text
+    # Key Findings table: the column names the finding (a title, not the
+    # statement); a report with no conclusion prints the findings group alone.
+    assert "| ID | Finding | Host | When | Confidence |" in text
+    assert "Rests on" not in text and "Conclusions drawn from" not in text
 
 
 def test_german_headings_evidence_untouched(tmp_path: Path):

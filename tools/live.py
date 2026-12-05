@@ -16,12 +16,12 @@ af.*) where the gate/index layer can audit it.
 """
 from __future__ import annotations
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import output_safe
 from core.ssh import ssh_run, list_configured_hosts
 
-mcp = FastMCP("live")
+mcp = ToolServer("live")
 
 
 # ── Process / runtime state ──────────────────────────────────────────────────

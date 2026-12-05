@@ -6,12 +6,14 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional
-from fastmcp import FastMCP
-from core import run, run_with_output_file, output_safe
+from typing import Iterator, Optional
+from core.tool_server import ToolServer
+from core import run, run_with_output_file, output_safe, scale_timeout
+from core.envfile import env_int
+from core.input_kind import refuse_non_capture
 from core.paths import assert_output_safe
 
-mcp = FastMCP("network")
+mcp = ToolServer("network")
 
 # Names tcpdump is allowed to open under the AppArmor profile Debian and
 # Ubuntu ship for it. Any other path is readable only under ``owner
@@ -27,7 +29,10 @@ def _capture_for_tcpdump(pcap_file: str) -> str:
     satisfies the profile, else a hard link (copy as fallback) under the
     case's ``analysis/pcap_staging/`` carrying a .pcap name.
 
-    Staging is by name only — the bytes are the evidence file's own, and a
+    Only a capture is staged, told by its header and never by its name
+    (core.evidence_profile._is_packet_capture): a file libpcap cannot open
+    gains nothing from a .pcap name, and its link would stand in the case as
+    a capture that is none. The staged bytes are the evidence file's own, a
     hard link neither duplicates nor alters them. When no case directory is
     known or the link cannot be made, the original path is returned and
     tcpdump reports the denial.
@@ -39,6 +44,11 @@ def _capture_for_tcpdump(pcap_file: str) -> str:
     """
     src = Path(os.path.expanduser(pcap_file))
     if src.suffix.lower() in _TCPDUMP_READABLE_SUFFIXES or not src.is_file():
+        return pcap_file
+    # Judged before the lookup below, so a link left by an earlier call is
+    # never handed back for a file that is no capture.
+    from core.evidence_profile import _is_packet_capture
+    if not _is_packet_capture(src):
         return pcap_file
     try:
         from core.execution_log import log as _log
@@ -61,6 +71,26 @@ def _capture_for_tcpdump(pcap_file: str) -> str:
         return str(staged)
     except OSError:
         return pcap_file
+
+
+def _opens_with_libpcap(func):
+    """Decorator for a reader built on libpcap (tcpdump, ngrep, Zeek,
+    Suricata, tcpxtract): a regular file whose header libpcap does not open
+    is answered with core.input_kind.refuse_non_capture before anything runs
+    or is staged. Not for the tshark tools: they read many more capture
+    formats, some of them text.
+
+    Apply below @mcp.tool and above @output_safe, so a refused call creates
+    no output directory either; ``pcap_file`` is each reader's first
+    parameter.
+    """
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        pcap_file = kwargs["pcap_file"] if "pcap_file" in kwargs else (args[0] if args else None)
+        refusal = refuse_non_capture(pcap_file) if isinstance(pcap_file, str) else None
+        return refusal or func(*args, **kwargs)
+
+    return wrapper
 
 
 def _tcpdump_read(pcap_file: str, *args: str) -> list[str]:
@@ -119,6 +149,7 @@ def _record_structured_marker(tool_name: str, raw: dict, summary: dict | None = 
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def tcpdump_read(
     pcap_file: str,
@@ -136,35 +167,318 @@ def tcpdump_read(
         cmd += ["-c", str(count)]
     if filter_expr:
         cmd += filter_expr.split()
-    return run(cmd, needs_sudo=True, timeout=120)
+    return run(cmd, needs_sudo=True, timeout=scale_timeout(120, pcap_file))
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def tcpdump_extract_http(pcap_file: str, output_path: Optional[str] = None) -> dict:
     """Extract HTTP traffic (ports 80, 8080, 8000, 8443) from a PCAP file."""
     cmd = _tcpdump_read(pcap_file, "-nn", "-A",
                         "tcp port 80 or tcp port 8080 or tcp port 8000 or tcp port 8443")
-    return run(cmd, needs_sudo=True, timeout=120)
+    return run(cmd, needs_sudo=True, timeout=scale_timeout(120, pcap_file))
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def tcpdump_extract_dns(pcap_file: str) -> dict:
     """Extract DNS queries and responses from a PCAP file."""
     cmd = _tcpdump_read(pcap_file, "-nn", "port 53")
-    return run(cmd, needs_sudo=True, timeout=60)
+    return run(cmd, needs_sudo=True, timeout=scale_timeout(60, pcap_file))
+
+
+# Upper bound on the distinct pairs of one tcpdump_list_connections pass.
+# The table lives in the agent's own process, and a capture of spoofed
+# sources makes a new pair of every packet. Ports never spend it: each side
+# of a pair counts at most _SIDE_PORTS of them (_count_port).
+# Measured (tracemalloc) about 1,000 bytes per pair with one port
+# a side and 1,530 with both stores full and both port spans kept (counts
+# past 256 add 28 bytes each), so the default holds at most about 170 MB;
+# the ranked copy of a cut table is written row by row. Past it every packet is
+# still counted and the result says how many were not tabulated; an on-disk
+# table (sqlite3) would rank them too, if such captures matter.
+_PAIR_TABLE_PAIRS = env_int("ATLAS_CONNECTION_TABLE_PAIRS", 100_000)
+# Ports one side of a pair keeps counts for: a Misra-Gries summary, so a
+# port carrying more than 1/(_SIDE_PORTS + 1) of that side's packets is
+# always among them however many others it churns through (ephemeral
+# ports, a port scan). At 5 a side's counts stay in Python's smallest dict.
+_SIDE_PORTS = 5
+
+# A packet line of ``tcpdump -nn -q -tttt``: the date and time, whatever the
+# link layer prints (interface and direction on a Linux cooked capture; rate,
+# channel and signal on radiotap), then the IP header. The first header with
+# a valid port pair is the one counted: an IP-protocol tunnel (GRE, IP in IP)
+# prints its outer header without ports, so its inner flow counts; -q decodes
+# no UDP payload, so a UDP encapsulation (VXLAN) counts its outer flow. This
+# is tcpdump's printed grammar, the same for every capture.
+_PACKET_TIME = re.compile(rb"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)? ")
+_PORT_PAIR = re.compile(rb"\bIP(6?) (\S+)\.(\d+) > (\S+)\.(\d+): (\w+)(?:,? (?:length )?(\d+))?")
+_V4 = re.compile(rb"(?:\d{1,3}\.){3}\d{1,3}")
+_V6 = re.compile(rb"[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?:\d{1,3}(?:\.\d{1,3}){3})?")
+_PAIR_COLUMNS = ("proto | a | a ports | b | b ports | packets | payload bytes | first | last; "
+                 "a sent the pair's first packet in the capture, packets and payload bytes "
+                 "count both directions, ports are every port of a side, most packets first; "
+                 f"a side that used more than {_SIDE_PORTS} reads 'over {_SIDE_PORTS} ports, "
+                 "lowest-highest', after each port its count proves carried at least "
+                 f"1/{_SIDE_PORTS + 1} of the pair's packets; a port not named there "
+                 "carried less than twice that")
+
+
+def _output_lines(result: dict, whole: list) -> Iterator[bytes]:
+    """Every line a run printed, as bytes: the executor's full copy
+    (``stdout_file``) when ``stdout`` was cut at the output cap, else
+    ``stdout``. Appends to ``whole`` whether every printed line was read: a
+    copy that cannot be opened falls back to the cut stdout, one that fails
+    part way ends there, and both are False."""
+    if result.get("truncated"):
+        read = 0
+        try:
+            with open(str(result.get("stdout_file") or ""), "rb") as fh:
+                for line in fh:
+                    read += 1
+                    yield line
+            whole.append(True)
+            return
+        except OSError:
+            whole.append(False)
+            if read:
+                return
+    else:
+        whole.append(True)
+    yield from str(result.get("stdout") or "").encode("utf-8", "replace").splitlines()
+
+
+def _tabulate_pairs(lines, bound: int) -> tuple[dict, int, int, int]:
+    """(pairs, packets, other, untabulated) over tcpdump -q -tttt lines.
+    A pair is (proto, lower address, higher address) -> [a, packets, payload
+    bytes, first, last, a's ports, b's ports, a's port span, b's], a being
+    the sender of its first packet; a span is None while its side's
+    counters hold every port it used (_count_port). Only a line that begins with the
+    time is a packet; one without a port pair (ICMP, ARP, a fragment) is
+    other. Past ``bound`` pairs a packet of a new pair is counted as
+    untabulated; a listed pair counts every one of its packets."""
+    pairs: dict = {}
+    packets = other = untabulated = 0
+    for line in lines:
+        t = _PACKET_TIME.match(line)
+        if t is None:
+            continue
+        packets += 1
+        pos = t.end()
+        while (m := _PORT_PAIR.search(line, pos)) is not None:
+            valid = _V6.fullmatch if m.group(1) else _V4.fullmatch
+            if valid(m.group(2)) and valid(m.group(4)):
+                break
+            pos = m.start() + 1
+        if m is None:
+            other += 1
+            continue
+        _v6, src, sport, dst, dport, proto, size = m.groups()
+        key = (proto.lower(), min(src, dst), max(src, dst))
+        row = pairs.get(key)
+        if row is None:
+            if len(pairs) >= bound:
+                untabulated += 1
+                continue
+            row = pairs[key] = [src, 0, 0, t.group(1), t.group(1), {}, {}, None, None]
+        ap, bp = (sport, dport) if src == row[0] else (dport, sport)
+        row[1] += 1
+        row[2] += int(size or 0)
+        row[3], row[4] = min(row[3], t.group(1)), max(row[4], t.group(1))
+        _count_port(row, 5, ap)
+        _count_port(row, 6, bp)
+    return pairs, packets, other, untabulated
+
+
+def _count_port(row: list, side: int, port: bytes) -> None:
+    """One packet on ``port`` for the side at ``row[side]``: a Misra-Gries
+    step over _SIDE_PORTS counters. A new port finding them all taken takes
+    one from each (a counter at zero is dropped). From that first overflow
+    on the side keeps the span of every port it used (``row[side + 2]``,
+    lowest and highest): no port was dropped before it, so the span starts
+    from the counters and widens with each port that is not counted."""
+    counts = row[side]
+    if port in counts:
+        counts[port] += 1
+        return
+    n = int(port)
+    span = row[side + 2]
+    if span is not None:
+        span[0], span[1] = min(span[0], n), max(span[1], n)
+    if len(counts) < _SIDE_PORTS:
+        counts[port] = 1
+        return
+    if span is None:
+        held = [n, *map(int, counts)]
+        row[side + 2] = [min(held), max(held)]
+    for p in list(counts):
+        if counts[p] == 1:
+            del counts[p]
+        else:
+            counts[p] -= 1
+
+
+def _side_ports(counts: dict, span: list | None, packets: int) -> str:
+    """A side's ports, most counted first: all of them while the counters
+    hold every one. Past that a count is never above the port's true one
+    and never below it by more than packets/(_SIDE_PORTS + 1) (each
+    decrement step drops _SIDE_PORTS + 1 packets' counts), so a port is
+    named when its count is at least that share: a named port carried at
+    least 1/(_SIDE_PORTS + 1) of the pair's packets, one that carried twice
+    that or more is always named, one between may be missed. Then the span
+    of every port the side used."""
+    order = sorted(counts, key=counts.get, reverse=True)
+    if span is None:
+        return " ".join(p.decode() for p in order)
+    heavy = " ".join(p.decode() for p in order if counts[p] * (_SIDE_PORTS + 1) >= packets)
+    used = f"over {_SIDE_PORTS} ports, {span[0]}-{span[1]}"
+    return f"{heavy}; {used}" if heavy else used
+
+
+def _pair_row(key: tuple, row: list) -> str:
+    proto, low, high = key
+    b = high if row[0] == low else low
+    return " | ".join([proto.decode(), row[0].decode(), _side_ports(row[5], row[7], row[1]), b.decode(),
+                       _side_ports(row[6], row[8], row[1]), str(row[1]), str(row[2]), row[3].decode(),
+                       row[4].decode()])
+
+
+def _write_pairs(spill: str, ranked: list) -> str:
+    """The whole ranked table of a listing cut to one result, its columns
+    line first, written beside the run's full copy (else in the run's spill
+    folder, analysis/tool-output); its path, "" when it cannot be written."""
+    try:
+        if spill:
+            path = os.path.splitext(spill)[0] + "_pairs.txt"
+        else:
+            from core.executor import _spill_target_dir
+            from core.paths import spill_file_path
+            where = _spill_target_dir()
+            if not where:
+                return ""
+            path = spill_file_path(where, "tcpdump_pairs")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(_PAIR_COLUMNS + "\n")
+            fh.writelines(_pair_row(k, v) + "\n" for k, v in ranked)
+        return path
+    except OSError:
+        return ""
+
+
+def _result_chars() -> int:
+    """Characters of one rendered result the toolbox shows this session
+    (agent.toolbox.tool_output_limit; its default when that cannot be read),
+    less room for the notes the toolbox adds to it."""
+    try:
+        from agent.toolbox import tool_output_limit
+        limit = int(tool_output_limit())
+    except Exception:  # noqa: BLE001 - the tools also run without the agent
+        limit = 12000
+    return limit - max(400, limit // 8)
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def tcpdump_list_connections(pcap_file: str) -> dict:
     """Extract unique source/destination IP pairs and ports from a PCAP."""
-    cmd = _tcpdump_read(pcap_file, "-nn", "-q", "tcp or udp")
-    return run(cmd, needs_sudo=True, timeout=120)
+    # One pass over every packet tcpdump printed, from the executor's full
+    # copy, not the head the output cap leaves. No BPF filter: "tcp or udp"
+    # does not match a VLAN-tagged frame. -tttt prints the date, so each
+    # row's first and last are a substring of the printed lines: a quoted
+    # minute is found in the cited call within the part of its stdout_file
+    # the citation readers read (core.indicators.SPILL_READ_CHARS).
+    import json
+    result = run(_tcpdump_read(pcap_file, "-nn", "-q", "-tttt"), needs_sudo=True,
+                 timeout=scale_timeout(120, pcap_file))
+    whole: list = []
+    bound = _PAIR_TABLE_PAIRS
+    pairs, packets, other, untabulated = _tabulate_pairs(_output_lines(result, whole), bound)
+    ok = bool(result.get("success"))
+    if not ok and not packets:
+        return result
+    spill = str(result.get("stdout_file") or "")
+    out = {k: v for k, v in result.items() if k not in ("stdout", "truncated")}
+    complete = ok and whole[0] and not untabulated
+    out.update(pcap=pcap_file, complete=complete, packets=packets, other_packets=other)
+    if complete:
+        # Read by the gates (core.middleware result_meta): the rows were
+        # counted over the whole saved output, so the stdout cut is no cut
+        # of this result; returned_rows of matched_rows still is.
+        out["whole_output"] = True
+    if untabulated:
+        out["untabulated_packets"] = untabulated
+    out["matched_rows"] = len(pairs)
+    head = []
+    if not ok:
+        err = str(result.get("stderr") or "").strip().splitlines()
+        why = ("it timed out" if result.get("timed_out") else
+               f"it exited {result.get('exit_code')}" + (f": {err[-1][:160]}" if err else ""))
+        head.append(f"tcpdump stopped before the end of the capture ({why}): the counts and "
+                    "rows cover only the packets it printed before it stopped.")
+    elif not whole[0]:
+        head.append("The output was cut and its full copy could not be read: the counts and "
+                    "rows cover only the first part tcpdump printed.")
+    if untabulated:
+        head.append(f"{untabulated} packets were counted but not tabulated: the table holds "
+                    f"{bound} pairs, and those packets belong to pairs first seen after it "
+                    "filled, which are not listed.")
+    tail = []
+    if spill and whole[0]:
+        tail.append(f"Every line tcpdump printed is in {spill}; strings.strings_grep on that file with "
+                    "a pair's address gives its packets as a citable result.")
+    budget = _result_chars()
+    ranked = sorted(pairs.items(), key=lambda kv: (-kv[1][1], kv[1][3]))
+    rows = [_pair_row(k, v) for k, v in ranked[:budget // 40 + 1]]
+
+    def size(n: int) -> int:
+        cut = []
+        # An incomplete listing's table holds the pairs counted, not every
+        # pair of the capture: its file is not where an absent pair is ruled out.
+        counted = "" if complete else " counted"
+        if n < len(pairs):
+            cut.append(f"{n} of {len(pairs)} pairs{counted} listed, most packets first; packets and "
+                       "other_packets count every packet read.")
+        if n < len(pairs) and out.get("pairs_file"):
+            # The file's first line is the columns line, so row n + 1 is line n + 2.
+            cut.append(f"{'The' if counted else 'All'} {len(pairs)} pairs{counted} are in "
+                       f"{out['pairs_file']}, one per line in this order after its columns line: "
+                       f"strings.read_text on it with start_line={n + 2} and max_lines={max(n, 1)} "
+                       f"gives the next ones, and its grep= finds a{counted} pair by address or port.")
+            if untabulated:
+                cut.append("A pair first seen after the table filled is in no line of it" +
+                           (f", only in {spill} through strings.strings_grep." if spill and whole[0]
+                            else "."))
+        out["returned_rows"] = n
+        out["note"] = " ".join(head + cut + tail)
+        out["columns"] = _PAIR_COLUMNS
+        out["rows"] = rows[:n]
+        return len(json.dumps(out, indent=2, default=str, ensure_ascii=False))
+
+    def fit() -> int:
+        # Rows fit the session's view of one result whole: the toolbox cuts a
+        # longer one in the middle, where the rows would be lost unseen.
+        low, high = 0, len(rows)
+        while low < high:
+            mid = (low + high + 1) // 2
+            low, high = (mid, high) if size(mid) <= budget else (low, mid - 1)
+        return low
+
+    low = fit()
+    if low < len(pairs) and (listing := _write_pairs(spill, ranked)):
+        # The rows past the fit stay reachable: the whole table, read by page.
+        out["pairs_file"] = listing
+        low = fit()
+    size(low)
+    if not out["note"]:
+        del out["note"]
+    return out
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def ngrep_search(
     pcap_file: str,
@@ -188,10 +502,11 @@ def ngrep_search(
     cmd.append(pattern)
     if protocol:
         cmd.append(protocol)
-    return run(cmd, needs_sudo=True, timeout=120)
+    return run(cmd, needs_sudo=True, timeout=scale_timeout(120, pcap_file))
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def tcpdump_extract_ips(pcap_file: str) -> dict:
     """
@@ -200,7 +515,8 @@ def tcpdump_extract_ips(pcap_file: str) -> dict:
     """
     import re
     from collections import Counter
-    result = run(_tcpdump_read(pcap_file, "-nn", "-q"), needs_sudo=True, timeout=120)
+    result = run(_tcpdump_read(pcap_file, "-nn", "-q"), needs_sudo=True,
+                 timeout=scale_timeout(120, pcap_file))
     if not result["success"]:
         return {
             "success": False,
@@ -214,15 +530,10 @@ def tcpdump_extract_ips(pcap_file: str) -> dict:
     # list then says "8 addresses" about a capture holding a C2.
     ip_re = re.compile(rb"\b(?:\d{1,3}\.){3}\d{1,3}\b")
     counts: Counter = Counter()
-    spill = result.get("stdout_file") or ""
-    complete = True
-    if spill and os.path.isfile(spill):
-        with open(spill, "rb") as f:
-            for line in f:
-                counts.update(ip_re.findall(line))
-    else:
-        counts.update(ip_re.findall((result.get("stdout") or "").encode("utf-8", "replace")))
-        complete = not result.get("truncated")
+    whole: list = []
+    for line in _output_lines(result, whole):
+        counts.update(ip_re.findall(line))
+    complete = whole[0]
     ips = sorted(k.decode() for k in counts)
     out = {
         "success": True,
@@ -243,6 +554,7 @@ def tcpdump_extract_ips(pcap_file: str) -> dict:
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def tcpdump_write_filtered(
     pcap_file: str,
@@ -262,11 +574,12 @@ def tcpdump_write_filtered(
            + filter_expr.split())
     # The executor makes output_dir exist: hand it the directory, not the
     # file, or the file's own name becomes a directory tcpdump cannot write.
-    return run(cmd, needs_sudo=True, timeout=300,
+    return run(cmd, needs_sudo=True, timeout=scale_timeout(300, pcap_file),
                output_dir=os.path.dirname(os.path.abspath(output_pcap)))
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def http_session_inventory(
     pcap_file: str,
@@ -300,7 +613,7 @@ def http_session_inventory(
     raw = _run_tcpdump_ascii(
         _tcpdump_read(pcap_file, "-nn", "-A") + [
          "tcp port 80 or tcp port 8080 or tcp port 8000 or tcp port 8443"],
-        timeout=180,
+        timeout=scale_timeout(180, pcap_file),
     )
     if not raw.get("success"):
         return {
@@ -510,6 +823,7 @@ def _match_roster(value: str, roster: dict[str, list[str]]) -> list[str]:
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def pcap_identity_timeline(
     pcap_file: str,
@@ -539,7 +853,7 @@ def pcap_identity_timeline(
             pcap_file, "-nn", "-tttt", "-A",
             "tcp port 80 or tcp port 8080 or tcp port 8000 or tcp port 8443 or tcp port 5050",
         ),
-        timeout=180,
+        timeout=scale_timeout(180, pcap_file),
     )
     if not raw.get("success"):
         return {
@@ -702,6 +1016,7 @@ def pcap_identity_timeline(
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def zeek_analyze(pcap_file: str, output_dir: str) -> dict:
     """
@@ -720,7 +1035,7 @@ def zeek_analyze(pcap_file: str, output_dir: str) -> dict:
     # must therefore be absolute, or a case-relative name no longer resolves.
     capture = os.path.abspath(os.path.expanduser(pcap_file))
     result = run([program, "-C", "-r", capture, "local"],
-                 timeout=600, cwd=output_dir)
+                 timeout=scale_timeout(600, capture), cwd=output_dir)
     if result.get("success"):
         logs = sorted(f for f in os.listdir(output_dir) if f.endswith(".log"))
         result["logs"] = logs
@@ -730,6 +1045,7 @@ def zeek_analyze(pcap_file: str, output_dir: str) -> dict:
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def suricata_analyze(
     pcap_file: str,
@@ -750,7 +1066,7 @@ def suricata_analyze(
     cmd = ["suricata", "-r", pcap_file, "-l", output_dir]
     if rules_file:
         cmd += ["-S", rules_file]
-    result = run(cmd, timeout=600)
+    result = run(cmd, timeout=scale_timeout(600, pcap_file))
     eve = os.path.join(output_dir, "eve.json")
     if result.get("success") and os.path.exists(eve):
         import json as _json
@@ -781,7 +1097,9 @@ def _tshark(args: list[str], timeout: int = 180) -> dict:
     import shutil as _sh
     if not _sh.which("tshark"):
         return {"success": False, "error": "'tshark' not found on PATH"}
-    return run(["tshark"] + args, needs_sudo=True, timeout=timeout)
+    # Every caller reads one capture, the argument after -r.
+    pcap = args[args.index("-r") + 1] if "-r" in args else None
+    return run(["tshark"] + args, needs_sudo=True, timeout=scale_timeout(timeout, pcap))
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
@@ -821,6 +1139,7 @@ def tshark_ja3(pcap_file: str) -> dict:
 
 
 @mcp.tool(meta={"input_names": ["*.pcap", "*.pcapng", "*.cap"]})
+@_opens_with_libpcap
 @output_safe
 def tcpxtract_streams(
     pcap_file: str,
@@ -838,7 +1157,7 @@ def tcpxtract_streams(
     import os
     os.makedirs(output_dir, exist_ok=True)
     cmd = ["tcpxtract", "-f", pcap_file, "-o", output_dir]
-    return run(cmd, needs_sudo=True, timeout=300, output_dir=output_dir)
+    return run(cmd, needs_sudo=True, timeout=scale_timeout(300, pcap_file), output_dir=output_dir)
 
 
 # tshark's own vocabulary for --export-objects: the dissectors that hand a
@@ -905,7 +1224,7 @@ def tshark_export_objects(
     # and a dissector over an attacker-supplied capture runs unprivileged.
     # run() checks and creates output_dir itself.
     result = run(["tshark", "-r", pcap_file, "-q", "--export-objects", f"{protocol},{output_dir}"],
-                 timeout=600, output_dir=output_dir)
+                 timeout=scale_timeout(600, pcap_file), output_dir=output_dir)
     if result.get("success"):
         total, listed, shortened = _exported_objects(output_dir)
         result["output_dir"] = output_dir

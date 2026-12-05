@@ -1,5 +1,5 @@
-"""Mapper package — readers + deterministic forensic normalization."""
+"""Mapper package — readers + forensic normalization."""
 
-from plugins.timeline_builder.mapper.dispatch import process_tool_result, should_finalize
+from plugins.timeline_builder.mapper.dispatch import should_finalize
 
-__all__ = ["process_tool_result", "should_finalize"]
+__all__ = ["should_finalize"]

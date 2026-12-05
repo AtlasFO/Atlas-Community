@@ -81,6 +81,17 @@ def _name_shaped(token: str, desc: str) -> bool:
     not a path segment, a ``First Last`` pair of non-stop words, or a
     possessive. A lone capitalised word in subject position is grammar, not
     an accusation.
+
+    Limits of reading names from their shape alone (no name list):
+    two adjacent capitalised non-stop words read as a name ("Service Control
+    Manager installed" names Control and Manager); a surname of two letters
+    or one outside ASCII is never paired; a thing's quoted name straight
+    after "by" (a task, a tool, a product) is accused as the bare one is,
+    unless an appositive names the thing ('by "Nightly Sync", the scheduled
+    task'); a passive sentence whose object is a person-named folder
+    accuses; a thing titled with a person's name ('the file "Jane Doe CV"',
+    a quoted path's file name) hides that person for the whole finding, as
+    a file stem does.
     """
     t = re.escape(token)
     if re.search(rf"(?:\b|-){t}\.[A-Za-z]|[A-Za-z]\.{t}\b", desc):
@@ -90,9 +101,11 @@ def _name_shaped(token: str, desc: str) -> bool:
     # ("Users\jane.doe\Google Drive") is a folder, not a person.
     if re.search(rf"(?<![\w\\/])[A-Z][A-Z0-9-]{{1,15}}\\{t}\b(?![\\/])", desc):
         return True
-    for m in re.finditer(rf"\b([A-Z][a-z]{{2,20}})\s+{t}\b|\b{t}\s+([A-Z][a-z]{{2,20}})\b", desc):
-        other = m.group(1) or m.group(2)
-        if other and other not in _NAME_STOPS:
+    # Each neighbour is searched apart: one alternation would consume the
+    # token with a stop-word neighbour ("Then Jane") and never read the pair
+    # on its other side ("Jane Doe").
+    for side in (rf"\b([A-Z][a-z]{{2,20}})\s+{t}\b", rf"\b{t}\s+([A-Z][a-z]{{2,20}})\b"):
+        if any(m.group(1) not in _NAME_STOPS for m in re.finditer(side, desc)):
             return True
     return bool(re.search(rf"\b{t}'s\b", desc))
 
@@ -102,7 +115,11 @@ def _name_shaped(token: str, desc: str) -> bool:
 # made the word after "subject" a person whatever it was ("the subject
 # placed", "subject activity").
 _SUBJECT_RE = re.compile(r"(?i:\bsubject(?:\s+is)?\s*:?\s+)([A-Z][a-z]{2,20})\b")
-_BY_ACTOR_RE = re.compile(r"\bby\s+([A-Z][a-z]{2,20})\b")
+# "by <Name>", the name bare or opening a quotation ('by "Jane Doe"'): a
+# quotation after "by" is the actor as the bare name is, unless a thing-noun
+# appositive labels it (_match._APPOSITIVE_RE: 'by "Nightly Sync", the
+# scheduled task'); a thing-noun before "by" never reaches past the cue.
+_BY_ACTOR_RE = re.compile(r"\bby\s+[\"'\u201c\u2018]?([A-Z][a-z]{2,20})\b")
 
 # A maximal run of capitalised words, read whole: a name pair inside a longer
 # run ("... Control Manager") is the run's tail, not a person.

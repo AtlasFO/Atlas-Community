@@ -15,7 +15,7 @@
   /* Text */
   --fg-0: #e8ecf2;      /* primary */
   --fg-1: #9aa5b8;      /* secondary */
-  --fg-2: #8893a6;      /* tertiary / hints — 4.5:1 vs bg-3, the lightest surface it appears on */
+  --fg-2: #8893a6;      /* tertiary / hints — 4.5:1 vs bg-3, the lightest surface it sits on; under 4.5:1 on bg-hl, so text on a bg-hl fill is --fg-1 or lighter */
 
   /* Structure */
   --border: #27303f;
@@ -41,24 +41,28 @@
   --scrim: rgba(4,7,13,.55);
   --ease: cubic-bezier(.2,.7,.3,1);
 
-  /* Semantic status colours — defined ONCE for the whole application. */
-  --accent: #5b9dff;    /* interactive / open questions */
-  --ok: #37c98e;        /* answered / success / live */
+  /* Semantic status colours — defined ONCE for the whole application.
+     Every colour of this palette that is used as text reaches 4.5:1
+     against bg-0 to bg-3, under the tinted pill or button it sits on over
+     each of them, and on the solid fill it sits on, the hover fill bg-hl
+     included (tests/dashboard/test_theme_contrast.py). */
+  --accent: #6da8ff;    /* interactive / open questions */
+  --ok: #3dcb91;        /* answered / success / live */
   --on-fill: #0c0f14;   /* text on a solid status or accent fill */
   --warn: #f0b34e;      /* blocked / attention */
-  --bad: #f26d6d;       /* conflicts / errors */
+  --bad: #f48383;       /* conflicts / errors */
   /* Status tints for a background and a border, the pills' own values: a
      warning or danger surface that is not a pill uses these. */
   --bad-soft: rgba(242,109,109,.14);  --bad-line: rgba(242,109,109,.3);
   --warn-soft: rgba(240,179,78,.14);  --warn-line: rgba(240,179,78,.3);
-  --partial: #b48cff;   /* partially answered / hypotheses */
-  --neutral: #8a93a6;   /* observations / secondary chrome */
+  --partial: #b994ff;   /* partially answered / hypotheses */
+  --neutral: #a0a7b6;   /* observations / secondary chrome */
 
   /* Confidence scale */
-  --conf-confirmed: #f26d6d;
+  --conf-confirmed: #f48383;
   --conf-likely: #f0a04e;
   --conf-suspected: #f0d24e;
-  --conf-unconfirmed: #8a93a6;
+  --conf-unconfirmed: #a0a7b6;
 
   /* Type scale: 20 (page title) / 14 (body) / 12.5 (secondary) / 11 (label) */
   --fs-title: 20px;
@@ -93,10 +97,11 @@
 
   /* Every colour in this block that is used as text reaches 4.5:1 against
      bg-0 to bg-3 and the hover surface bg-hl, also under the tinted pill or
-     button it sits on (tests/dashboard/test_light_theme_contrast.py). */
+     button it sits on over each of them and on the solid fill it sits on
+     (tests/dashboard/test_theme_contrast.py). */
   --accent: #1d59c4;
   --ok: #156a49;
-  --warn: #865713;
+  --warn: #825412;
   --bad: #b02525;
   --bad-soft: rgba(217,76,76,.12);   --bad-line: rgba(217,76,76,.3);
   --warn-soft: rgba(185,121,26,.12); --warn-line: rgba(185,121,26,.3);
@@ -861,6 +866,9 @@ a.band-cell:hover { background: var(--bg-3); text-decoration: none; }
 .chip.on { color: var(--fg-0); border-color: rgba(91,157,255,.45); background: rgba(91,157,255,.12); }
 .chip.zero { opacity: .5; }
 .chip .n { color: var(--fg-2); font-variant-numeric: tabular-nums; }
+/* bg-hl is darker than the dark theme's --fg-2 allows; a lit or checked
+   chip keeps its accent count (its rule comes later or weighs more). */
+.chip:hover .n { color: var(--fg-1); }
 .chip.on .n { color: var(--accent); }
 .chip .cdot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; }
 select.chip { padding-right: 10px; }

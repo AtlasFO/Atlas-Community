@@ -209,15 +209,125 @@ class TestPivots:
         assert "recorded but" not in detail
 
 
+class TestEstateCount:
+    """The default: the ledger is counted, nothing is owed, and no prompt of the
+    run or of chat promises a nudge or an obligation."""
+
+    @pytest.fixture(autouse=True)
+    def _default(self, monkeypatch):
+        monkeypatch.delenv("ATLAS_ESTATE_COUNT", raising=False)
+
+    def test_a_brief_indicator_is_a_lead_not_an_obligation(self, tmp_path):
+        from core.investigation_obligations import _ioc_pivot_obligations
+        case = _case(tmp_path)
+        entry = ip.refresh_pivots(case)["pivots"]["ip:203.0.113.7"]
+        assert entry["origin"] == ck.ORIGIN and entry["targets"] == {}
+        assert ip.open_pivots(case) == [] and _ioc_pivot_obligations(case) == []
+        note = ck.prompt_note(case)
+        assert "context, not owed searches" in note and "search obligation" not in note
+
+    def test_no_block_of_the_run_or_chat_prompt_promises_a_nudge_by_default(self, tmp_path, monkeypatch):
+        # The class guard: a switch-dependent sentence in any block of the
+        # system prompt, with the brief and the threat context both present.
+        from agent.prompts import build_system_prompt
+        from core import threat_context as tc
+        case = _case(tmp_path)
+        tc.add_rows(case, [{"value": "198.51.100.23", "type": "ip", "malicious": True}],
+                    source="feed", kind="manual")
+        for chat in (False, True):
+            sp = build_system_prompt(case, chat=chat)
+            assert "# PRIOR KNOWLEDGE" in sp and "# THREAT CONTEXT" in sp
+            assert "[ioc pivot]" not in sp and "search obligation" not in sp
+        monkeypatch.setenv("ATLAS_ESTATE_COUNT", "0")
+        sp = build_system_prompt(case)
+        assert "seeded as search obligations against the sources that can hold them" in sp
+        assert "; 1 seeded as search obligations in the [ioc pivot] nudge.\n" in sp
+
+
 class TestReport:
-    def test_each_statement_names_the_findings_that_name_what_it_names(self, tmp_path):
+    CLAIM = "Uploads from CORP-WS01 to 203.0.113.7 on 2031-01-02."
+    FINDINGS = ({"id": "C0001", "finding_id": "F-001"}, {"id": "C0002", "finding_id": "F-002"})
+
+    @staticmethod
+    def _rows(lines):
+        return {line.split("`")[1]: line for line in lines if line.startswith("- `")}
+
+    def test_a_statement_has_a_tail_only_where_a_finding_links_to_it(self, tmp_path):
         from core.analyst_context import report_lines
-        case = _case(tmp_path, claims=("Uploads from CORP-WS01 to 203.0.113.7 on 2031-01-02.",))
-        findings = [{"id": "C0001", "finding_id": "F-001"}]
-        lines = report_lines(case, findings, "en")
-        by_id = {line.split("`")[1]: line for line in lines if line.startswith("- `")}
-        assert by_id["ac-0003"].endswith("named in F-001")
-        assert by_id["ac-0002"].endswith("named in no finding")
-        assert by_id["ac-0001"].endswith("names no address, account or host")
-        assert any(line.endswith("genannt in F-001")
-                   for line in report_lines(case, findings, "de"))
+        case = _case(tmp_path, claims=(self.CLAIM,))
+        lines = report_lines(case, self.FINDINGS, "en")
+        rows = self._rows(lines)
+        assert rows["ac-0003"].endswith(" — named in F-001")
+        # No link: the statement keeps its text under one lead, with no tail.
+        lead = lines.index("No finding in this report cites or names:")
+        assert lines.index(rows["ac-0003"]) < lead < lines.index(rows["ac-0001"])
+        assert rows["ac-0001"] == "- `ac-0001`: We suspect data theft that began around 2031-01-02."
+        assert rows["ac-0002"].endswith("administers it.")
+        assert not any("named in no finding" in line or "names no address" in line for line in lines)
+        de = report_lines(case, self.FINDINGS, "de")
+        assert any(line.endswith("genannt in F-001") for line in de)
+        assert "Kein Befund dieses Berichts zitiert oder nennt:" in de
+        # With no link at all the lead promises no join.
+        bare = report_lines(case, [], "en")
+        assert bare[0].endswith("not evidence.") and len(self._rows(bare)) == 3
+
+    def test_a_finding_or_a_disposition_that_cites_the_id_is_named(self, tmp_path, monkeypatch):
+        from core.analyst_context import citing, report_lines
+        case = _case(tmp_path, claims=(
+            self.CLAIM + " This is the theft the analyst suspected (AC-0001); the proxy line is ac-0003.",
+            "A second archive was staged on CORP-FS01 (see ac-00012 and xac-0002)."))
+        graph = case / ".atlas" / "claim_graph.json"
+        data = json.loads(graph.read_text(encoding="utf-8"))
+        data["nodes"]["C0002"]["reasoning"] = "Staged by the account of ac-0002."
+        graph.write_text(json.dumps(data), encoding="utf-8")
+        monkeypatch.setattr("core.execution_log.trace_entries", lambda case_dir: [
+            {"type": "investigation_narration", "kind": "disposition", "call_id": 9,
+             "content": "ac-0002: the jump host's own sessions, no indicator"},
+            {"type": "investigation_narration", "kind": "progress", "call_id": 10, "content": "ac-0001 next"}])
+        rows = self._rows(report_lines(case, self.FINDINGS, "en"))
+        assert rows["ac-0001"].endswith(" — cited in F-001")                       # any case, in the statement
+        assert rows["ac-0003"].endswith(" — cited in F-001")                       # cited and named: said once
+        assert rows["ac-0002"].endswith(" — cited in F-002; cited in disposition call 9")   # reasoning; a longer id is no cite
+        assert citing("ac-0001", {"a": "see ac-00012", "b": "xac-0001", "c": "(AC-0001)", "d": "ac-0001-b"}) == ["c"]
+        # A finding the report does not show is not named.
+        only = self._rows(report_lines(case, self.FINDINGS[:1], "de"))
+        assert only["ac-0002"].endswith(" — zitiert in Disposition, Aufruf 9")
+        # A disposition a later claim.supersede withdrew is cited no more.
+        monkeypatch.setattr("core.execution_log.trace_entries", lambda case_dir: [
+            {"type": "investigation_narration", "kind": "disposition", "call_id": 9,
+             "content": "ac-0002: the jump host's own sessions, no indicator"},
+            {"type": "tool_call", "call_id": 11, "success": True, "cmd": "<py>:claim_supersede",
+             "stdout_excerpt": json.dumps({"success": True, "withdrawn_disposition": 9,
+                                           "reason": "call 10 shows a foreign session"})}])
+        assert self._rows(report_lines(case, self.FINDINGS, "en"))["ac-0002"].endswith(" — cited in F-002")
+
+    def test_a_host_report_counts_the_statements_without_a_link_in_one_line(self, tmp_path):
+        from core.analyst_context import report_lines
+        case = _case(tmp_path, claims=(self.CLAIM,))
+        lines = report_lines(case, self.FINDINGS, "en", scope="host")
+        assert list(self._rows(lines)) == ["ac-0003"]
+        assert lines[-1] == ("2 further statement(s) no finding in this report cites or names (`ac-0001`, `ac-0002`): "
+                             "their text is in the case report.")
+        assert report_lines(case, self.FINDINGS, "de", scope="host")[-1].endswith("ihr Text steht im Fallbericht.")
+
+    @pytest.mark.parametrize("language", ["en", "de"])
+    def test_the_assembled_scope_section_says_each_thing_once(self, tmp_path, language):
+        from core import report_projection as rp
+        from core.case_config import set_report_language
+        from core.report_assemble import _narrative_section, assemble_client_report
+        case = _case(tmp_path, claims=(self.CLAIM,))
+        set_report_language(case, language)
+        rp.bind_claims_to_sections(case)
+        rp.mark_stale_sections(case, force_all=True)
+        rp.regenerate_sections(case, generator=rp.deterministic_section_generator, only_stale=True)
+        assert "Investigation SoT" in _narrative_section(case, "scope_evidence")   # code's own stub is stored
+        estate = assemble_client_report(case, compose=False)
+        host = assemble_client_report(case, report_scope="host", report_host="CORP-WS01", compose=False)
+        for md in (estate, host):
+            assert "Investigation SoT" not in md and "- Scope: estate" not in md and "- Host scope:" not in md
+            assert md.count(rp.GENERATOR_VERSION) == 1 and "Timezone" not in md
+            assert md.lower().count("source of truth") + md.lower().count("quelle der wahrheit") == 1
+            assert md.count("**Investigation scope:**") == 1
+            assert md.count("**Zeitzone:**" if language == "de" else "**Time zone:**") == 1
+        assert estate.count("estate / case-level") == 1 and "estate / case-level" not in host
+        assert "`ac-0001`: We suspect data theft" in estate and "`ac-0001`: We suspect" not in host

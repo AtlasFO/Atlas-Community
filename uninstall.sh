@@ -118,7 +118,7 @@ MANIFEST_SUDOERS="${MANIFEST_LINES[$i]:-}"
 
 step "Planning removal"
 
-PLAN_DIRS=() PLAN_FILES=() PLAN_SYMLINKS=() PLAN_RADARE2=()
+PLAN_DIRS=() PLAN_FILES=() PLAN_SYMLINKS=() PLAN_RADARE2=() PLAN_KEPT=()
 
 [ -n "$MANIFEST_VENV" ] && [ -d "$MANIFEST_VENV" ] && PLAN_DIRS+=("$MANIFEST_VENV")
 if [ -L "$HOME/.venv" ] && [ "$(readlink -f "$HOME/.venv" 2>/dev/null)" = "$(readlink -f "$MANIFEST_VENV" 2>/dev/null)" ]; then
@@ -132,8 +132,17 @@ for entry in "${MANIFEST_PATHS[@]:-}"; do
     [ -e "$path" ] || [ -L "$path" ] || continue
     case "$kind" in
         dir) PLAN_DIRS+=("$path") ;;
-        file) PLAN_FILES+=("$path") ;;
-        symlink) PLAN_SYMLINKS+=("$path") ;;
+        # A file a package owns is that package's, whatever an earlier install
+        # recorded: removing it would break the package, and
+        # --purge-system-packages removes it with the package.
+        file|symlink)
+            if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -S "$path" >/dev/null 2>&1; then
+                PLAN_KEPT+=("$path")
+            elif [ "$kind" = file ]; then
+                PLAN_FILES+=("$path")
+            else
+                PLAN_SYMLINKS+=("$path")
+            fi ;;
         # radare2's installed binaries are symlinks back into this directory
         # (not copies) — a plain rm -rf leaves dangling symlinks in
         # /usr/local/bin. `make purge` (radare2's own target) removes those
@@ -152,6 +161,7 @@ for d in "${PLAN_DIRS[@]:-}"; do [ -n "$d" ] && echo "    dir:     $d"; done
 for f in "${PLAN_FILES[@]:-}"; do [ -n "$f" ] && echo "    file:    $f"; done
 for s in "${PLAN_SYMLINKS[@]:-}"; do [ -n "$s" ] && echo "    symlink: $s"; done
 for r in "${PLAN_RADARE2[@]:-}"; do [ -n "$r" ] && echo "    radare2 (make purge): $r"; done
+for k in "${PLAN_KEPT[@]:-}"; do [ -n "$k" ] && echo "    not removed, a package owns it: $k"; done
 if [ "${#MANIFEST_PKGS[@]}" -gt 0 ] && [ -n "${MANIFEST_PKGS[0]:-}" ]; then
     if [ "$PURGE_SYSTEM_PACKAGES" = 1 ]; then
         echo "    apt packages (--purge-system-packages given): ${MANIFEST_PKGS[*]}"

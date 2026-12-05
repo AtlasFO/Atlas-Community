@@ -86,6 +86,20 @@ def test_structural_damage_wins_over_the_password_guess():
     assert diagnose_extraction("all fine") == ("", "")
 
 
+def test_a_headers_error_beside_the_encrypted_archive_line_is_the_wrong_key():
+    """Uncompressed encrypted headers under a wrong key fail their checksum
+    ("Headers Error"); a fault 7-Zip sees without the key still wins."""
+    for refusal in ("Cannot open encrypted archive. Wrong password?",
+                    "Can not open encrypted archive. Wrong password?"):
+        wrong = f"ERROR: a.7z : {refusal}\n\nERRORS:\nHeaders Error\n"
+        assert diagnose_extraction(wrong)[0] == "wrong_password"
+        assert diagnose_extraction(wrong.replace("Headers Error", "Is not archive"))[0] == "misaligned_carve"
+        assert diagnose_extraction(wrong + "Unconfirmed start of archive\n")[0] == "misaligned_carve"
+        assert diagnose_extraction(wrong + "Unexpected end of archive\n")[0] == "truncated"
+    assert diagnose_extraction("Open ERROR: Cannot open the file as [7z] archive\n\nERRORS:\nHeaders Error\n")[0] \
+        == "misaligned_carve"
+
+
 def test_zip_with_a_damaged_member_header_is_diagnosed(tmp_path):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:

@@ -49,6 +49,9 @@ TEXT_FORMATS = ("log", "txt", "csv", "tsv", "json", "jsonl", "ndjson", "xml")
 # artifact", not popularity: an authentication log outranks a driver-install
 # log because more questions terminate in it. First match wins, so specific
 # channels are listed before the generic family fallbacks.
+# The name the platform gives a Defender quarantine entry: a GUID in braces
+# whose second and third groups are zero (a random GUID never has them so).
+_QUARANTINE_ENTRY = r"\{[0-9a-f]{8}-0000-0000-[0-9a-f]{4}-[0-9a-f]{12}\}"
 _VALUE_RULES: tuple[tuple[int, re.Pattern[str], str], ...] = (
     (98, re.compile(r"(?i)(^|[\\/])security\.evtx$"),
      "authentication, logon sessions, privilege use, object access"),
@@ -108,6 +111,11 @@ _VALUE_RULES: tuple[tuple[int, re.Pattern[str], str], ...] = (
     # History with no extension.
     (72, re.compile(r"(?i)(^|[\\/])(?:places\.sqlite|history|webcachev\d*\.dat|index\.dat)$"),
      "browser history — what was searched, visited and downloaded"),
+    # A Defender quarantine entry by its bare name: the Quarantine folder is
+    # ranked as its members (_FOLDER_FAMILIES), so a rule on the path would
+    # never score it.
+    (72, re.compile(r"(?i)(^|[\\/])" + _QUARANTINE_ENTRY + "$"),
+     "AV quarantine — detections, original paths and the removed files"),
     (70, re.compile(r"(?i)defender.*operational\.evtx$|windefend.*\.evtx$"),
      "AV detections and exclusions"),
     (70, re.compile(r"(?i)(^|[\\/])(?:stickynotes\.snt|plum\.sqlite)$"),
@@ -117,12 +125,13 @@ _VALUE_RULES: tuple[tuple[int, re.Pattern[str], str], ...] = (
      "disc-burn staging — files queued for an optical disc"),
     (68, re.compile(r"(?i)smb(?:server|client).*\.evtx$"),
      "share access — staging and collection"),
-    # Costly to export and search; under the threshold until a question
-    # names it (which lifts it to 100).
-    (68, re.compile(r"(?i)(^|[\\/])windows\.edb$"),
+    # Costly to export and search: under the threshold, known, not
+    # demanded of every investigation.
+    (68, re.compile(r"(?i)(^|[\\/])windows\.(?:edb|db)$"),
      "search index — file names and content the user indexed"),
-    # No parser here yet: known, not demanded of every investigation.
-    (66, re.compile(r"(?i)(^|[\\/])thumbcache_\d+\.db$"),
+    # Known, not demanded of every investigation. A bare name: the Explorer
+    # folder is ranked as its members (_FOLDER_FAMILIES).
+    (66, re.compile(r"(?i)(^|[\\/])thumbcache_\w+\.db$"),
      "thumbnail cache — images of files since deleted"),
     (66, re.compile(r"(?i)(^|[\\/])(?:cookies|login data|web data|cookies\.sqlite"
                     r"|formhistory\.sqlite|downloads\.sqlite)$"),
@@ -294,6 +303,7 @@ _VOLUME_ARTIFACT_PATHS: tuple[str, ...] = (
     "Windows/setupapi.log",
     "ProgramData/Microsoft/Search/Data/Applications/Windows/Windows.edb",
     "Documents and Settings/All Users/Application Data/Microsoft/Search/Data/Applications/Windows/Windows.edb",
+    "ProgramData/Microsoft/Search/Data/Applications/Windows/Windows.db",
     "Users/*/NTUSER.DAT",
     "Users/*/AppData/Local/Microsoft/Windows/UsrClass.dat",
     "Documents and Settings/*/NTUSER.DAT",
@@ -306,6 +316,7 @@ _VOLUME_ARTIFACT_PATHS: tuple[str, ...] = (
     "Documents and Settings/*/Recent/",
     "Users/*/AppData/Local/Microsoft/Windows/Burn/Burn/",
     "Documents and Settings/*/Local Settings/Application Data/Microsoft/CD Burning/",
+    "Users/*/AppData/Local/Microsoft/Windows/Explorer/",
     "Users/*/AppData/Roaming/Microsoft/Sticky Notes/StickyNotes.snt",
     "Users/*/AppData/Local/Packages/Microsoft.MicrosoftStickyNotes_*/LocalState/plum.sqlite",
     "Users/*/AppData/Local/Google/Chrome/User Data/*/History",
@@ -318,6 +329,7 @@ _VOLUME_ARTIFACT_PATHS: tuple[str, ...] = (
     "Users/*/AppData/Local/Microsoft/Windows/Explorer/thumbcache_*.db",
     "$Recycle.Bin/*/$I*",
     "RECYCLER/*/INFO2",
+    "ProgramData/Microsoft/Windows Defender/Quarantine/Entries/{*}",
     "Windows/System32/winevt/Logs/*.evtx",
     "Windows/Prefetch/*.pf",
 )
@@ -500,6 +512,18 @@ def known_artifacts(case_dir: str | os.PathLike) -> dict[str, dict[str, Any]]:
         else:
             key = base.lower()
         prev = out.get(key)
+        # A listing row and the index's entry of its image at one host and
+        # path are one file: the row keeps its source (a listing row is
+        # owed) and takes the entry's identity and the larger size, in every
+        # size order. A directory, a volume-origin or an export entry, and
+        # two index rows, go by size below.
+        if prev is not None and kind == "file" and (extra or {}).get("origin") == "image" \
+                and str(prev.get("source") or "").startswith("listing:"):
+            if prev.get("index_id") is None:
+                prev["index_id"] = extra["index_id"]
+            if (size or 0) > (prev.get("size") or 0):
+                prev["size"] = size
+            return
         # Keep the largest sighting: an empty copy must not mask a full one.
         if prev is not None and (prev.get("size") or 0) >= (size or 0):
             return
@@ -523,6 +547,11 @@ def known_artifacts(case_dir: str | os.PathLike) -> dict[str, dict[str, Any]]:
     if analysis.is_dir():
         rows_seen = 0
         case_hosts = _case_hosts(root)
+        # A host cell as the case's label, by the rule the index reads the
+        # same file with (core.contents_index._HostMap): the row and the
+        # index's entry of that host then share one key.
+        from core.contents_index import _HostMap
+        host_of_cell = _HostMap(list(dict.fromkeys(case_hosts)), root)
         for csv_path in sorted(analysis.glob("*.csv")):
             try:
                 with csv_path.open(encoding="utf-8", errors="replace",
@@ -554,6 +583,10 @@ def known_artifacts(case_dir: str | os.PathLike) -> dict[str, dict[str, Any]]:
                                 file_host = hit[0] if len(hit) == 1 else ""
                         except Exception:  # noqa: BLE001
                             file_host = ""
+                        # An alias the file name spells is its label's, as
+                        # a host cell is: the row then meets the index's
+                        # entry and a read through that label's mount.
+                        file_host = host_of_cell(file_host) if file_host else ""
                     for row in reader:
                         rows_seen += 1
                         if rows_seen > MAX_INDEXED_ROWS:
@@ -567,7 +600,7 @@ def known_artifacts(case_dir: str | os.PathLike) -> dict[str, dict[str, Any]]:
                                 size = None
                         raw = str(row.get(name_col) or "")
                         _add(raw, size, f"listing:{csv_path.name}",
-                             str(row.get(host_col) or "").strip() if host_col else file_host,
+                             host_of_cell(row.get(host_col)) if host_col else file_host,
                              lpath=_listing_path(raw, str(row.get(parent_col) or "") if parent_col else ""))
             except (OSError, csv.Error):
                 continue
@@ -627,6 +660,10 @@ _FOLDER_FAMILIES: tuple[tuple[re.Pattern[str], int, str], ...] = (
     (re.compile(r"(?i)^info2$"), 2, "RECYCLER"),
     (re.compile(r"(?i)\.automaticdestinations-ms$"), 1, "AutomaticDestinations"),
     (re.compile(r"(?i)\.customdestinations-ms$"), 1, "CustomDestinations"),
+    (re.compile(r"(?i)^thumbcache_\w+\.db$"), 1, "Explorer"),
+    # Defender's quarantine: the entries sit in Quarantine/Entries, the
+    # reader takes the Quarantine folder (entries and the files they name).
+    (re.compile("(?i)^" + _QUARANTINE_ENTRY + "$"), 2, "Quarantine"),
 )
 
 # How long a recorded reason must be to count, as for any acknowledged
@@ -692,10 +729,13 @@ _WROTE_RE = re.compile(r"(?i)(?:output written to |\"output_path\":\s*\")([^\s\"
 def _trace_calls(case_dir: str | os.PathLike) -> tuple[list[dict[str, Any]], list[str]]:
     """What the case's trace (core.execution_log.trace_entries) says about
     reading, in trace order: each call that read content, as {"call_id",
-    "text", "error", "failed", "ref", "wrote"} ("failed" for an attempt that
-    failed, "ref" the image it ran against, "wrote" the copies it extracted),
-    and the texts in which the run may have recorded why an artifact is not
-    read (each reason.synthesize's input and conclusion).
+    "text", "error", "failed", "ref", "wrote", "extent"} ("failed" for an
+    attempt that failed, "ref" the image it ran against, "wrote" the copies
+    it extracted, "extent" the part of its file a page, a cut or a filter's
+    scan put in front of the model, core.coverage_ledger.read_part, None
+    for a whole read), and the texts
+    in which the run may have recorded why an artifact is not read (each
+    reason.synthesize's input and conclusion).
 
     A listing, a stat or a hash names an artifact without reading it
     (core.coverage_ledger.reads_content, the rule the coverage units use);
@@ -704,7 +744,7 @@ def _trace_calls(case_dir: str | os.PathLike) -> tuple[list[dict[str, Any]], lis
     argument error or a call a stop cut short is no attempt
     (core.coverage_ledger._failed_attempt)."""
     try:
-        from core.coverage_ledger import _entry_tool, _failed_attempt, reads_content, resolved_entry
+        from core.coverage_ledger import _entry_tool, _failed_attempt, read_part, reads_content, resolved_entry
         from core.evidence_identity import Resolver, call_reads
         from core.execution_log import trace_entries
         entries = trace_entries(case_dir) or []
@@ -729,8 +769,8 @@ def _trace_calls(case_dir: str | os.PathLike) -> tuple[list[dict[str, Any]], lis
             continue
         if e.get("type") not in ("tool_call", None) and not e.get("cmd"):
             continue
-        if e.get("source") == "coverage":
-            continue                      # parsed for the sweep, never read by a model
+        if e.get("source") == "coverage" or e.get("intake"):
+            continue                      # parsed for the sweep or Atlas's intake, never read by a model
         tool = str(e.get("mcp_tool") or e.get("tool") or "")
         if not tool:
             cmd = str(e.get("cmd") or "")
@@ -757,7 +797,7 @@ def _trace_calls(case_dir: str | os.PathLike) -> tuple[list[dict[str, Any]], lis
                       "tool": _entry_tool(e) or tool.split(":")[-1],
                       "error": " ".join(str(e.get("stderr") or e.get("error") or "").split()),
                       "ref": str(e.get("evidence_ref") or ""), "wrote": [w.lower() for w in wrote],
-                      "reads": call_reads(case_dir, e, resolver=resolver)})
+                      "reads": call_reads(case_dir, e, resolver=resolver), "extent": read_part(e)})
     _where(resolver, calls)
     resolver.close()
     return calls, statements
@@ -782,19 +822,45 @@ def _hosts_in(text: str, hosts: Iterable[str]) -> set[str]:
     return {h.casefold() for h in hosts if host_mentioned(h, text)}
 
 
+def _with_labels(named: set[str], case_dir, memo: Optional[dict[str, str]] = None) -> set[str]:
+    """``named`` (casefolded hosts) with the case label of each alias among
+    them (core.evidence_links.case_host_for: the operator's alias rows, an
+    image's names, a computer name), so a text that spells a host as its
+    machine calls itself meets the rows keyed by the label (the host cell's
+    rule, core.contents_index._HostMap). ``memo`` keeps the lookups of one
+    pass."""
+    if not named or not case_dir:
+        return named
+    memo = {} if memo is None else memo
+    try:
+        from core.evidence_links import case_host_for
+        for h in list(named):
+            if h not in memo:
+                memo[h] = case_host_for(case_dir, h).casefold()
+            if memo[h]:
+                named.add(memo[h])
+    except Exception:  # noqa: BLE001
+        pass
+    return named
+
+
 def _attribute_hosts(calls: list[dict[str, Any]], hosts: list[str],
                      case_dir: str | os.PathLike) -> None:
     """Stamp each call with the case hosts it read ("hosts"): the ones its
     text names once the case directory's own path is taken out (a case
-    directory named after a host would name it in every call), the one the
-    Evidence Links give the image it ran against, and, for a call naming
-    neither, the hosts of the call that extracted a copy it reads (an
-    extraction from one host's image into exports/, then a parse of the
-    copy). None: a call that says nothing of its host reads every host's.
+    directory named after a host would name it in every call), the ones the
+    Evidence Links give the image it ran against and each image or entry
+    the identity reader resolved for it (a mount whose folder spells no
+    host, a registered copy that names its entry), each alias among them
+    as its label (_with_labels), and, for a call naming none of these, the
+    hosts of the call that extracted a copy it reads (an extraction from
+    one host's image into exports/, then a parse of the copy). None: a call
+    that says nothing of its host reads every host's.
 
-    A host's short form that is a word (CORP-DATA as "data")
-    attributes a call that uses the word to that host; the blocker's full
-    labels are what a run copies."""
+    A host whose whole label is a word (a machine folder named laptop)
+    attributes a call that uses the word to that host; a shortened form
+    binds only with a digit and a letter (host_name_forms); the blocker's
+    full labels are what a run copies."""
     # Absolute spellings only: a relative one (".") would cut every dot.
     roots = sorted({r.rstrip("/") for r in (str(case_dir).lower(),
                                             str(Path(case_dir).resolve()).lower())
@@ -807,14 +873,24 @@ def _attribute_hosts(calls: list[dict[str, Any]], hosts: list[str],
         return text
 
     linked: dict[str, str] = {}
+    labels: dict[str, str] = {}
     copies: dict[str, set[str]] = {}
     for call in calls:
         named = _hosts_in(_strip(call["text"]), hosts)
-        if call["ref"]:
-            if call["ref"] not in linked:
-                linked[call["ref"]] = _volume_host(call["ref"], case_dir).casefold()
-            if linked[call["ref"]]:
-                named.add(linked[call["ref"]])
+        # The image it ran against and every image the identity reader
+        # resolved for it (a mount path, a handle, an inode, a readable form).
+        for src in (call["ref"], *sorted(call["reads"].get("images", ()))):
+            if src and src not in linked:
+                linked[src] = _volume_host(src, case_dir).casefold()
+            if src and linked[src]:
+                named.add(linked[src])
+        # The host of each entry it read (a registered copy names its entry
+        # and no image), from the trace's one lookup (_where).
+        where = call.get("where") or {}
+        named |= {str(where[i][0]).casefold() for k in ("content", "folder")
+                  for t, i in (x[:2] for x in call["reads"].get(k, ()) if len(x) == 2)
+                  if t == "entry" and i in where and where[i][0]}
+        named = _with_labels(named, case_dir, labels)
         if not named:
             for copy, owners in copies.items():
                 if copy in call["text"]:
@@ -827,25 +903,36 @@ def _attribute_hosts(calls: list[dict[str, Any]], hosts: list[str],
 
 
 _UNRESOLVABLE_WORD_RE = re.compile(r"(?i)\bunresolvable\b")
+# The head, also in Markdown emphasis ("**UNRESOLVABLE:**", "`unresolvable`:").
 _WAIVER_HEAD_RE = re.compile(
-    r"(?i)^\s*(?:[-*\u2022]|\d+[.)])?\s*unresolvable(?:\s*\([^)]*\))?\s*:?\s*")
+    r"(?i)^\s*(?:[-*\u2022]|\d+[.)])?\s*[*_`]*unresolvable(?:\s*\([^)]*\))?[*_`]*\s*:?[*_`]*\s*")
 # Outside a section the word counts where it opens the line (the form the
 # gate and the nudge prescribe) or states the dead-end ("... is
 # unresolvable: ...", "unresolvable because ...").
 _WAIVER_STATED_RE = re.compile(r"(?i)\bunresolvable\s*(?:[:\u2014\u2013-]|because\b)")
 _WAIVER_SPLIT_RE = re.compile(r"\s[\u2014\u2013-]+\s|:\s")
+# The head opening a sentence inside a line starts a further statement there
+# (a summary paragraph "... for 4624. UNRESOLVABLE: <artifact> - <why>", or
+# two heads in one line). A head after a colon or a dash stays inside the
+# line's statement, whose subject may stand before it ("Security.evtx:
+# UNRESOLVABLE: <why>"). Limit: an abbreviation's dot ("i.e. unresolvable:")
+# reads as a sentence end.
+_WAIVER_SENTENCE_HEAD_RE = re.compile(
+    r"(?i)(?<=[.;!?])\s+(?=[*_`]*unresolvable(?:\s*\([^)]*\))?[*_`]*\s*:)")
 
 
-def _waivers(statements: Iterable[str], hosts: Iterable[str]) -> list[dict[str, Any]]:
-    """Every line in which the run recorded why something is not read: a
-    line of an UNRESOLVABLE (or acknowledged, documented or accepted
-    limitations) section, or one that opens with UNRESOLVABLE or states it;
-    not one that negates the word ("not unresolvable") or whose subject is
+def _waivers(statements: Iterable[str], hosts: Iterable[str],
+             case_dir: str | os.PathLike | None = None) -> list[dict[str, Any]]:
+    """Every statement in which the run recorded why something is not read:
+    a line of an UNRESOLVABLE (or acknowledged, documented or accepted
+    limitations) section, a line that opens with UNRESOLVABLE or states it,
+    and each sentence of a line that opens with the head; not one that negates the word ("not unresolvable") or whose subject is
     none ("UNRESOLVABLE: none - every blocker is actionable"). Each with its
     subject (what precedes the first dash or colon: the artifact, in the
     form the gate asks for), its reason (what follows, else the whole line)
     and the case hosts it names, in its subject if there are any there
-    (none: every host's copy)."""
+    (none: every host's copy), an alias among them as its label too
+    (_with_labels)."""
     try:
         from tools.reasoning import (_UNRESOLVABLE_SECTION_RE, _acknowledges_nothing,
                                      _blocker_items, _negated_at)
@@ -854,12 +941,20 @@ def _waivers(statements: Iterable[str], hosts: Iterable[str]) -> list[dict[str, 
     hosts = list(hosts)
     lines: list[str] = []
     for text in statements:
+        # A section item is a statement from its start; a prose line's start
+        # is one only when it opens with the head or states it, else that
+        # prose names no subject. Each sentence head after it is one more.
         for m in _UNRESOLVABLE_SECTION_RE.finditer(text or ""):
-            lines += _blocker_items(m.group(1))
-        lines += [ln for ln in (text or "").splitlines()
-                  if _WAIVER_HEAD_RE.match(ln) or _WAIVER_STATED_RE.search(ln)]
+            for item in _blocker_items(m.group(1)):
+                lines += _WAIVER_SENTENCE_HEAD_RE.split(item)
+        for ln in (text or "").splitlines():
+            first, *more = _WAIVER_SENTENCE_HEAD_RE.split(ln)
+            if _WAIVER_HEAD_RE.match(first) or _WAIVER_STATED_RE.search(first):
+                lines.append(first)
+            lines += more
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+    labels: dict[str, str] = {}
     for ln in lines:
         word = _UNRESOLVABLE_WORD_RE.search(ln)
         if word and _negated_at(ln, word.start()):
@@ -874,7 +969,7 @@ def _waivers(statements: Iterable[str], hosts: Iterable[str]) -> list[dict[str, 
         # contrast, "unlike CORP-WS01") does not widen it.
         out.append({"text": body, "subject": subject, "low": subject.lower(),
                     "reason": (parts[1] if len(parts) == 2 else body).strip(),
-                    "hosts": _hosts_in(subject, hosts) or _hosts_in(body, hosts)})
+                    "hosts": _with_labels(_hosts_in(subject, hosts) or _hosts_in(body, hosts), case_dir, labels)})
     return out
 
 
@@ -979,7 +1074,12 @@ def high_value_state_uncached(
     ``state``: "open" (no read, no failed attempt, no recorded reason),
     "failed" (a read of it failed: ``call_id``, and the error as
     ``reason``) or "waived" (an UNRESOLVABLE statement in reason.synthesize
-    names it: its reason as ``reason``). ``read`` counts the ones read.
+    names it: its reason as ``reason``). ``read`` counts the ones read
+    whole. An open item a page or a cut read in part (a scan stamp,
+    core.coverage_ledger.read_extent) carries ``read_in_part``: the farthest
+    such call's stamp with its ``call_id``; it is never "failed" (a failed
+    parse of the same file before it stays in the trace, its line here is
+    the read in part) and a waiver still settles it.
     ``short_waivers`` are statements that name an open artifact with a
     reason too short to count, ``unmatched_waivers`` ones with a reason that
     name no artifact the case lists.
@@ -988,8 +1088,13 @@ def high_value_state_uncached(
     file names. A family read as a folder (Prefetch, the Recycle Bin, a
     profile's Jump Lists) is one artifact per host and folder, read by any
     read of it or of a member. A read, a failure or a statement that names
-    case hosts answers for those hosts' listing rows only; a file on a
-    mounted volume is one file wherever a call came from.
+    case hosts answers for those hosts' listing rows only; a read of a
+    file by its case path is that file wherever the call came from, a
+    copy by name answers for the hosts its call names. A listing row
+    the index's image also holds carries that entry: it is read by the
+    entry (a handle, the inode, the mount path, a registered copy) or by a
+    case file at its inner path on its host, never by a copy that only
+    shares its name.
     """
     out: dict[str, Any] = {"items": [], "read": 0, "short_waivers": [], "unmatched_waivers": [],
                            "read_hosts": []}
@@ -1032,19 +1137,24 @@ def high_value_state_uncached(
     calls, statements = _trace_calls(case_dir)
     hosts = sorted({str(i.get("host") or "") for i in ranked} - {""} | set(_case_hosts(case_dir)))
     _attribute_hosts(calls, hosts, case_dir)
-    reads = [c for c in calls if not c["failed"]]
-    failed = [c for c in calls if c["failed"]]
+    # A page or a cut (a scan stamp) read its file in part: never a whole
+    # read, never a failed one.
+    reads = [c for c in calls if not c["failed"] and c.get("extent") is None]
+    partly = [c for c in calls if c.get("extent") is not None]
+    failed = [c for c in calls if c["failed"] and c.get("extent") is None]
     for call in failed:
         call["extracted"] = _extracted_names(call["text"])
     from core.deferred_intents import blocker_items_on
     # With reviewer blockers as work items no UNRESOLVABLE statement waives an
     # artefact: one not read is an item that failed or was never adopted.
-    waivers = [] if blocker_items_on() else _waivers(statements, hosts)
+    waivers = [] if blocker_items_on() else _waivers(statements, hosts, case_dir)
     used: set[int] = set()
     blobs: dict[str, tuple[str, set[str]]] = {}
 
     def _scope(item: dict[str, Any]) -> str:
-        return "" if item.get("path") else str(item.get("host") or "").casefold()
+        # The item's host: the text rule and a copy by name answer for that
+        # host's calls; a read by identity (_read_by) ignores the scope.
+        return str(item.get("host") or "").casefold()
 
     def _scoped(calls: list[dict[str, Any]], scope: str) -> list[dict[str, Any]]:
         return [c for c in calls if not scope or not c["hosts"] or scope in c["hosts"]]
@@ -1066,26 +1176,81 @@ def high_value_state_uncached(
         return blobs[scope]
 
     first = _first_reads(reads)
+    farthest = part_reads(partly)
+    from core.coverage_ledger import extent_key
+    by_far = sorted(partly, key=lambda c: extent_key(c["extent"]), reverse=True)
+    part_names = {id(c): _extracted_names(c["text"]) for c in partly}
 
-    def _was_read(item: dict[str, Any]) -> bool:
+    def _was_read(item: dict[str, Any]) -> str:
+        # "identity" (what a call named, _read_by), "text" (the text rule for
+        # what identity cannot name, a copy by name or at the inner path),
+        # "" when unread.
         if _identified(item):
-            return _read_by(item, reads, first=first) is not None or _unregistered_copy(item, _blob(item)[0])
-        return _item_read(item, *_blob(item))
+            if _read_by(item, reads, first=first) is not None:
+                return "identity"
+            return "text" if _unregistered_copy(item, _blob(item)[0]) else ""
+        return "text" if _item_read(item, *_blob(item)) else ""
+
+    def _partial_read(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+        # The page that read it farthest, by identity or, for what the case
+        # cannot name, by the page's own text (a listing row, a copy by name).
+        if not partly:
+            return None
+        if _identified(item):
+            # A folder artifact is read by any file under it: the page that
+            # got farthest of those, as a file's own is (part_reads).
+            hit = _read_by(item, by_far, first=farthest)
+            return hit or next((c for c in _scoped(by_far, _scope(item)) if _unregistered_copy(item, c["text"])),
+                               None)
+        # The farthest first (extent_key), as by identity: a nearer page's
+        # cursor is one its own chain has passed.
+        return next((c for c in _scoped(by_far, _scope(item))
+                     if _item_read(item, c["text"], part_names[id(c)])), None)
 
     def _failed_by(item: dict[str, Any]) -> Optional[dict[str, Any]]:
         if _identified(item):
-            return _read_by(item, failed)
+            hit = _read_by(item, failed)
+            if hit is None and item.get("index_id") is not None:
+                # A listing row's copy at its inner path on its host (the
+                # case-file route, _unregistered_copy) whose parse failed.
+                hit = next((c for c in _scoped(failed, _scope(item)) if _unregistered_copy(item, c["text"])), None)
+            return hit
         return next((c for c in _scoped(failed, _scope(item))
                      if _item_read(item, c["text"], c["extracted"])), None)
 
+    def _failed_tools(item: dict[str, Any]) -> list[str]:
+        # Every tool whose call on the item failed (_failed_by per call).
+        if _identified(item):
+            hits = [c for c in failed if _read_by(item, [c]) is not None]
+            if item.get("index_id") is not None:
+                hits += [c for c in _scoped(failed, _scope(item))
+                         if c not in hits and _unregistered_copy(item, c["text"])]
+        else:
+            hits = [c for c in _scoped(failed, _scope(item)) if _item_read(item, c["text"], c["extracted"])]
+        return sorted({str(c.get("tool") or "") for c in hits} - {""})
+
     for item in ranked:
-        if _was_read(item):
+        how = _was_read(item)
+        if how:
             out["read"] += 1
-            if str(item.get("source") or "").startswith("index:") and item.get("host") \
+            # A host a read reached inside its image: an entry of the index
+            # read by its identity (an index row, or a listing row that
+            # carries the entry), not a case file at the row's inner path.
+            if how == "identity" and item.get("index_id") is not None and item.get("host") \
                     and item["host"] not in out["read_hosts"]:
                 out["read_hosts"].append(item["host"])
             continue
-        fail = _failed_by(item)
+        part = _partial_read(item)
+        if part is not None:
+            # Still open (the rest of the file is unread), with how far the
+            # read got; no failed state, also when a parse of it failed: the
+            # mark names the tools that failed on it, so its next step never
+            # offers one of them (core.coverage_ledger.whole_reader).
+            item["read_in_part"] = {"call_id": part["call_id"], **part["extent"]}
+            gone = _failed_tools(item)
+            if gone:
+                item["read_in_part"]["failed"] = gone
+        fail = None if part is not None else _failed_by(item)
         if fail is not None:
             item.update(state="failed", call_id=fail["call_id"],
                         reason=fail["error"][:240] or "the call failed")
@@ -1153,6 +1318,29 @@ def _first_reads(calls: list[dict[str, Any]]) -> dict:
     return out
 
 
+def part_reads(calls: list[dict[str, Any]]) -> dict:
+    """_first_reads over reads in part (read_calls' second list): {identity:
+    the call that read it farthest} (core.coverage_ledger.extent_key).
+    Several filters' scans of one file are one mark: the first call's, with
+    every call's filters in trace order (a copy; the calls stay as they
+    are), since together they still show only what those filters kept."""
+    from core.coverage_ledger import extent_key
+    out: dict = {}
+    for c in calls:
+        for ident in c["reads"]["content"]:
+            prior = out.get(ident)
+            if prior is None or extent_key(c["extent"]) > extent_key(prior["extent"]):
+                out[ident] = c
+            elif c["extent"].get("kind") == "filter" and prior["extent"].get("kind") == "filter":
+                more = [f for f in c["extent"].get("filters") or () if f not in prior["extent"]["filters"]]
+                if more:
+                    # The counts were each call's own: merged, they say no
+                    # share of the records (an id can be in two filters).
+                    out[ident] = {**prior, "extent": {**prior["extent"], "done": None,
+                                                      "filters": [*prior["extent"]["filters"], *more]}}
+    return out
+
+
 def _read_by(item: dict[str, Any], calls: list[dict[str, Any]], *, swept: bool = True,
              first: Optional[dict] = None) -> Optional[dict[str, Any]]:
     """The first call that read this artifact by its identity (what the
@@ -1211,10 +1399,16 @@ def _failed_over_folder(item: dict[str, Any], failed: list[dict[str, Any]]) -> O
 def _unregistered_copy(item: dict[str, Any], text: str) -> bool:
     """A file on a mounted volume (no index entry) extracted by a call that
     registers no copy (icat <image> <inode> analysis/SYSTEM) and read there:
-    nothing ties that copy to its source but its name.
-    The copy's name credits the file of that name on the hosts the
-    call names; registered copies (the index's) never need this."""
-    return item.get("index_id") is None and bool(item.get("path")) and item.get("kind") != "directory" \
+    nothing ties that copy to its source but its name. The copy's name
+    credits the file of that name on the hosts the call names; registered
+    copies (the index's) never need this. A listing row that carries its
+    image's entry is read at its inner path on its host (a triage copy, a
+    recovered folder), by that path and never by a bare name: its entry is
+    its read by identity (_read_by). An index row with no listing source
+    has no text route."""
+    if item.get("index_id") is not None:
+        return str(item.get("source") or "").startswith("listing:") and _examined_in_trace(item, text, by_name=False)
+    return bool(item.get("path")) and item.get("kind") != "directory" \
         and _extracted(str(item.get("name") or "").lower()).search(text) is not None
 
 
@@ -1228,42 +1422,68 @@ def _item_read(item: dict[str, Any], text: str, extracted: set[str]) -> bool:
             or any(m.lower() in extracted for m in item.get("members") or ()))
 
 
-def reading_calls(case_dir: str | os.PathLike, hosts: Iterable[str]) -> list[dict[str, Any]]:
-    """The trace's successful reading calls (_trace_calls), each stamped
-    with the hosts it read among ``hosts`` and the case's (_attribute_hosts)."""
+def read_calls(case_dir: str | os.PathLike,
+               hosts: Iterable[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The trace's reading calls (_trace_calls), each stamped with the hosts
+    it read among ``hosts`` and the case's (_attribute_hosts), as two lists:
+    the whole reads (successful, no scan stamp) and the reads in part (a
+    page or a cut, core.coverage_ledger.read_extent). A reader of the first
+    never credits a page as a whole read."""
     calls, _statements = _trace_calls(case_dir)
     _attribute_hosts(calls, sorted(set(hosts) - {""} | set(_case_hosts(case_dir))), case_dir)
-    return [c for c in calls if not c["failed"]]
+    return ([c for c in calls if not c["failed"] and c.get("extent") is None],
+            [c for c in calls if c.get("extent") is not None])
+
+
+def reading_calls(case_dir: str | os.PathLike, hosts: Iterable[str]) -> list[dict[str, Any]]:
+    """The trace's whole reads (read_calls' first list)."""
+    return read_calls(case_dir, hosts)[0]
 
 
 def examined_items(case_dir: str | os.PathLike, items: list[dict[str, Any]],
-                   reads: Optional[list[dict[str, Any]]] = None) -> list[bool]:
+                   reads: Optional[list[dict[str, Any]]] = None, *,
+                   partly: Optional[list[dict[str, Any]]] = None, states: bool = False,
+                   memo: Optional[dict[str, Any]] = None) -> list:
     """For each listing-shaped item ({name, lpath, host, kind, handle}),
-    whether a successful reading call of the trace names it, scoped to the
-    hosts the call read as for high_value_state. ``reads``: reading_calls
-    taken once for several lists, whose hosts it covers."""
+    whether a whole read of the trace names it, scoped to the hosts the call
+    read as for high_value_state. ``reads``: read_calls' whole reads taken
+    once for several lists, whose hosts it covers, with ``partly`` its reads
+    in part (none when only ``reads`` is given). ``states``: "read",
+    "partial" (only a page or a cut named it) or "" per item, in place of
+    the booleans. ``memo``: a dict kept across calls with the same
+    ``reads`` and ``partly`` (one list read in chunks), so what is derived
+    from them is built once."""
     if not items:
         return []
     if reads is None:
-        reads = reading_calls(case_dir, (str(i.get("host") or "") for i in items))
-    blobs: dict[str, tuple[str, set[str]]] = {}
-    out = []
-    first = _first_reads(reads)
+        reads, partly = read_calls(case_dir, (str(i.get("host") or "") for i in items))
+    partly = partly or []
+    memo = {} if memo is None else memo
+    blobs: dict[tuple[str, bool], tuple[str, set[str]]] = memo.setdefault("blobs", {})
+
+    def _blob(calls: list[dict[str, Any]], scope: str, part: bool) -> tuple[str, set[str]]:
+        if (scope, part) not in blobs:
+            blob = " ".join(c["text"] for c in calls if not scope or not c["hosts"] or scope in c["hosts"])
+            blobs[(scope, part)] = (blob, _extracted_names(blob))
+        return blobs[(scope, part)]
+
+    def _named(item: dict[str, Any], calls: list[dict[str, Any]], first: dict, scope: str, part: bool) -> bool:
+        if _identified(item):
+            return _read_by(item, calls, first=first) is not None or _unregistered_copy(
+                item, _blob(calls, scope, part)[0])
+        return _item_read(item, *_blob(calls, scope, part))
+    out: list = []
+    if "first" not in memo:
+        memo["first"], memo["farthest"] = _first_reads(reads), part_reads(partly)
+    first, farthest = memo["first"], memo["farthest"]
     for item in items:
         scope = str(item.get("host") or "").casefold()
-        if _identified(item):
-            if _read_by(item, reads, first=first) is not None:
-                out.append(True)
-                continue
-            if scope not in blobs:
-                blob = " ".join(c["text"] for c in reads if not scope or not c["hosts"] or scope in c["hosts"])
-                blobs[scope] = (blob, _extracted_names(blob))
-            out.append(_unregistered_copy(item, blobs[scope][0]))
-            continue
-        if scope not in blobs:
-            blob = " ".join(c["text"] for c in reads if not scope or not c["hosts"] or scope in c["hosts"])
-            blobs[scope] = (blob, _extracted_names(blob))
-        out.append(_item_read(item, *blobs[scope]))
+        whole = _named(item, reads, first, scope, False)
+        if not states:
+            out.append(whole)
+        else:
+            out.append("read" if whole else "partial" if partly and _named(item, partly, farthest, scope, True)
+                       else "")
     return out
 
 
@@ -1299,6 +1519,11 @@ _GAP_T = {
         "failed": "- Not opened: {what}: the read failed (call {call}: {reason})",
         "folder_failed": "- Not opened: {what}: its folder was given to {tool}, which failed (call {call}: {reason})",
         "waived": "- Not opened: {what}: {reason}",
+        "read_in_part": "- Not read whole: {what}: read in part (call {call}: {reason})",
+        "part": "{done} of about {total} records", "part_some": "part of its records",
+        "part_filter": "{only}: {n}", "part_shown": "{done} of {total} records shown",
+        "part_shown_some": "part of its records shown",
+        "from": ", from resume_from=\"{at}\" on, not from the start",
         "at": " at {where}", "on": " on {hosts}",
         "class": "- Not opened inside the images: {why}: {files} ({names}) on {hosts}: no read was "
                  "attempted and no reason was recorded.",
@@ -1311,6 +1536,11 @@ _GAP_T = {
         "failed": "- Nicht geöffnet: {what}: das Lesen schlug fehl (Aufruf {call}: {reason})",
         "folder_failed": "- Nicht geöffnet: {what}: sein Ordner ging an {tool}, das fehlschlug (Aufruf {call}: {reason})",
         "waived": "- Nicht geöffnet: {what}: {reason}",
+        "read_in_part": "- Nicht ganz gelesen: {what}: teilweise gelesen (Aufruf {call}: {reason})",
+        "part": "{done} von etwa {total} Einträgen", "part_some": "ein Teil seiner Einträge",
+        "part_filter": "{only}: {n}", "part_shown": "{done} von {total} Einträgen gezeigt",
+        "part_shown_some": "ein Teil seiner Einträge gezeigt",
+        "from": ", ab resume_from=\"{at}\", nicht vom Anfang",
         "at": " unter {where}", "on": " auf {hosts}",
         "class": "- In den Images nicht geöffnet: {why}: {files} ({names}) auf {hosts}: weder ein "
                  "Leseversuch noch ein Grund ist festgehalten.",
@@ -1396,8 +1626,10 @@ def gap_lines(case_dir: str | os.PathLike, language: str = "en", named: str = ""
         ledger_classes = disposition_on() and load_ledger(case_dir).get("classes") is not None
     except Exception:  # noqa: BLE001
         ledger_classes = False
+    # An index row read in part keeps its own line (its count and cursor)
+    # beside the class lines, which count it as partly read.
     if grouped and ledger_classes:
-        items = [i for i in items if not (i["state"] == "open"
+        items = [i for i in items if not (i["state"] == "open" and not i.get("read_in_part")
                                           and str(i.get("source") or "").startswith("index:"))]
         try:
             index_lines = _index_gap_lines([], state.get("read_hosts") or [], case_dir, tx, host)
@@ -1405,9 +1637,10 @@ def gap_lines(case_dir: str | os.PathLike, language: str = "en", named: str = ""
             index_lines = []
     elif grouped:
         index_open = [i for i in items if i["state"] == "open" and not i.get("parsed_into")
+                      and not i.get("read_in_part")
                       and str(i.get("source") or "").startswith("index:")
                       and (not host or str(i.get("host") or "").casefold() in ("", host))]
-        items = [i for i in items if not (i["state"] == "open"
+        items = [i for i in items if not (i["state"] == "open" and not i.get("read_in_part")
                                           and str(i.get("source") or "").startswith("index:"))]
         try:
             index_lines = _index_gap_lines(index_open, state.get("read_hosts") or [], case_dir, tx, host)
@@ -1425,6 +1658,11 @@ def gap_lines(case_dir: str | os.PathLike, language: str = "en", named: str = ""
         what = (f"`{item['name']}`" + (tx["at"].format(where=f"`{where}`") if where else "")
                 + (tx["on"].format(hosts=", ".join(hosts)) if hosts else ""))
         reason = " ".join(str(item.get("reason") or "").split())[:300]
+        rip = item.get("read_in_part") if item.get("state") == "open" else None
+        if rip:
+            # Beside the class line too: it carries the count the class lacks.
+            out.append(tx["read_in_part"].format(what=what, call=rip.get("call_id"), reason=_part_reason(rip, tx)))
+            continue
         ff = item.get("failed_folder_call") if item.get("state") == "open" else None
         if item["state"] == "open" and not ff and ledger_classes:
             # With the class level in the ledger, the file's class states
@@ -1440,6 +1678,25 @@ def gap_lines(case_dir: str | os.PathLike, language: str = "en", named: str = ""
     return out + index_lines
 
 
+def _part_reason(mark: dict[str, Any], tx: dict[str, str]) -> str:
+    """A read in part's count, where it began and its next cursor, in the
+    report's language. A filter's scan: what it kept and the records it
+    showed of those it passed (the filters as the stamp names them)."""
+    if mark.get("kind") == "filter":
+        from core.evidence_disposition import only_clause
+        shown = (tx["part_shown"].format(done=mark["done"], total=mark["total"])
+                 if isinstance(mark.get("done"), int) and isinstance(mark.get("total"), int) and mark["total"]
+                 else tx["part_shown_some"])
+        return tx["part_filter"].format(only=only_clause(mark.get("filters") or [], ""), n=shown)
+    n = (tx["part"].format(done=mark["done"], total=mark["total"])
+         if isinstance(mark.get("done"), int) and isinstance(mark.get("total"), int) and mark["total"]
+         else tx["part_some"])
+    at = mark.get("from") or [0, 0]
+    out = n + ("" if tuple(at) == (0, 0) else tx["from"].format(at=f"{at[0]}:{at[1]}"))
+    to = mark.get("to") or [0, 0]
+    return out + ("" if mark.get("end") else f"; resume_from=\"{to[0]}:{to[1]}\"")
+
+
 def _same_host(a: Any, b: Any) -> bool:
     """Two sightings may be one artifact unless both name a host and the
     hosts differ: a volume the Evidence Links tie to no host, or a listing
@@ -1451,7 +1708,7 @@ def _same_host(a: Any, b: Any) -> bool:
 _EXTRACTED_RE: dict[str, re.Pattern[str]] = {}
 
 
-def _examined_in_trace(item: dict[str, Any], blob: str) -> bool:
+def _examined_in_trace(item: dict[str, Any], blob: str, *, by_name: bool = True) -> bool:
     """Has the run read this artifact?
 
     One known by name alone is read when its name appears in what the run
@@ -1460,8 +1717,8 @@ def _examined_in_trace(item: dict[str, Any], blob: str) -> bool:
     is a common word there ("system", "software", "sam") that appears in
     any trace, so it proves nothing on its own. A listing row with its path
     in the image is read through that path (a mounted volume's, an
-    extract's, a parser's argument, with either separator) or through a
-    copy extracted under its own name.
+    extract's, a parser's argument, with either separator) or, with
+    ``by_name``, through a copy extracted under its own name.
     """
     name = str(item.get("name") or "").lower()
     path = str(item.get("path") or "").lower()
@@ -1481,10 +1738,11 @@ def _examined_in_trace(item: dict[str, Any], blob: str) -> bool:
         # <image> <inode> exports/NTUSER.DAT) and parsing the copy, and no
         # call names the in-image path; the copy's name credits every row of
         # that name on the hosts the call names, or on every host when it
-        # names none (high_value_state). Map the listing's entry number to the
-        # icat inode, and a copy to the call that wrote it, when one profile's
-        # or one host's copy must not stand for another's.
-        return _extracted(name).search(blob) is not None
+        # names none (high_value_state). With the contents index a row its
+        # image holds carries that entry and is read by it or at its inner
+        # path (``by_name`` off, _unregistered_copy); the name is for a row
+        # no listed image holds.
+        return by_name and _extracted(name).search(blob) is not None
     if not path:
         # A whole name in a read, not a word inside another one: "history"
         # occurs in any trace.
@@ -1635,13 +1893,14 @@ def contradicted_absence_claims(
         if not _ABSENCE_RE.search(statement):
             continue
         # The claim's hosts: its host field or hosts list, else (with the
-        # contents index) the case hosts its statement names.
+        # contents index) the case hosts its statement names; an alias among
+        # them as its label too (the rows' hosts are labels, _with_labels).
         claim_hosts = [str(h).strip() for h in ([node.get("host")] + list(node.get("hosts") or []))
                        if str(h or "").strip()]
         if not claim_hosts and scoped:
             named = _hosts_in(statement, case_hosts)
             claim_hosts = [h for h in case_hosts if h.casefold() in named]
-        claim_set = {h.casefold() for h in claim_hosts}
+        claim_set = _with_labels({h.casefold() for h in claim_hosts}, case_dir)
         for ent in extract(statement):
             if not ent.startswith("file:"):
                 continue
@@ -1653,7 +1912,7 @@ def contradicted_absence_claims(
                 # The index answers below the value threshold too: a text
                 # log a statement calls absent is looked up on its host.
                 seen = {(str(v.get("host") or "").casefold(), str(v.get("lpath") or "").lower()) for v in hits}
-                for r in find_by_names(case_dir, [base], hosts=claim_hosts or None):
+                for r in find_by_names(case_dir, [base], hosts=sorted(claim_set) or None):
                     if r["name"].lower() != base or looks_empty(r["name"], r["size"]):
                         continue
                     if (str(r["host"] or "").casefold(), r["path"].lower()) in seen:
@@ -1723,6 +1982,16 @@ def contradicted_absence_claims(
     return out
 
 
+def _extent_short(mark: dict[str, Any]) -> str:
+    from core.coverage_ledger import extent_text
+    return extent_text(mark, short=True)
+
+
+# Places one folded nudge line names: a workstation's profiles fit whole;
+# a terminal server's thousand come in as the named ones are read.
+_FOLD_PLACES = 12
+
+
 def format_value_nudge(
     unexamined: Iterable[dict[str, Any]],
     contradictions: Iterable[dict[str, Any]] = (),
@@ -1760,19 +2029,47 @@ def format_value_nudge(
                "you cannot or need not read: state 'UNRESOLVABLE: <artifact> "
                "[<host>] — <why it is not read>' in reason.synthesize, and the "
                "report lists it with that reason:"))
-        for a in items[:8]:
+        # One host's same-named rows of one class (every profile's
+        # NTUSER.DAT) fold into one line naming its first _FOLD_PLACES
+        # places in rank order, each as the row names it (a mounted volume's
+        # case path, else the path in the image with the host). The rest are
+        # counted and said to come into the line as those are read, which
+        # they do: a read, a failed read or a waiver takes a row out of the
+        # open list, and the changed text is sent again (agent.loop), so no
+        # place is left for the model to go and find and a host with a
+        # thousand profiles costs one bounded line. A row read in part, or
+        # one with no place, keeps its own line. The cut at eight counts
+        # lines, so the machine's artifacts stay in it.
+        folded: dict[tuple, list[dict[str, Any]]] = {}
+        for a in items:
+            key = (id(a),) if a.get("read_in_part") or not (a.get("path") or a.get("lpath")) else (
+                a["name"], a.get("host"), a.get("why"), a.get("kind"), bool(a.get("path")))
+            folded.setdefault(key, []).append(a)
+        for group in list(folded.values())[:8]:
+            a = group[0]
+            if len(group) > 1:
+                rest = len(group) - _FOLD_PLACES
+                lines.append(
+                    f"- {a['name']} at "
+                    + ", ".join(str(g.get("path") or g.get("lpath")) for g in group[:_FOLD_PLACES])
+                    + (f" [{a['host']}]" if a.get("host") and not a.get("path") else "")
+                    + (f" (and {rest} more, named in this list as these are read)" if rest > 0 else "")
+                    + f" — {a['why']}")
+                continue
             size = a.get("size")
             if a.get("kind") == "directory":
                 measure = f" ({size:,} file{'s' if size != 1 else ''})" if size else ""
             else:
                 measure = f" ({size:,} bytes)" if size else ""
             where = a.get("path") or a.get("lpath")
+            rip = a.get("read_in_part")
             lines.append(
                 f"- {a['name']}"
                 + measure
                 + (f" at {where}" if where else "")
                 + (f" [{a['host']}]" if a.get("host") and not a.get("path") else "")
-                + f" — {a['why']}")
+                + f" — {a['why']}"
+                + (f" ({_extent_short(rip)})" if rip else ""))
     if view:
         lines.append("[artifact value] Unread inside the case's images, by host (the hosts the "
                      "questions and the brief name first; tsk.index_find reaches any other):")

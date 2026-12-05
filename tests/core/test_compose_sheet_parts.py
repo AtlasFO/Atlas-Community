@@ -151,7 +151,9 @@ def test_a_sheet_with_parts_keeps_the_full_rules_byte_for_byte():
     full = (A.COMPOSE_SYSTEM_PROMPT + A.COMPOSE_READS_RULE + A.COMPOSE_VALUES_RULE + A.COMPOSE_NOT_ANSWERING_RULE
             + A.COMPOSE_WINDOW_RULE + A.COMPOSE_VIEW_RULE)
     assert hashlib.sha256(full.encode()).hexdigest() == \
-        "2e36b2ac27a8b42dac3b784b52c80cec61a35c7534678716e4846ba87e552e09"     # the c2-3 rules, unchanged
+        "32938ca5bbeb6e060c7a9c6288e05c85fffa67d6a1e47d17c5c45a2e34e956a1"     # the c2-5 rules: the READS rule
+                                                                               # also names a column without a value;
+                                                                               # rule 7 grades "likely" by the cited tiers
     with __import__("unittest.mock").mock.patch.object(A, "_structural_parts", lambda: True):
         assert A.compose_prompt(sheet) == full
 

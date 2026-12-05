@@ -209,8 +209,6 @@ def test_the_coverage_lane_waits_for_the_memory_batchs_first_pass_and_for_item_c
     mark = MB.mark_busy(str(case))                       # an item-thread call runs
     slept = []
     monkeypatch.setattr(CP.time, "sleep", lambda s: (slept.append(s), MB.unmark_busy(mark)))
-    monkeypatch.setattr("core.evidence_leave.unit_format", lambda *a: "evtx")
-    monkeypatch.setattr("core.evidence_leave.readers_for", lambda fmt: ["ez.evtxecmd"])
     monkeypatch.setattr("tools.tool_capabilities._not_installed", lambda: set())
     monkeypatch.setattr("tools.tool_capabilities.registered_tool_schemas", lambda: [
         ("ez_ez_evtxecmd", {"properties": {"evtx_path": {"type": "string"}}, "required": ["evtx_path"]}, "")])

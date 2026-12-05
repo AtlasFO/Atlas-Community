@@ -53,6 +53,13 @@ class TestBuildArgvRun:
         assert run_options.build_argv("run", {"start_mode": "resume"}) == ["--resume"]
         assert run_options.build_argv("run", {"start_mode": ""}) == []
 
+    def test_the_start_mode_help_says_what_a_blank_mode_does(self):
+        # A blank mode over a prior run starts over (the server asks for
+        # the case name first); only resume continues it.
+        text = next(f["help"] for f in run_options.spec("run") if f["id"] == "start_mode")
+        assert "unless a prior run is unfinished" not in text
+        assert "starts over" in text and "case name" in text and "resume: continue the prior run" in text
+
     def test_unknown_option_rejected(self):
         with pytest.raises(run_options.OptionsError, match="nonexistent"):
             run_options.build_argv("run", {"nonexistent": "x"})
@@ -107,6 +114,16 @@ class TestQuickAddAndModes:
     def test_modes_carry_a_label_and_a_sentence(self):
         assert [m["id"] for m in run_options.MODES] == ["rerun", "run"]
         assert all(m["label"] and m["help"] for m in run_options.MODES)
+
+    def test_the_start_over_help_says_a_resume_wipes_nothing(self):
+        # The start mode field sits under the mode whose label and first
+        # sentence say a wipe; its help names the one start mode that
+        # is none, and the mode without that field does not mention it.
+        by_id = {m["id"]: m["help"] for m in run_options.MODES}
+        assert "start mode resume" in by_id["run"] and "wipes nothing" in by_id["run"]
+        assert "start_mode" in {f["id"] for f in run_options.spec("run")}
+        assert "start_mode" not in {f["id"] for f in run_options.spec("rerun")}
+        assert "start mode" not in by_id["rerun"]
 
     def test_local_options_rejects_an_unknown_mode(self):
         with pytest.raises(run_options.OptionsError):

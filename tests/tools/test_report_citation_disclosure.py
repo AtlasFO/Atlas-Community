@@ -197,12 +197,7 @@ def test_the_cited_records_are_the_rows_that_show_the_claim_and_located_ones_are
                               finding_call_id=fid, linked_call_id=other, input_call_ids=[other],
                               located_call_ids=[shows], analyst_call_ids=[other], citation_status="located")
     node = next(n for n in load_graph(case)["nodes"].values() if n.get("kind") == "claim")
-    windows = {shows: [{"raw_text": json.dumps(ROW) + "\n" + json.dumps({"TimeCreated": "2031-03-04 17:00:00",
-                                                                        "Message": "notepad.exe"}),
-                        "source_path": "analysis/ws01/sec.csv", "line_start": 1, "event_time": ""}],
-               other: [{"raw_text": json.dumps({"TimeCreated": "2031-03-05 10:00:00", "Message": "notepad.exe"}),
-                        "source_path": "analysis/ws01/o.csv", "line_start": 1, "event_time": ""}]}
-    monkeypatch.setattr("core.evidence_resolver._windows_for_call_id", lambda root, cid, limit=30: windows.get(cid, []))
+    # The records are read from the calls' saved results in the log.
     with patch("core.execution_log.log", log):
         pack = resolve_claim_evidence(case, node)
     direct = [e for e in pack.events if e.call_id == shows and e.provenance != "correlated"]

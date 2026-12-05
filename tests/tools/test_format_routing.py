@@ -10,6 +10,8 @@ import pytest
 
 import tools.tool_capabilities as T
 
+_REAL_REGISTRY = T.registered_tool_schemas      # bound before the fixture below replaces the name
+
 TOOLS = [
     ("ez_ez_recmd_hive", {"properties": {"hive_path": {"type": "string",
                                                        "description": "path to SYSTEM, SOFTWARE, NTUSER.DAT, etc."}},
@@ -156,3 +158,137 @@ def test_the_parameter_route_decides_before_the_type_route(tmp_path, monkeypatch
     assert T.readers_for_input(str(renamed))[0] == "application/pdf"
     assert T.generic_text_refusal("strings.strings_extract", str(renamed)) == ""              # the type: a read
     assert T.generic_text_refusal("strings.read_text", str(renamed), is_text=False) != ""
+
+
+# ── a reader that declares names is reached by its own names only ─────────
+#
+# One parameter name labels readers of different stores; the readers and
+# their names are invented.
+
+DB_TOOLS = [
+    ("lite_lite_parse", {"properties": {"db_path": {"type": "string"}}, "required": ["db_path"]},
+     "Parse a row store.", {"input_names": ["History", "*.sqlite"]}),
+    ("blockdb_blockdb_export", {"properties": {"db_path": {"type": "string"}}, "required": ["db_path"]},
+     "Export a block database.", {"input_names": ["usage.dat", "*.edb"]}),
+    ("rows_rows_query", {"properties": {"path": {"type": "string"}}, "required": ["path"]},
+     "Query the rows of a table file.", {"input_names": ["History"]}),
+]
+HISTORY = "C/Users/jane.doe/AppData/Local/Vendor/Browser/History"
+
+
+def test_two_readers_under_one_label_are_each_reached_by_their_own_names(monkeypatch):
+    monkeypatch.setattr(T, "registered_tool_schemas", lambda: DB_TOOLS)
+    label, readers = T.readers_for_input(HISTORY)
+    assert readers == ["lite.parse"] and label.startswith("db")
+    assert T.readers_for_input("C/Windows/System32/sru/usage.dat") == (label, ["blockdb.export"])
+    # a name nobody declares and the extension route are unchanged
+    assert T.readers_for_input("C/Users/jane.doe/notes.xyz") == ("", [])
+    assert T.readers_for_input("C/ProgramData/Vendor/store.db") == (label, ["lite.parse", "blockdb.export"])
+
+
+def test_a_declarer_under_no_label_is_returned_when_no_labelled_declarer_runs_here(monkeypatch):
+    monkeypatch.setattr(T, "registered_tool_schemas", lambda: DB_TOOLS)
+    monkeypatch.setattr(T, "_not_installed", lambda: {"lite.parse"})
+    assert T.readers_for_input(HISTORY)[1] == ["rows.query"]        # never the reader of the other store
+    assert T.readers_for_input("C/Users/jane.doe/notes.xyz") == ("", [])
+    assert T.readers_for_input("C/ProgramData/Vendor/store.db")[1] == ["blockdb.export"]
+    # a declarer that has no label at all, and no labelled one beside it
+    monkeypatch.setattr(T, "registered_tool_schemas", lambda: DB_TOOLS[2:])
+    monkeypatch.setattr(T, "_not_installed", lambda: set())
+    assert T.readers_for_input(HISTORY) == ("history", ["rows.query"])
+    # the index-class gate is unchanged: a file that only shares the name routes nowhere
+    monkeypatch.setattr(T, "_index_class", lambda p: "")
+    assert T.readers_for_input(HISTORY) == ("", [])
+
+
+# ── a SQLite store: read by the table tools, by content and by name ────────
+#
+# On the real registry: the declarations are the thing under test.
+
+@pytest.fixture
+def real_registry(monkeypatch):
+    monkeypatch.setattr(T, "registered_tool_schemas", _REAL_REGISTRY)
+    monkeypatch.setattr(T, "_index_class", lambda p: "")
+
+
+def _sqlite_store(path):
+    import sqlite3
+    con = sqlite3.connect(path)
+    con.execute("create table accounts(name text)")
+    con.execute("insert into accounts values ('jane.doe')")
+    con.commit()
+    con.close()
+    return str(path)
+
+
+def test_a_sqlite_store_is_typed_and_read_by_the_table_tools(real_registry, tmp_path):
+    import tools.media_types as MT
+    assert MT.CANONICAL["application/x-sqlite3"] == "application/vnd.sqlite3"
+    assert MT.name_type("C/Users/jane.doe/places.sqlite") == "application/vnd.sqlite3"
+    assert T.readers_for_input("img.raw::C/Users/jane.doe/places.sqlite") == ("application/vnd.sqlite3",
+                                                                              ["table.query"])
+    pytest.importorskip("magic")
+    label, readers = T.readers_for_input(_sqlite_store(tmp_path / "Store"))    # no extension: by content
+    assert label == "application/vnd.sqlite3" and "table.query" in readers
+
+
+def test_the_class_route_names_the_table_reader_for_a_store_and_never_for_another_db(real_registry):
+    import core.evidence_leave as L
+    tables = L.name_tables()
+    assert L.readers_for_name("History", tables) == (["ez.sqlecmd", "table.query"], True)
+    assert L.readers_for_name("places.sqlite", tables) == (["ez.sqlecmd", "table.query"], True)
+    xlsx = L.readers_for_name("report.xlsx", tables)
+    assert xlsx[1] is True and "table.query" in xlsx[0]             # a declared media type reaches a name-declarer
+    # an extension whose label readers all declare other names: what the file is, is not known
+    assert L.readers_for_name("fts_42.db", tables) == ([], False)
+    assert L.readers_for_name("thumbcache_32.db", tables) == (["thumbcache.extract"], True)
+    assert L.readers_for_name("Windows.db", tables) == (["winsearch.index_export"], True)
+    assert L.readers_for_name("app.db", tables) == ([], False)
+    assert "ese.esedb_export" in L.readers_for_name("SRUDB.dat", tables)[0]     # its own name still reaches it
+
+
+def test_a_loose_db_item_that_is_a_store_counts_the_table_reader_among_its_readers(real_registry, tmp_path):
+    pytest.importorskip("magic")
+    import core.evidence_leave as L
+    (tmp_path / "evidence").mkdir()
+    _sqlite_store(tmp_path / "evidence" / "app.db")
+    (tmp_path / "evidence" / "fts_42.db").write_bytes(b"\x00" * 68)
+    (tmp_path / "evidence" / "thumbcache_32.db").write_bytes(b"CMMM" + b"\x00" * 64)
+    readers, known = L.unit_readers(str(tmp_path), "item", {}, {"path": "evidence/app.db", "kind": "file"})
+    assert known and "table.query" in readers and "ese.esedb_export" in readers
+    other, _known = L.unit_readers(str(tmp_path), "item", {}, {"path": "evidence/fts_42.db", "kind": "file"})
+    assert "table.query" not in other
+    thumbs, known = L.unit_readers(str(tmp_path), "item", {}, {"path": "evidence/thumbcache_32.db", "kind": "file"})
+    assert known and "thumbcache.extract" in thumbs and "table.query" not in thumbs
+
+
+def test_a_name_a_reader_declares_beats_an_extension_label_of_other_stores(real_registry, tmp_path):
+    """Both reader channels give one answer: the extension label .db names a
+    SQLite and an ESE reader, each with its own names; a file whose name a
+    third reader declares is that reader's. real_registry has the contents
+    index class nothing, so these hold for a file the index does not class."""
+    def answer(path):
+        return T.readers_for_input(path, gone=set())
+    for name in ("thumbcache_256.db", "thumbcache_idx.db", "Thumbs.db"):
+        assert answer(f"C/Users/jane.doe/AppData/Local/Microsoft/Windows/Explorer/{name}") == (
+            "thumbcache", ["thumbcache.extract"]), name
+    assert answer("C/ProgramData/Microsoft/Search/Data/Applications/Windows/Windows.db") == (
+        "search index", ["winsearch.index_export"])
+    db = ("db (database file)", ["ez.sqlecmd", "ese.esedb_export"])
+    assert answer("C/ProgramData/Microsoft/Network/Downloader/qmgr.db") == db     # nobody declares it: as before
+    assert answer("C/ProgramData/Vendor/foo.db") == db
+    assert answer("C/Users/jane.doe/Documents/system") == ("", [])               # a bare word stays gated
+    sample = tmp_path / "thumbcache_96.db"
+    sample.write_bytes(b"CMMM" + b"\x00" * 64)
+    assert [n for n, _m in T.class_readers(str(sample), gone=set())] == ["thumbcache_extract"]
+
+
+def test_a_typed_reader_that_also_declares_names_is_no_reader_of_one_named_file_of_an_image(real_registry):
+    """The plan turns a whole-image read of a one-file reader into that file
+    and refuses it when the image holds none of its names; a reader of any
+    file of a type is neither, whatever names it also declares."""
+    from core.question_plan import _input_names, image_input
+    assert _input_names("table_query") == () and _input_names("table.query") == ()
+    assert "History" in _input_names("ez_sqlecmd")
+    assert image_input("/nonexistent", "table_query", "evidence/disk/corp-ws01.raw") == ("", "")
+

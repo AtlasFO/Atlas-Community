@@ -184,6 +184,12 @@ def test_a_loop_review_moves_the_phase_parses_its_reads_and_leaves_one_line(run,
     assert agent._dair_phase == "Analyze"
     assert [i["origin"] for i in log.work_items()] == ["director"]
     assert agent._wo_director_line.startswith("[director] phase Analyze (was Collect); added 1 items")
+    # A review point is counted apart from the proposed items the director rules.
+    log.add_work_item("blocker", [], "", None, "the logon is not dated", status="proposed", extra_key="point:p1",
+                      source_ref={"kind": "reason_call", "call_id": 9, "point": "evidence", "key": "p1"})
+    agent._director_event(4, "neglected")
+    assert "0 proposed, 1 review points (no ruling applies)." in calls[-1]
+    assert "proposed kept" not in agent._wo_director_line
 
 
 def test_a_failed_review_is_logged_and_skipped(run, monkeypatch):
@@ -253,6 +259,31 @@ def test_the_intake_count_opens_the_next_block(run, monkeypatch):
     log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
     agent._work_order_turn(2, False)
     assert "[estate counts]" in agent.messages[-1]["content"]
+
+
+def test_a_resume_over_a_map_that_lost_its_views_declares_the_plans_views_without_a_plan_call(run, monkeypatch):
+    from core import incident_map as IM
+    root, log, agent, events = run
+    (root / ".atlas" / "investigation_tasks.json").write_text(json.dumps({"tasks": [
+        {"id": "task-0001", "status": "open", "text": "Which hosts did the attacker reach?",
+         "parts": [{"id": "p1", "text": "the hosts", "status": "open", "claim_ids": []}]}]}), encoding="utf-8")
+    spec = {"part": "p1", "over": "host", "columns": ["inbound.src"]}
+    log.record_reason_call(tool="reason_plan_question", success=True, directives={},
+                           conclusion=json.dumps({"reads": [], "views": [spec]}),
+                           inputs={"user_message": "QUESTION task-0001\nWhich hosts did the attacker reach?"})
+    assert [v["declared_by"] for v in IM.open(root).views()] == ["default"]
+    calls = []
+    monkeypatch.setattr("core.evidence_inventory_gate.inventory_satisfied", lambda _c: True)
+    monkeypatch.setattr("core.question_plan.reading_tools", lambda: [("ez.pecmd", "Prefetch")])
+    monkeypatch.setattr("core.question_plan.plan_question", lambda _l, _c, t, *a, **k: calls.append(t["id"]))
+    agent._derive_work_items(1)
+    assert calls == [] and [(v["part_id"], v["declared_by"]) for v in IM.open(root).declared_views()] == [("p1", "plan")]
+    assert [e["replayed"] for e in events if e.get("event") == "work_order_plan_views_replayed"] == [1]
+    agent._wo_plan_done = False                       # a later resume: the map kept the view
+    agent._derive_work_items(2)
+    with IM.open(root)._read() as con:
+        assert con.execute("SELECT COUNT(*) FROM views WHERE declared_by = 'plan'").fetchone()[0] == 1
+    assert len([e for e in events if e.get("event") == "work_order_plan_views_replayed"]) == 1
 
 
 def test_a_replan_of_reads_already_done_exhausts_the_question(run, monkeypatch):
@@ -339,6 +370,29 @@ def test_a_failed_pass_is_recorded_and_releases_its_indicators(run, monkeypatch)
     assert failed and "unreadable" in failed[-1]["stderr"] and "ip:203.0.113.9" not in agent._estate_counted
 
 
+def test_the_progress_line_counts_no_count_pass(run, monkeypatch):
+    """A count pass the loop writes, finished or failed, is no model
+    action: it takes no window slot and is no read of the analyst's."""
+    root, log, agent, _events = run
+    (root / CSV).write_text("date,time,desc\n03/01/2031,08:12:00,connect 203.0.113.9\n", encoding="utf-8")
+    import tools.tabular as tab
+    real = tab.count_indicators
+    for i in range(19):
+        log.record_tool_call(f"<py>:strings_strings_read_text_{i}", True, False, 0, 0)
+    agent._estate_count(1, ["ip:203.0.113.9"], [CSV], why="intake")
+    agent._estate_join(1)
+    monkeypatch.setattr(tab, "count_indicators", lambda *a, **k: (_ for _ in ()).throw(OSError("unreadable")))
+    agent._estate_count(2, ["ip:203.0.113.9"], [CSV], why="intake")
+    agent._estate_join(2)
+    counts = [e for e in log._entries if e.get("cmd") == "<py>:coverage_count_indicators"]
+    assert [e.get("source") for e in counts] == ["count", "count"]
+    assert counts[0]["success"] and counts[0].get("kind") == "count" and real is not tab.count_indicators
+    assert not counts[1]["success"] and "unreadable" in counts[1]["stderr"]
+    assert agent._progress_line(2) == ""
+    log.record_tool_call("<py>:strings_strings_read_text_x", True, False, 0, 0)
+    assert "20 reads of new sources (0 failed), 0 findings, 0 other calls" in agent._progress_line(3)
+
+
 def test_the_tables_that_appeared_in_one_turn_are_counted_in_one_pass(run, monkeypatch):
     """A parser that writes one table per log leaves dozens at once; the
     turn's new tables go into one pass (one thread, one trace entry, one
@@ -400,7 +454,7 @@ def _blocks(agent):
 
 
 def test_the_unread_classes_come_back_each_turn_after_the_due_items_only_from_the_finish_deferral_on(run):
-    from core.coverage_ledger import EXTRACTED_OPEN_HEAD
+    from core.coverage_ledger import extracted_open_head
     root, log, agent, _events = run
     _carve(root, log)
     log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
@@ -410,7 +464,7 @@ def test_the_unread_classes_come_back_each_turn_after_the_due_items_only_from_th
     agent._work_order_turn(2, False)
     agent._work_order_turn(3, False)
     (block,) = _blocks(agent)                                        # the standing copy replaced, never stacked
-    assert block.startswith(EXTRACTED_OPEN_HEAD) and "read \"exports/carve/jpg/a.jpg\" (jpg, 0 of 1 read)" in block
+    assert block.startswith(extracted_open_head()) and "read \"exports/carve/jpg/a.jpg\" (jpg, 0 of 1 read)" in block
     assert agent.messages[-1]["content"] == block                    # last, after the due items
     assert "[work order]" in agent.messages[-2]["content"]
     _read(log, "exports/carve/jpg/a.jpg")
@@ -504,63 +558,350 @@ def test_the_class_blocks_readers_load_with_the_due_items_tools_in_one_load(run,
     assert {"table", "steg", "strings"} <= agent.toolbox.loaded      # the due item's namespace survived
 
 
-def test_a_refused_finding_defers_the_finish_alone_then_the_list_then_the_run_ends(run):
-    """Each open refused finding defers the finish once on its own line; the
-    next finish shows the open-work list; the one after ends the run. The
-    state is on the refusal's trace entry."""
+def _refuse(log, desc, objected="No other note exists.", gate="universal_from_truncated"):
     from core import middleware
-    root, log, agent, _events = run
-    log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
     before = len(log._entries)
-    desc = "README_RESTORE.txt on CORP-WS01 names 203.0.113.7. No other note exists."
     middleware._trace_success_baseline(
         "misc_record_finding", 0.1, before,
-        result={"success": False, "gate": "universal_from_truncated", "detail_gate": "universal_from_truncated",
-                "error": "refused", "description": desc, "objected_sentences": ["No other note exists."]},
+        result={"success": False, "gate": gate, "detail_gate": gate, "error": "refused", "description": desc,
+                "objected_sentences": [objected] if objected else []},
         args={"description": desc, "confidence": "LIKELY"})
-    rid = log._entries[-1]["call_id"]
+    return log._entries[-1]["call_id"]
+
+
+def test_one_deferral_names_every_refused_finding_with_the_open_work_then_the_run_ends(run):
+    """Every open refused finding comes in the first deferral, each with its
+    step and its objected sentence, and alone: no ready read stands beside
+    them; all are marked at once. A finish right after ends the run. After a
+    model call that moved nothing, one deferral lists them before the rest
+    and the due reads; the next finish with nothing new ends the run; a new
+    refusal after a model call defers once more, naming it."""
+    root, log, agent, _events = run
+    log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    ids = [_refuse(log, f"README_RESTORE.txt on CORP-WS0{i} names 203.0.113.{i}. No other note exists.")
+           for i in (1, 2, 3)]
     first = agent._finish_coverage_check(wall_expired=False)
-    assert first.startswith("atlas_finish deferred for one refused finding") and f"call {rid}" in first
-    assert "\n" not in first and "strings_read_text" not in first
-    assert log.index().by_call_id[rid]["finish_deferred"] is True
+    assert first.startswith("atlas_finish deferred: work is still open")
+    assert agent.FINISH_REFUSED_HEAD in first and agent.FINISH_REST_HEAD not in first
+    assert "strings_read_text" not in first
+    for rid in ids:
+        assert f"call {rid} (universal_from_truncated)" in first
+        assert f'claim.supersede(old_id="{rid}", reason="<why>")' in first
+        assert log.index().by_call_id[rid]["finish_deferred"] is True
+    assert first.count('Objected: "No other note exists."') == 3
+    assert agent._finish_coverage_check(wall_expired=False) == ""
+    agent._model_calls = getattr(agent, "_model_calls", 0) + 1
+    whole = agent._finish_coverage_check(wall_expired=False)                  # nothing moved: the whole list, once
+    assert whole.index(agent.FINISH_REFUSED_HEAD) < whole.index(agent.FINISH_REST_HEAD) < whole.index("strings_read_text")
+    for rid in ids:
+        assert f"call {rid} (universal_from_truncated)" in whole
+        assert f'claim.supersede(old_id="{rid}", reason="<why>")' in whole
+    assert agent._finish_coverage_check(wall_expired=False) == ""
+    agent._model_calls += 1
+    assert agent._finish_coverage_check(wall_expired=False) == ""             # nothing new
+    late = _refuse(log, "A second note on CORP-WS04 names 203.0.113.9. No other note exists.")
+    agent._model_calls += 1
+    again = agent._finish_coverage_check(wall_expired=False)
+    assert again.startswith("atlas_finish deferred: work is still open") and f"call {late} " in again
+
+
+def test_the_same_refused_text_again_is_not_pending_and_a_reworded_one_is(run):
+    """The refused finding's deferral state belongs to its text: the same
+    text refused again is listed with the open work but marks nothing new;
+    a reworded finding is a new one."""
+    from core import work_order as W
+    root, log, agent, _events = run
+    log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    desc = "README_RESTORE.txt on CORP-WS01 names 203.0.113.7. No other note exists."
+    _refuse(log, desc)
+    assert agent._finish_coverage_check(wall_expired=False).startswith("atlas_finish deferred: work is still open")
+    _refuse(log, desc)
+    agent._model_calls = getattr(agent, "_model_calls", 0) + 1
+    assert W.refused_pending(log, W.open_work(log, str(root))["refused"]) == []
+    assert agent._finish_coverage_check(wall_expired=False).startswith("atlas_finish deferred: work is still open")
+    _refuse(log, "README_RESTORE.txt on CORP-WS01 names 203.0.113.7 and 0042-7781. No other note exists.")
+    agent._model_calls += 1
+    assert len(W.refused_pending(log, W.open_work(log, str(root))["refused"])) == 1
+    assert agent._finish_coverage_check(wall_expired=False).startswith("atlas_finish deferred: work is still open")
+
+
+NOTE_R = "README_RESTORE.txt on CORP-WS01 names 203.0.113.7. No other note exists."
+
+
+def _read_due(agent, log, path=CSV):
+    """A model call that reads a due item's target: traced, closed by the
+    loop's closing rule, counted as model work."""
+    mark = agent._trace_length()
+    _read(log, path)
+    agent._close_work_items("strings_strings_read_text", {"file": path}, mark)
+    agent._model_calls = getattr(agent, "_model_calls", 0) + 1
+
+
+def _withdraw(log, rid, reason):
+    """claim.supersede on a refused finding, as the wrapped tool leaves it
+    (one no gate named a sentence of: nothing unobjected is lost with it)."""
+    from core import middleware
+    from tools.claim_tools import _withdraw_refused
+    before = len(log._entries)
+    result = _withdraw_refused(str(rid), "", reason)
+    assert result["success"] is True
+    middleware._trace_success_baseline("claim_supersede", 0.1, before, result=result,
+                                       args={"old_id": str(rid), "new_id": "", "reason": reason})
+
+
+def _led(agent, text) -> bool:
+    """The deferral that lists the refused findings alone."""
+    return (text.startswith(agent.FINISH_HEAD) and agent.FINISH_REFUSED_HEAD in text
+            and agent.FINISH_REST_HEAD not in text and "[work order]" not in text)
+
+
+def test_with_a_refused_finding_open_the_deferral_lists_the_refused_findings_alone(run):
+    """A refused finding and a due read: the deferral holds the refused
+    finding in full and the rest as counts, with no ready call; the due
+    item is neither counted as shown nor named, so the whole list can still
+    show it."""
+    root, log, agent, _events = run
+    item = log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    rid = _refuse(log, NOTE_R)
+    first = agent._finish_coverage_check(wall_expired=False)
+    assert _led(agent, first) and f"- call {rid} (universal_from_truncated)" in first
+    assert "strings_read_text" not in first and f"#{item['call_id']} " not in first
+    assert first.endswith("2. The rest of the open work, not listed here: 2 question part(s) in 2 question(s) "
+                          "(task-0001 the question; task-0002 the question); 1 planned read(s) due. Once the "
+                          "refused findings above are handled, atlas_finish lists it.")
+    assert item["presented"] == 0 and agent._finish_shown == []
+    assert agent._finish_named == {("refused", rid)}
+    assert agent._closing_stage() is True
+
+
+def test_every_finish_after_a_read_lists_the_refused_findings_again_until_they_are_handled(run):
+    """The reads stand in front of the model every turn; so does the
+    refused finding at every finish the open work moved before, while a
+    finish with no call since the last deferral ends the run."""
+    root, log, agent, _events = run
+    (root / "evidence" / "y.txt").write_text("y", encoding="utf-8")
+    log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    log.add_work_item("plan", ["task-0002"], "strings_read_text", {"path": "evidence/y.txt"}, "y")
+    rid = _refuse(log, NOTE_R, objected="")
+    assert "2 planned read(s) due" in agent._finish_coverage_check(wall_expired=False)
+    _read_due(agent, log)
     second = agent._finish_coverage_check(wall_expired=False)
-    assert second.startswith("atlas_finish deferred: work is still open") and "strings_read_text" in second
+    assert _led(agent, second) and f"- call {rid} " in second and "1 planned read(s) due" in second
+    assert agent._finish_coverage_check(wall_expired=False) == ""            # no call since: the run ends
+    _read_due(agent, log, "evidence/y.txt")
+    third = agent._finish_coverage_check(wall_expired=False)
+    assert _led(agent, third) and f"- call {rid} " in third and "planned read(s) due" not in third
+    _withdraw(log, rid, "no cited output shows another note or its absence")
+    agent._model_calls += 1
+    rest = agent._finish_coverage_check(wall_expired=False)                  # handled: the rest, without it
+    assert rest.startswith(agent.FINISH_HEAD) and "Refused" not in rest and "task-0001: read evidence for" in rest
+
+
+@pytest.mark.parametrize("handle", ["record", "withdraw"])
+def test_a_handled_refused_finding_gives_way_to_the_rest_with_the_due_block_then_the_run_ends(run, handle):
+    root, log, agent, _events = run
+    item = log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    rid = _refuse(log, NOTE_R, objected="")
+    assert _led(agent, agent._finish_coverage_check(wall_expired=False))
+    if handle == "record":
+        log.record_finding("README_RESTORE.txt on CORP-WS01 names 203.0.113.7.", "LIKELY", "strings",
+                           _read(log, "evidence/note.txt"), "")
+    else:
+        _withdraw(log, rid, "no cited output shows another note or its absence")
+    agent._model_calls = getattr(agent, "_model_calls", 0) + 1
+    rest = agent._finish_coverage_check(wall_expired=False)
+    assert rest.startswith(agent.FINISH_HEAD) and f"call {rid} " not in rest and agent.FINISH_REFUSED_HEAD not in rest
+    assert "task-0001: read evidence for" in rest and f"#{item['call_id']} " in rest and "strings_read_text" in rest
+    assert agent._finish_coverage_check(wall_expired=False) == ""
+    agent._model_calls += 1
+    assert agent._finish_coverage_check(wall_expired=False) == ""            # every key named: it passes
+
+
+def test_calls_that_move_nothing_get_the_whole_list_once_and_then_the_run_ends(run):
+    """Termination is behaviour: the refused findings' own deferral comes
+    again only when the open work moved. A call that moves nothing gets the
+    whole list once (it names every key), and the finish after a further
+    such call passes."""
+    root, log, agent, _events = run
+    log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    rid = _refuse(log, NOTE_R)
+    assert _led(agent, agent._finish_coverage_check(wall_expired=False))
+    agent._model_calls = getattr(agent, "_model_calls", 0) + 1                # a call that moves nothing
+    whole = agent._finish_coverage_check(wall_expired=False)
+    assert not _led(agent, whole) and f"call {rid} " in whole and agent.FINISH_REST_HEAD in whole
+    assert "strings_read_text" in whole
+    agent._model_calls += 1                                                   # a further one
+    assert agent._finish_coverage_check(wall_expired=False) == ""
+    assert W_refused(log, root) == [rid]                                      # still open: its report gap line
+
+
+def W_refused(log, root):
+    from core import work_order as W
+    return [r["call_id"] for r in W.open_work(log, str(root))["refused"]]
+
+
+def test_a_refused_finding_alone_defers_once(run, tmp_path):
+    """With nothing else open, a call that moves nothing leaves nothing
+    unnamed: the finish passes."""
+    root, log, agent, _events = run
+    (root / ".atlas" / "investigation_tasks.json").write_text(json.dumps({"tasks": []}), encoding="utf-8")
+    _refuse(log, NOTE_R)
+    first = agent._finish_coverage_check(wall_expired=False)
+    assert _led(agent, first) and "2. The rest" not in first
+    agent._model_calls = getattr(agent, "_model_calls", 0) + 1
     assert agent._finish_coverage_check(wall_expired=False) == ""
 
 
-def test_the_same_refused_text_again_does_not_re_arm_its_own_deferral(run):
-    """The own deferral belongs to the finding's text: the same text refused
-    again goes to the open-work list at the next finish; a reworded finding
-    is a new one and gets its own deferral once."""
-    from core import middleware
+def test_a_partial_cover_and_the_same_text_refused_again_are_movement(run):
+    root, log, agent, _events = run
+    rid = _refuse(log, NOTE_R)
+    first = agent._finish_coverage_check(wall_expired=False)
+    assert "not yet on the record: 203.0.113.7, ip=203.0.113.7, readme_restore.txt, ws01. Objected" in first
+    log.record_finding("README_RESTORE.txt is on CORP-WS01.", "LIKELY", "strings", _read(log, "evidence/note.txt"), "")
+    agent._model_calls = getattr(agent, "_model_calls", 0) + 1
+    second = agent._finish_coverage_check(wall_expired=False)                 # its missing names shrank
+    assert _led(agent, second) and f"- call {rid} " in second
+    assert "not yet on the record: 203.0.113.7, ip=203.0.113.7. Objected" in second
+    again = _refuse(log, NOTE_R)                                              # the same text: a new call
+    agent._model_calls += 1
+    third = agent._finish_coverage_check(wall_expired=False)
+    assert _led(agent, third) and f"- call {again} " in third and f"call {rid} " not in third
+
+
+def test_the_refused_findings_deferral_counts_every_kind_of_the_rest_and_keeps_the_class_clause(run, monkeypatch):
+    """No kind of open work goes unsaid at a finish that lists the refused
+    findings alone: each has its count, the open parts their ids; with a
+    class undecided the head keeps the clause on how the run then ends; and
+    atlas_finish is named only as the step after the handling."""
+    from core import work_order as W
+    root, log, agent, _events = run
+    _carve(root, log)
+    log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    monkeypatch.setattr(W, "parsed_outputs", lambda _case: [
+        {"output": "analysis/evtx_csv/CORP-WS01.csv", "no_rows": False, "overwritten": False,
+         "classes": ["CORP-WS01: Windows event logs"], "filters": []}])
+    monkeypatch.setattr(W, "open_points", lambda _log, _case: [{"id": "P1", "state": "open", "step": "read it"}])
+    monkeypatch.setattr(W, "open_classes", lambda _case: [
+        {"label": "Prefetch", "tier": "cheap", "hosts": [("CORP-WS01", 3, "CORP-WS01|prefetch", "cheap"),
+                                                         ("CORP-WS02", 1, "CORP-WS02|prefetch", "cheap")]}])
+    rid = _refuse(log, NOTE_R)
+    first = agent._finish_coverage_check(wall_expired=False)
+    assert first.startswith(agent.FINISH_HEAD + agent.FINISH_CLASS_CLAUSE) and f"- call {rid} " in first
+    line = first.split("\n")[-1]
+    assert line == ("2. The rest of the open work, not listed here: 2 question part(s) in 2 question(s) (task-0001 "
+                    "the question; task-0002 the question); 1 planned read(s) due; 2 unread file class(es) in 1 "
+                    "extracted output(s); 1 parsed class(es) no row of which was looked at; 1 review point(s) not "
+                    "established; 2 content class(es) on 2 host(s) with neither a read nor a reason. Once the "
+                    "refused findings above are handled, atlas_finish lists it.")
+    assert W.CLASS_HEAD not in first and "exports/carve" not in first      # counted, never listed
+    assert not getattr(agent, "_finish_classes_named", None)               # the classes are not named yet
+
+
+class _ClaimToolbox(_LoadingToolbox):
+    def __init__(self):
+        from types import SimpleNamespace as NS
+        super().__init__()
+        self.tools["claim_supersede"] = NS(namespace="claim", listed="claim_supersede")
+
+
+def test_the_withdraw_call_the_refused_lines_name_loads_with_the_deferral_and_stays_for_the_turn(run, monkeypatch):
+    """claim.supersede is each refused line's way out, and its namespace is
+    in neither the core set nor the control plane: the deferral loads it,
+    and the turn's one load keeps it while the standing line names it."""
+    from agent.toolbox import CONTROL_TOOLS, CORE_NAMESPACES
+    assert "claim" not in CORE_NAMESPACES and "claim_supersede" not in CONTROL_TOOLS
+    root, log, agent, _events = run
+    monkeypatch.setenv("ATLAS_TOOL_ARRAY_STABLE", "0")
+    agent.toolbox = _ClaimToolbox()
+    agent._tools_ok_at = 0
+    log.add_work_item("plan", ["task-0001"], "table_grep", {"path": CSV, "pattern": "jane.doe"}, "x")
+    _refuse(log, NOTE_R)
+    assert agent._finish_coverage_check(wall_expired=False) != ""
+    assert agent.toolbox.loads[0]["wanted"] == ["claim"] and "claim" in agent.toolbox.loaded
+    agent._work_order_turn(2, False)
+    assert agent.toolbox.loads[-1]["keep"] == ["table", "claim"] and "claim" in agent.toolbox.loaded
+
+
+def test_the_refused_findings_line_heads_the_closing_stages_last_block(run):
+    """From the first deferral on, while a refused finding is open, the
+    turn's last block opens with the line that puts the refused findings
+    before any read: the work-order block, or the class block when one
+    stands (then the work-order block before it carries none). Before the
+    closing stage and once none is open, there is no line."""
     root, log, agent, _events = run
     log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    rid = _refuse(log, NOTE_R, objected="")
+    line = (f"Before any read listed above or below, handle the refused findings: 1 refused finding(s) not recorded "
+            f"again (calls {rid}): record each again, or withdraw it with "
+            'claim.supersede(old_id="<call>", reason=...).')
+    agent._work_order_turn(1, False)
+    assert agent.REFUSED_STANDING not in agent.messages[-1]["content"]        # not closing yet
+    assert agent._finish_coverage_check(wall_expired=False) != ""
+    agent._work_order_turn(2, False)
+    last = agent.messages[-1]["content"]
+    assert last.startswith(line + "\n[work order]") and last.index(line) < last.index("strings_read_text")
+    _carve(root, log)                                                         # an unread class: the class block stands
+    agent._work_order_turn(3, False)
+    order, classes = agent.messages[-2]["content"], agent.messages[-1]["content"]
+    assert order.startswith("[work order]") and agent.REFUSED_STANDING not in order
+    assert classes.startswith(line + "\nExtracted file classes no call has read")
+    assert classes.index(line) < classes.index('read "exports/carve/')        # before any ready read
+    _withdraw(log, rid, "no cited output shows another note or its absence")
+    agent._work_order_turn(4, False)
+    assert not [m for m in agent.messages[-2:] if agent.REFUSED_STANDING in m["content"]]
+    assert agent.messages[-1]["content"].startswith("Extracted file classes no call has read")
 
-    def refuse(desc):
-        before = len(log._entries)
-        middleware._trace_success_baseline(
-            "misc_record_finding", 0.1, before,
-            result={"success": False, "gate": "universal_from_truncated", "detail_gate": "universal_from_truncated",
-                    "error": "refused", "description": desc, "objected_sentences": ["No other note exists."]},
-            args={"description": desc, "confidence": "LIKELY"})
-    desc = "README_RESTORE.txt on CORP-WS01 names 203.0.113.7. No other note exists."
-    refuse(desc)
-    assert agent._finish_coverage_check(wall_expired=False).startswith("atlas_finish deferred for one refused")
-    refuse(desc)
-    agent._model_calls = getattr(agent, "_model_calls", 0) + 1
-    assert agent._finish_coverage_check(wall_expired=False).startswith("atlas_finish deferred: work is still open")
-    refuse("README_RESTORE.txt on CORP-WS01 names 203.0.113.7 and 0042-7781. No other note exists.")
-    agent._model_calls += 1
-    assert agent._finish_coverage_check(wall_expired=False).startswith("atlas_finish deferred for one refused")
+
+def test_the_refused_findings_line_stands_alone_when_no_read_is_due(run):
+    """Every read done and no class open: the turn's block is the line on
+    the refused findings by itself, so a model that works on without
+    finishing still has them last in front of it; handled, the block goes."""
+    root, log, agent, _events = run
+    rid = _refuse(log, NOTE_R, objected="")
+    assert _led(agent, agent._finish_coverage_check(wall_expired=False))
+    agent._work_order_turn(2, False)
+    last = agent.messages[-1]["content"]
+    assert last.startswith(agent.REFUSED_STANDING + f"1 refused finding(s) not recorded again (calls {rid})")
+    assert "[work order]" not in last and "Run these next" not in last
+    _withdraw(log, rid, "no cited output shows another note or its absence")
+    agent._work_order_turn(3, False)
+    assert not [m for m in agent.messages if agent.REFUSED_STANDING in (m.get("content") or "")]
 
 
-def test_parsed_outputs_defer_the_finish_once_per_set_after_the_refused_findings(run, monkeypatch):
-    """Refused findings first, then one deferral naming every parsed output
-    no row of which was looked at (each with its query step), then the
-    open-work list, then the run ends. The same outputs again do not defer
-    again; a new output defers once more, naming them all. A class no
-    output holds a row of has no query step and stays on the list."""
-    from core import middleware
+def test_the_close_out_holds_for_the_refused_findings_then_the_whole_list_then_closes(run):
+    """A model that never calls atlas_finish gets the same steps from the
+    close-out: the refused findings under a head that names them as the
+    next step; after a call that moved nothing the whole list; and the turn
+    after a further such call is closed out."""
+    from core import work_order as W
+    root, log, agent, events = run
+    log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    rid = _refuse(log, NOTE_R)
+
+    def reply():
+        agent._model_calls = getattr(agent, "_model_calls", 0) + 1
+        agent._model_replies = getattr(agent, "_model_replies", 0) + 1
+    reply()
+    assert agent._close_out_held(2, wall_expired=False) is True
+    shown = agent.messages[-1]["content"]
+    assert shown.startswith(W.CLOSE_OUT_HEAD + " Next: handle the refused findings listed first below")
+    assert "Next: read" not in shown and _led(agent, shown.split("\n", 1)[1]) and f"- call {rid} " in shown
+    reply()                                                                   # a call that moved nothing
+    assert agent._close_out_held(3, wall_expired=False) is True
+    whole = agent.messages[-1]["content"]
+    assert agent.FINISH_REST_HEAD in whole and "strings_read_text" in whole and f"- call {rid} " in whole
+    reply()                                                                   # a further one: nothing left to name
+    assert agent._close_out_held(4, wall_expired=False) is False
+    assert [e["event"] for e in events if e["event"].startswith("close_out")] == ["close_out_deferred"] * 2
+
+
+def test_parsed_outputs_come_in_the_one_deferral_once_per_set(run, monkeypatch):
+    """While a refused finding is open the parsed outputs no row of which
+    was looked at are counted in its deferral and not marked; the whole
+    list names them with the refused findings and the due reads, each with
+    its query step; a class no output holds a row of says so. With the
+    refused finding withdrawn, the same outputs again defer nothing; a new
+    output after a model call defers once more, naming them all."""
     from core import work_order as W
     root, log, agent, _events = run
     outs = [{"output": "analysis/evtx_csv/CORP-WS01.csv", "no_rows": False, "overwritten": False,
@@ -569,28 +910,166 @@ def test_parsed_outputs_defer_the_finish_once_per_set_after_the_refused_findings
              "filters": ["event ids 4720"]}]
     monkeypatch.setattr(W, "parsed_outputs", lambda _case: list(outs))
     log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
-    before = len(log._entries)
-    desc = "README_RESTORE.txt on CORP-WS01 names 203.0.113.7. No other note exists."
-    middleware._trace_success_baseline(
-        "misc_record_finding", 0.1, before,
-        result={"success": False, "gate": "universal_from_truncated", "detail_gate": "universal_from_truncated",
-                "error": "refused", "description": desc, "objected_sentences": ["No other note exists."]},
-        args={"description": desc, "confidence": "LIKELY"})
-    assert agent._finish_coverage_check(wall_expired=False).startswith("atlas_finish deferred for one refused")
-    parsed = agent._finish_coverage_check(wall_expired=False)
-    assert parsed.startswith("atlas_finish deferred for the parsed outputs no row of which was looked at")
-    assert '- query "analysis/evtx_csv/CORP-WS01.csv": 1 class(es) (parsed with event ids 4624 only)' in parsed
-    assert "strings_read_text" not in parsed and "4720" not in parsed
-    listed = agent._finish_coverage_check(wall_expired=False)
-    assert listed.startswith("atlas_finish deferred: work is still open") and "0 rows matched event ids 4720" in listed
-    assert agent._finish_coverage_check(wall_expired=False) == ""
-    _read(log)
+    rid = _refuse(log, "README_RESTORE.txt on CORP-WS01 names 203.0.113.7. No other note exists.", objected="")
+    led = agent._finish_coverage_check(wall_expired=False)
+    assert f"call {rid} " in led and W.PARSED_HEAD not in led and "evtx_csv" not in led
+    assert "2 parsed class(es) no row of which was looked at" in led
+    assert W.parsed_pending(log, W.open_work(log, str(root))["parsed"])   # counted, not marked as named
     agent._model_calls = getattr(agent, "_model_calls", 0) + 1
+    first = agent._finish_coverage_check(wall_expired=False)
+    assert f"call {rid} " in first and W.PARSED_HEAD in first
+    assert '- "analysis/evtx_csv/CORP-WS01.csv": 1 class(es) (parsed with event ids 4624 only)' in first
+    assert "0 rows matched event ids 4720" in first and "strings_read_text" in first
+    assert agent._finish_coverage_check(wall_expired=False) == ""
+    _withdraw(log, rid, "no cited output shows another note or its absence")
+    _read(log)
+    agent._model_calls += 1
     assert agent._finish_coverage_check(wall_expired=False) == ""          # the same outputs: no new deferral
     outs.append({"output": "analysis/evtx_csv/CORP-WS02.csv", "no_rows": False, "overwritten": False,
                  "classes": ["CORP-WS02: Windows event logs"], "filters": []})
     agent._model_calls += 1
     again = agent._finish_coverage_check(wall_expired=False)
-    assert again.startswith("atlas_finish deferred for the parsed outputs")
     assert '"analysis/evtx_csv/CORP-WS01.csv"' in again and '"analysis/evtx_csv/CORP-WS02.csv"' in again
-    assert not agent._finish_coverage_check(wall_expired=False).startswith("atlas_finish deferred for the parsed")
+
+
+def test_a_next_page_is_movement_and_the_same_page_again_is_none(run):
+    root, log, agent, _events = run
+    evtx = "evidence/Security.evtx"
+    (root / evtx).write_bytes(b"ElfFile\x00")
+    item = log.add_work_item("plan", ["task-0001"], "misc_evtx_filter", {"path": evtx}, "x")
+
+    def page(to):
+        scan = {"file": str((root / evtx).resolve()), "tool": "misc.evtx_filter", "query": {"event_ids": "4624"},
+                "args": {"evtx_path": evtx, "event_ids": "4624"}, "from": [0, 0], "to": list(to), "end": False,
+                "done": None, "total": None}
+        mark = agent._trace_length()
+        cid = log.record_tool_call(f"<py>:evtx_filter {evtx}", True, True, 0, 0, stdout_excerpt="x", scan=scan)
+        log.annotate_tool_call(cid, args=json.dumps({"evtx_path": evtx, "event_ids": "4624"}))
+        agent._close_work_items("misc_evtx_filter", {"evtx_path": evtx}, mark)
+    page((1, 1))
+    assert item["status"] == "due" and agent._wo_moved == {item["call_id"]}
+    agent._wo_moved = set()
+    page((1, 1))
+    assert agent._wo_moved == set()
+    page((2, 0))
+    assert agent._wo_moved == {item["call_id"]}
+
+
+def test_the_parser_a_read_in_part_goes_on_with_is_listed_for_the_turn(run, monkeypatch):
+    root, log, agent, _events = run
+    monkeypatch.setattr("tools.tool_capabilities._not_installed", lambda: set())
+    evtx = "evidence/Security.evtx"
+    (root / evtx).write_bytes(b"ElfFile\x00")
+    item = log.add_work_item("plan", ["task-0001"], "misc_evtx_filter", {"path": evtx}, "x")
+    scan = {"file": str((root / evtx).resolve()), "tool": "misc.evtx_filter", "query": {"event_ids": "4624"},
+            "args": {"evtx_path": evtx, "event_ids": "4624"}, "from": [0, 0], "to": [1, 1], "end": False,
+            "done": 11, "total": 30, "step": 11, "whole": "ez.evtxecmd"}
+    mark = agent._trace_length()
+    cid = log.record_tool_call(f"<py>:evtx_filter {evtx}", True, True, 0, 0, stdout_excerpt="x", scan=scan)
+    log.annotate_tool_call(cid, args=json.dumps({"evtx_path": evtx, "event_ids": "4624"}))
+    agent._close_work_items("misc_evtx_filter", {"evtx_path": evtx}, mark)
+    asked: list = []
+    agent._load_namespaces_for = lambda refs, turn=None: asked.append(list(refs)) or []
+    agent._work_order_turn(1, False)
+    assert item["status"] == "due" and len(asked[-1]) == 2 and asked[-1][1] == "ez_evtxecmd"
+    monkeypatch.setattr("tools.tool_capabilities._not_installed", lambda: {"ez.evtxecmd"})
+    agent._work_order_turn(2, False)
+    assert "ez_evtxecmd" not in asked[-1]
+
+
+def test_the_finish_names_only_the_due_items_its_block_showed(run):
+    """The deferral's block holds BLOCK_ITEMS: a due item it did not show is
+    not named, so after model work the next deferral lists the rest alone,
+    and the finish passes once every item was shown; called again right
+    away it always passes."""
+    from core import work_order as W
+    root, log, agent, _events = run
+    items = []
+    for k in range(1, 10):
+        (root / "evidence" / f"f{k}.txt").write_text("x", encoding="utf-8")
+        items.append(log.add_work_item("plan", ["task-0001"], "strings_read_text",
+                                       {"path": f"evidence/f{k}.txt"}, f"read file {k} " * 4))
+    first = agent._finish_coverage_check(wall_expired=False)
+    shown = [i["call_id"] for i in items if f"#{i['call_id']} " in first]
+    assert len(shown) == W.BLOCK_ITEMS and "3 more due" in first
+    assert {k[1] for k in agent._finish_named if k[0] == "item"} == set(shown)
+    assert [i["presented"] for i in items] == [1] * 6 + [0] * 3
+    assert agent._finish_coverage_check(wall_expired=False) == ""            # called again right away: ends
+    agent._model_calls = getattr(agent, "_model_calls", 0) + 1
+    second = agent._finish_coverage_check(wall_expired=False)
+    rest = [i["call_id"] for i in items if i["call_id"] not in shown]
+    order = sorted((second.index(f"#{i['call_id']} "), i["call_id"]) for i in items if f"#{i['call_id']} " in second)
+    assert [cid for _at, cid in order] == rest and "6 more due" in second   # the items not shown yet, alone
+    assert {k[1] for k in agent._finish_named if k[0] == "item"} == {i["call_id"] for i in items}
+    agent._model_calls += 1
+    assert agent._finish_coverage_check(wall_expired=False) == ""            # every item shown once: passes
+
+
+def test_the_turn_after_a_deferral_lists_its_items_until_the_model_calls(run):
+    """The turn's block comes last: with no model call since a deferral it
+    lists the deferral's items alone, so a rank-order list never stands
+    below the deferral's; after a call it is the rank order again."""
+    root, log, agent, _events = run
+    items = []
+    for k in range(1, 10):
+        (root / "evidence" / f"f{k}.txt").write_text("x", encoding="utf-8")
+        items.append(log.add_work_item("plan", ["task-0001"], "strings_read_text",
+                                       {"path": f"evidence/f{k}.txt"}, f"read file {k} " * 4))
+    ids = [i["call_id"] for i in items]
+    agent._work_order_turn(1, False)
+    assert agent._wo_shown == ids[:6]
+    agent._model_calls = getattr(agent, "_model_calls", 0) + 1
+    assert agent._finish_coverage_check(wall_expired=False) != ""
+    agent._model_calls += 1
+    second = agent._finish_coverage_check(wall_expired=False)
+    assert agent._finish_shown == ids[6:] and f"#{ids[0]} " not in second
+    agent._work_order_turn(2, False)
+    assert agent._wo_shown == ids[6:]                                        # no call yet: the deferral's items
+    agent._model_calls += 1
+    agent._work_order_turn(3, False)
+    assert agent._wo_shown == ids[:6]                                        # after a call: the rank order
+
+
+def test_the_finish_keeps_its_block_when_the_counts_write_fails(run, monkeypatch):
+    """The showing's count is written apart from the block: a trace that
+    cannot be written loses the count, never the block or its naming."""
+    from core import work_order as W
+    root, log, agent, _events = run
+    items = [log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": f"evidence/f{k}.txt"},
+                               f"read file {k} " * 4) for k in range(1, 10)]
+    for k in range(1, 10):
+        (root / "evidence" / f"f{k}.txt").write_text("x", encoding="utf-8")
+
+    def failing(*_a, **_k):
+        raise OSError("read-only")
+    monkeypatch.setattr("core.work_order.mark_presented", failing)
+    text = agent._finish_coverage_check(wall_expired=False)
+    shown = [i["call_id"] for i in items if f"#{i['call_id']} " in text]
+    assert len(shown) == W.BLOCK_ITEMS and "3 more due" in text
+    assert {k[1] for k in agent._finish_named if k[0] == "item"} == set(shown)
+    assert [i["presented"] for i in items] == [0] * 9
+
+
+def test_a_turn_writes_the_trace_once_for_its_counts(run, monkeypatch):
+    """The unattended pass (before the block, which ranks on it) and the
+    shown pass (after it) reach the trace in one write."""
+    _root, log, agent, _events = run
+    item = log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    agent._work_order_turn(1, False)
+    writes = []
+    monkeypatch.setattr(log, "_flush", lambda: writes.append(1))
+    agent._work_order_turn(2, False)
+    assert (item["presented"], item["unattended"]) == (2, 1) and len(writes) == 1
+
+
+def test_a_showing_counts_when_it_is_shown_and_unattended_at_the_next_turn(run):
+    from core import work_order as W
+    root, log, agent, _events = run
+    item = log.add_work_item("plan", ["task-0001"], "strings_read_text", {"path": CSV}, "x")
+    agent._work_order_turn(1, False)
+    assert (item["presented"], item["unattended"]) == (1, 0)                 # shown: counted now
+    agent._work_order_turn(2, False)
+    assert (item["presented"], item["unattended"]) == (2, 1)                 # not moved since: unattended once
+    assert agent._finish_coverage_check(wall_expired=False) != ""
+    assert (item["presented"], item["unattended"]) == (3, 1)                 # the deferral's block counts too
+    assert any("shown 3 times" in ln for ln in W.report_lines(log, str(root)))

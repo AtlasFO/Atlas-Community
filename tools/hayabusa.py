@@ -21,12 +21,12 @@ from pathlib import Path
 from shutil import which as _which
 from typing import Optional
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import run, output_safe, scale_timeout
 from core.paths import assert_output_safe, unique_output_stem
 
-mcp = FastMCP("hayabusa")
+mcp = ToolServer("hayabusa")
 
 _DEFAULT_HOME = Path.home() / ".local" / "share" / "atlas" / "hayabusa"
 
@@ -68,8 +68,8 @@ _MITRE_HINT = (
     "Check the IDs under techniques with correlate.mitre_validate and pass "
     "the valid ones to misc.record_finding(mitre_techniques=[...]); "
     "correlate.killchain_timeline orders findings by them. To add techniques "
-    "to a finding that is already recorded, record it again with "
-    "supersedes=<its call id> so the new record replaces the old one. For "
+    "to a finding that is already recorded, record it again in its words "
+    "with supersedes=<its call id> so the new record replaces the old one. For "
     "detections without technique tags, run correlate.mitre_map on the rule "
     "title."
 )
@@ -294,7 +294,7 @@ def status() -> dict:
             "healthy": not problems, "problems": problems}
 
 
-@mcp.tool()
+@mcp.tool(meta={"input_shape": "either"})
 @output_safe
 def triage(evtx_path: str, output_dir: str,
            min_level: str = "informational",

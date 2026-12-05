@@ -85,6 +85,31 @@ def test_a_case_with_no_findings_gets_the_partial_stub(tmp_path, monkeypatch):
     assert "## Limitations" in text
 
 
+@pytest.mark.parametrize("cached", [1, 0])
+def test_the_partial_stub_keeps_the_composed_answers(tmp_path, monkeypatch, cached):
+    """A stopped run composes its answers before the exit report is written
+    again; with no finding promoted the stub replaces the assembled body, and
+    the answers section the assembly built from composed answers stays in it.
+    Scaffold answers (no composed one used) stay out, as the rest of the body."""
+    case = _case(tmp_path, claims=0)
+    _no_projection(monkeypatch)
+    from core.report_projection import projection_dir
+    body = ("# Investigation Report\n\n## Answers to the Investigation Questions\n\n"
+            "**What happened?** The note on CORP-WS01 names 203.0.113.7 [p1].\n\n"
+            "## Scope and Evidence\n\nestate\n")
+
+    def _assembled(root, compose=True):
+        d = projection_dir(root)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "answers.json").write_text(json.dumps({"composed": 0, "cached": cached, "fallback": 0}),
+                                        encoding="utf-8")
+        return body
+    monkeypatch.setattr("core.report_assemble.assemble_client_report", _assembled)
+    text = Path(write_exit_report(case, "stop_requested", allow_llm=False)["path"]).read_text(encoding="utf-8")
+    assert "No findings were promoted" in text and "Scope and Evidence" not in text
+    assert ("203.0.113.7" in text) is bool(cached)
+
+
 def test_the_report_is_replaced_atomically(tmp_path, monkeypatch):
     """A reader never sees half a report: the text is written to a temp file
     in the same directory and moved into place in one step."""
@@ -567,3 +592,428 @@ def test_write_report_on_a_stale_projected_report_refreshes_it_and_exits_cleanly
     monkeypatch.setattr(inv, "project_report_from_state", _projection_stub)
     cli.cmd_write_report(types.SimpleNamespace(case=str(case), force=False, no_llm=False))   # no SystemExit
     assert out.read_text(encoding="utf-8").startswith("# Report") and "projected" in capsys.readouterr().err
+
+
+# ── the trace copy beside the reports is taken again at every ending ────────
+
+def _live_trace(case, monkeypatch):
+    """The process's log bound to the case's trace document."""
+    from core.execution_log import ExecutionLog
+    (case / "analysis").mkdir(exist_ok=True)
+    (case / "reports").mkdir(exist_ok=True)
+    log = ExecutionLog()
+    log.configure("T", str(case / "analysis" / "T_trace.json"), save_session=False)
+    monkeypatch.setattr("core.execution_log.log", log)
+    monkeypatch.setattr(report_exit, "_run_report_addons", lambda *_a: None)
+    return log
+
+
+def _json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_the_ending_takes_the_trace_copy_again_from_the_document(tmp_path, monkeypatch):
+    """The copy the model took early is replaced by the document as the last
+    flush wrote it, a second writer's entries included: those are written
+    through to the document and never enter this process's list. What the
+    ending itself records (a report's answer) is in the copy too."""
+    from core.execution_log import ExecutionLog
+    case = _case(tmp_path)
+    log = _live_trace(case, monkeypatch)
+    _no_projection(monkeypatch)
+    log.record_agent_message("note before the copy")
+    log.export(str(case / "reports" / "T_trace"))
+    other = ExecutionLog()
+    other.configure("T", str(case / "analysis" / "T_trace.json"), save_session=False)
+    other.record_agent_message("note of a second writer")
+    log.record_agent_message("note after the copy")
+    assert _json(case / "reports" / "T_trace.json")["entry_count"] == 1
+    write_exit_report(case, "finished", allow_llm=False)
+    doc, copy = _json(case / "analysis" / "T_trace.json"), _json(case / "reports" / "T_trace.json")
+    assert copy == doc and copy["entry_count"] == len(doc["entries"]) > len(log._entries) >= 2
+    assert set(copy) == {"schema_version", "case_id", "entry_count", "entries"}
+    md = (case / "reports" / "T_trace.md").read_text(encoding="utf-8")
+    assert "note of a second writer" in md and "note after the copy" in md
+
+
+@pytest.mark.parametrize("field", ["T", None, "../x"])
+def test_a_process_without_the_case_log_copies_the_document_on_disk(tmp_path, monkeypatch, field):
+    """The write-report path: no live log of this case. The copy is named
+    after the document's case id, after its file name when the field is
+    missing or is no plain file name."""
+    from core.execution_log import ExecutionLog
+    case = _case(tmp_path)
+    (tmp_path / "other" / "analysis").mkdir(parents=True)
+    elsewhere = ExecutionLog()
+    elsewhere.configure("O", str(tmp_path / "other" / "analysis" / "O_trace.json"), save_session=False)
+    elsewhere.record_agent_message("note of another case")
+    monkeypatch.setattr("core.execution_log.log", elsewhere)
+    monkeypatch.setattr(report_exit, "_run_report_addons", lambda *_a: None)
+    _no_projection(monkeypatch)
+    entries = [{"call_id": 1, "type": "investigation_narration", "ts": "2031-03-16T10:00:00+00:00",
+                "content": "note on disk"},
+               {"call_id": 2, "type": "investigation_narration", "ts": "2031-03-16T10:05:00+00:00",
+                "content": "second note on disk"}]
+    doc = {"schema_version": "2.0", "entry_count": 2, "entries": entries}
+    if field is not None:
+        doc["case_id"] = field
+    (case / "analysis").mkdir()
+    (case / "analysis" / "T_trace.json").write_text(json.dumps(doc), encoding="utf-8")
+    write_exit_report(case, "manual", allow_llm=False)
+    assert _json(case / "reports" / "T_trace.json") == {"schema_version": "2.0", "case_id": "T",
+                                                        "entry_count": 2, "entries": entries}
+    md = (case / "reports" / "T_trace.md").read_text(encoding="utf-8")
+    assert "second note on disk" in md and "note of another case" not in md
+    assert sorted(p.name for p in case.rglob("*_trace.*")) == ["T_trace.json", "T_trace.json", "T_trace.md"]
+
+
+def test_a_case_without_a_trace_gets_no_copy_and_the_same_result(tmp_path, monkeypatch):
+    from core.execution_log import ExecutionLog
+    case = _case(tmp_path)
+    monkeypatch.setattr("core.execution_log.log", ExecutionLog())
+    _no_projection(monkeypatch)
+    res = write_exit_report(case, "turn_cap", allow_llm=False)
+    assert res == {"written": True, "path": str(case / "reports" / "T_investigation_report.md"),
+                   "source": report_exit.EXIT_SOURCE_ASSEMBLED, "stage": "deterministic",
+                   "findings": 2, "upgraded": False}
+    assert not list((case / "reports").glob("*_trace.*"))
+
+
+@pytest.mark.parametrize("failure", [OSError("no space left"), KeyboardInterrupt()])
+def test_a_copy_that_cannot_be_written_leaves_the_earlier_one_and_the_ending_whole(tmp_path, monkeypatch, capsys,
+                                                                                   failure):
+    """Only the copy's own writes fail (an error, a second stop arriving
+    during it): the earlier copy stays byte for byte, the report is written
+    and the call returns what a run whose copy succeeds returns."""
+    case = _case(tmp_path)
+    log = _live_trace(case, monkeypatch)
+    _no_projection(monkeypatch)
+    log.record_agent_message("note before the copy")
+    log.export(str(case / "reports" / "T_trace"))
+    before = {n: (case / "reports" / n).read_bytes() for n in ("T_trace.json", "T_trace.md")}
+    log.record_agent_message("note after the copy")
+    real_replace = os.replace
+
+    def failing(src, dst, *a, **k):
+        if Path(dst).parent.name == "reports" and Path(dst).name.endswith(("_trace.json", "_trace.md")):
+            raise failure
+        return real_replace(src, dst, *a, **k)
+
+    def shown() -> set[str]:
+        return {p.name for p in (case / "reports").iterdir() if not p.name.startswith(".")}
+
+    with monkeypatch.context() as m:
+        m.setattr(report_exit.os, "replace", failing)
+        failed = write_exit_report(case, "stop_requested", allow_llm=False)
+    assert {n: (case / "reports" / n).read_bytes() for n in before} == before
+    assert "Written at run end (stop_requested)" in Path(failed["path"]).read_text(encoding="utf-8")
+    assert "the trace copy in reports/ was not written again" in capsys.readouterr().err
+    names = shown()
+    assert write_exit_report(case, "stop_requested", allow_llm=False) == failed
+    assert shown() == names and "T_trace.json" in names
+    assert _json(case / "reports" / "T_trace.json") == _json(case / "analysis" / "T_trace.json")
+    assert "note after the copy" in (case / "reports" / "T_trace.md").read_text(encoding="utf-8")
+
+
+def test_a_current_report_still_gets_the_trace_copy_taken_again(tmp_path, monkeypatch):
+    """The clean ending: the report is written and current, so nothing is
+    rewritten, and the entries recorded after the model's copy (the finish
+    call) are in the copy all the same."""
+    import core.execution_log as el
+    from core.report_projection import save_manifest
+    case = _case(tmp_path)
+    out = _deliverable(case, monkeypatch, "write_projected_final_report")
+    man = load_manifest(case)
+    man["last_assembled_at"] = "2031-03-16T11:00:00+00:00"
+    save_manifest(case, man)
+    _no_projection(monkeypatch)
+    el.log.export(str(case / "reports" / "T_trace"))
+    el.log.record_agent_message("note of the finish call")
+    assert write_exit_report(case, "finished", allow_llm=True) == {"written": False,
+                                                                   "skipped": "official_report_exists"}
+    assert out.read_text(encoding="utf-8").startswith("# The report")
+    assert _json(case / "reports" / "T_trace.json") == _json(case / "analysis" / "T_trace.json")
+    assert "note of the finish call" in (case / "reports" / "T_trace.md").read_text(encoding="utf-8")
+
+
+def test_the_second_write_of_a_stop_carries_what_was_recorded_between(tmp_path, monkeypatch):
+    case = _case(tmp_path)
+    log = _live_trace(case, monkeypatch)
+    _no_projection(monkeypatch)
+    log.record_agent_message("note before the stop")
+    write_exit_report(case, "stop_requested", allow_llm=False)
+    first = _json(case / "reports" / "T_trace.json")
+    assert first == _json(case / "analysis" / "T_trace.json")
+    assert "composed at the stop" not in (case / "reports" / "T_trace.md").read_text(encoding="utf-8")
+    log.record_agent_message("note of the answers composed at the stop")
+    write_exit_report(case, "stop_requested", allow_llm=False)
+    last = _json(case / "reports" / "T_trace.json")
+    assert last == _json(case / "analysis" / "T_trace.json") and last["entry_count"] > first["entry_count"]
+    assert "note of the answers composed at the stop" in (case / "reports" / "T_trace.md").read_text(encoding="utf-8")
+
+
+def test_entries_from_before_the_last_clear_are_not_copied(tmp_path, monkeypatch):
+    """A dead run's entries left in the document stay out of the copy, as
+    every reader of the trace leaves them out."""
+    from core.execution_log import ExecutionLog
+    case = _case(tmp_path)
+    monkeypatch.setattr("core.execution_log.log", ExecutionLog())
+    monkeypatch.setattr("core.execution_log.read_clear_marker_ts", lambda _root: "2031-03-16T10:02:00+00:00")
+    entries = [{"call_id": 1, "type": "investigation_narration", "ts": "2031-03-16T10:00:00+00:00",
+                "content": "note of the dead run"},
+               {"call_id": 2, "type": "investigation_narration", "ts": "2031-03-16T10:05:00+00:00",
+                "content": "note of this run"}]
+    (case / "analysis").mkdir()
+    (case / "analysis" / "T_trace.json").write_text(json.dumps(
+        {"schema_version": "2.0", "case_id": "T", "entry_count": 2, "entries": entries}), encoding="utf-8")
+    report_exit.export_case_trace(case)
+    assert _json(case / "reports" / "T_trace.json")["entries"] == entries[1:]
+    (case / "reports" / "T_trace.json").unlink()
+    monkeypatch.setattr("core.execution_log.read_clear_marker_ts", lambda _root: "2031-03-16T10:09:00+00:00")
+    report_exit.export_case_trace(case)                    # nothing of this run: no file
+    assert not (case / "reports" / "T_trace.json").exists()
+
+
+# ── one stage, bound to the file it is about ────────────────────────────────
+
+_BASIS = "Basis version — narrative pending"
+
+
+def _shown(case) -> tuple:
+    """The report the dashboard shows for the case and the stage it gives it."""
+    from dashboard import read_models as rm
+    st = rm.report_status(str(case))
+    return st.get("name"), st["report_stage"], st["report_label"]
+
+
+def _make_newest(path: Path, than: Path) -> None:
+    later = than.stat().st_mtime + 60
+    os.utime(path, (later, later))
+
+
+def _frozen(case, mover: str = "promotion") -> Path:
+    """reports/ moved into a snapshot folder, as a rerun does it."""
+    from core.report_snapshots import ensure_initial_report_layout, promote_rerun_snapshot
+    if mover == "migration":
+        return Path(ensure_initial_report_layout(case)["initial_report"])
+    return Path(promote_rerun_snapshot(case, run_id="run-0001", force_snapshot=True)["rerun_dir"])
+
+
+@pytest.mark.parametrize("left, stage, label", [(0, "complete", ""), (1, "deterministic", _BASIS),
+                                                (None, "deterministic", _BASIS)])
+def test_an_assembled_report_records_the_stage_of_the_file_it_wrote(tmp_path, monkeypatch, left, stage, label):
+    """The assembler is a writer of the deliverable record like the exit
+    path: the report it writes gets its own stage, complete once every
+    section is written, so the exit report's stage is not read onto it."""
+    from core.report_projection import assemble_report, regenerate_sections
+    case = _case(tmp_path)
+    _no_projection(monkeypatch)
+    write_exit_report(case, "turn_cap", allow_llm=False)
+    if left is not None:                       # None: no section was ever written
+        order = list(load_manifest(case)["section_order"])
+        gen = regenerate_sections(case, section_ids=order[left:], only_stale=False,
+                                  generator=lambda ctx, sec: f"## {ctx['title']}\n\nWritten for the test.\n")
+        assert not gen["errors"]
+    out = Path(assemble_report(case)["output_path"])
+    _make_newest(out, report_exit.exit_report_path(case))
+    man = load_manifest(case)
+    assert (man["report_stage"], man["report_stage_reason"], man["report_stage_path"]) == (stage, "assembled", str(out))
+    assert _shown(case) == (out.name, stage, label)
+
+
+def test_a_report_the_stage_does_not_name_carries_none(tmp_path, monkeypatch):
+    from dashboard import read_models as rm
+    case = _case(tmp_path)
+    _no_projection(monkeypatch)
+    write_exit_report(case, "turn_cap", allow_llm=False)
+    floor = report_exit.exit_report_path(case)
+    assert load_manifest(case)["report_stage_path"] == str(floor)
+    assert _shown(case) == (floor.name, "deterministic", _BASIS)
+    other = case / "reports" / "T_report.md"
+    other.write_text("# Written beside it\n" + "x" * 128, encoding="utf-8")
+    _make_newest(other, floor)
+    assert _shown(case) == ("T_report.md", None, "")
+    # Asked for the case, or of a manifest that names no file, the stage is read as before.
+    assert rm.report_stage(str(case))["report_label"] == _BASIS
+    from core.report_projection import save_manifest
+    man = load_manifest(case)
+    del man["report_stage_path"]
+    save_manifest(case, man)
+    assert _shown(case) == ("T_report.md", "deterministic", _BASIS)
+
+
+def test_an_html_rendering_leaves_the_stage_and_a_json_export_the_whole_record(tmp_path, monkeypatch):
+    """The stage belongs to the Markdown file a reader shows; an export of
+    the projection is not a report at all."""
+    from core.report_projection import assemble_report, manifest_path
+    case = _case(tmp_path)
+    _no_projection(monkeypatch)
+    write_exit_report(case, "turn_cap", allow_llm=False)
+    floor = report_exit.exit_report_path(case)
+    before = manifest_path(case).read_bytes()
+    assert assemble_report(case, fmt="json")["output_path"].endswith(".json")
+    assert manifest_path(case).read_bytes() == before
+    html = assemble_report(case, fmt="html")["output_path"]
+    man = load_manifest(case)
+    assert html.endswith(".html") and man["last_assembled_path"] == html and man["last_assembled_format"] == "html"
+    assert (man["report_stage"], man["report_stage_path"]) == ("deterministic", str(floor))
+    assert _shown(case) == (floor.name, "deterministic", _BASIS)
+
+
+def test_a_stage_recorded_without_a_path_names_the_deliverable_of_that_moment(tmp_path, monkeypatch):
+    from core.report_projection import assemble_report
+    case = _case(tmp_path)
+    _no_projection(monkeypatch)                # the upgrade fails
+    assert write_exit_report(case, "turn_cap", allow_llm=True)["stage"] == "upgrade_failed"
+    man = load_manifest(case)
+    assert (man["report_stage"], man["report_stage_path"]) == ("upgrade_failed", str(report_exit.exit_report_path(case)))
+    html = assemble_report(case, fmt="html")["output_path"]
+    report_exit.record_report_stage(case, report_exit.STAGE_STALE, "later")
+    assert load_manifest(case)["report_stage_path"] == html
+
+
+@pytest.mark.parametrize("mover", ["migration", "promotion"])
+def test_an_analyst_report_on_the_exit_reports_path_has_no_stage_in_reports_or_in_a_snapshot(tmp_path, monkeypatch,
+                                                                                              mover):
+    """In a one-host case the report tool writes onto the exit report's own
+    path. Its record is whole: no stage of the earlier write stays to be
+    read onto the analyst's report once a snapshot holds it."""
+    from core.investigation_state import record_deliverable
+    case = _case(tmp_path)
+    _no_projection(monkeypatch)
+    write_exit_report(case, "turn_cap", allow_llm=False)
+    out = report_exit.exit_report_path(case)
+    assert report_exit.case_report_path(case) == out and _shown(case) == (out.name, "deterministic", _BASIS)
+    text = "# The analyst's report\n" + "x" * 128
+    out.write_text(text, encoding="utf-8")
+    record_deliverable(case, str(out), source="write_projected_final_report", content=text)
+    man = load_manifest(case)
+    assert "report_stage" not in man and man["report_stage_path"] == str(out)
+    assert official_report_exists(case) is True and _shown(case) == (out.name, None, "")
+    snap = _frozen(case, mover)
+    assert (snap / out.name).is_file() and official_report_exists(case) is False
+    assert _shown(case) == (out.name, None, "")
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_a_host_report_leaves_the_stage_with_the_case_report(tmp_path, monkeypatch, named):
+    """A host's report is one deliverable of several: writing one, by the
+    report tool or by the assembler, neither clears nor takes the stage of
+    the case report, which a reader still shows first. So an exit report
+    keeps its note through a resumed run that writes host reports. The same
+    for a stage recorded without a file name."""
+    from core.investigation_state import record_deliverable
+    from core.report_projection import assemble_report, save_manifest
+    case = _case(tmp_path)
+    _no_projection(monkeypatch)
+    write_exit_report(case, "turn_cap", allow_llm=False)
+    floor = report_exit.exit_report_path(case)
+    if not named:
+        man = load_manifest(case)
+        del man["report_stage_path"]
+        save_manifest(case, man)
+
+    def stage_half() -> dict:
+        man = load_manifest(case)
+        return {k: man.get(k) for k in ("report_stage", "report_stage_at", "report_stage_reason", "report_stage_path")}
+    before = stage_half()
+    assert before["report_stage"] == "deterministic" and before["report_stage_path"] == (str(floor) if named else None)
+    host = case / "reports" / "host_CORP-DC01_report.md"
+    assert report_exit.is_host_deliverable(host, case)
+    text = "# One host\n" + "x" * 128
+    host.write_text(text, encoding="utf-8")
+    _make_newest(host, floor)
+    record_deliverable(case, str(host), source="write_projected_final_report", content=text)
+    assert load_manifest(case)["last_assembled_path"] == str(host) and stage_half() == before
+    assert _shown(case) == (floor.name, "deterministic", _BASIS)
+    assert assemble_report(case, output_path=str(host))["success"]
+    _make_newest(host, floor)
+    assert load_manifest(case)["last_assembled_path"] == str(host) and stage_half() == before
+    assert _shown(case) == (floor.name, "deterministic", _BASIS)
+
+
+def test_a_snapshot_copy_is_not_the_working_report_and_is_never_written(tmp_path, monkeypatch):
+    case = _case(tmp_path)
+    out = _deliverable(case, monkeypatch, "write_projected_final_report")
+    assert official_report_exists(case) is True
+    snap = _frozen(case) / out.name
+    frozen = snap.read_bytes()
+    assert Path(load_manifest(case)["last_assembled_path"]) == snap
+    assert official_report_exists(case) is False
+    _no_projection(monkeypatch)                # a finding is newer than the snapshot's report
+    assert report_exit.refresh_stale_report(case, "finished", allow_llm=True) == {}
+    assert snap.read_bytes() == frozen and load_manifest(case)["report_stage"] == "complete"
+    (case / "reports" / "estate_report.md").write_text("# Estate\n" + "x" * 128, encoding="utf-8")
+    assert official_report_exists(case) is True
+
+
+def test_a_rerun_after_a_promotion_owes_its_own_report(tmp_path, monkeypatch):
+    """Run status: the report a snapshot holds is the earlier run's. The
+    next run is asked for its report once, is not complete without one, and
+    the exit floor lands in reports/, never in the snapshot."""
+    from agent.loop import Agent
+    from core.investigation_exit import classify_finish_status
+    case = _case(tmp_path)
+    out = _deliverable(case, monkeypatch, "write_projected_final_report")
+    stub = types.SimpleNamespace(_tool_stats=[], case_dir=case)
+    stub._report_written = lambda: Agent._report_written(stub)
+
+    def status() -> str:
+        return classify_finish_status("finished", case_dir=case, report_written=stub._report_written(),
+                                      synthesize_ok=True, pre_report_ready=True)
+    assert status() == "complete"              # the run that wrote the report
+    snap = _frozen(case) / out.name
+    frozen = snap.read_bytes()
+    assert stub._report_written() is False and status() != "complete"
+    assert "no official final report" in Agent._finish_report_check(stub, wall_expired=False)
+    assert Agent._finish_report_check(stub, wall_expired=False) == ""
+    _no_projection(monkeypatch)
+    res = write_exit_report(case, "finished", allow_llm=False)
+    floor = report_exit.exit_report_path(case)
+    assert res["written"] is True and res["path"] == str(floor) and floor.parent == case / "reports"
+    assert floor.is_file() and snap.read_bytes() == frozen
+    man = load_manifest(case)
+    assert man["last_assembled_path"] == man["report_stage_path"] == str(floor)
+    assert _shown(case) == (floor.name, "deterministic", _BASIS)
+
+
+def test_a_stale_deliverable_that_is_not_markdown_is_never_written_over(tmp_path, monkeypatch, capsys):
+    from core.report_projection import save_manifest
+    case = _case(tmp_path)
+    _deliverable(case, monkeypatch, report_exit.CLOSE_OUT_SOURCE)
+    html = case / "reports" / "T_report.html"
+    html.write_text("<html><body>" + "x" * 128 + "</body></html>", encoding="utf-8")
+    man = load_manifest(case)
+    man["last_assembled_path"] = str(html)     # the record moved to a rendering, its source did not
+    save_manifest(case, man)
+    before = html.read_bytes()
+    _no_projection(monkeypatch)
+    assert report_exit.refresh_stale_report(case, "finished", allow_llm=True) == {}
+    assert html.read_bytes() == before
+    man = load_manifest(case)
+    assert (man["report_stage"], man["report_stage_path"]) == ("stale", str(html))
+    assert "the projection is Markdown and this file is not" in capsys.readouterr().err
+
+
+def test_the_stage_and_the_snapshot_are_matched_through_a_linked_cases_folder(tmp_path, monkeypatch):
+    """The record holds the path one process resolved; the dashboard lists
+    the same file under a cases folder that is a link."""
+    from core.report_projection import save_manifest
+    from core.report_snapshots import is_snapshot_path
+    (tmp_path / "real").mkdir()
+    case = _case(tmp_path / "real")
+    (tmp_path / "cases").symlink_to(tmp_path / "real", target_is_directory=True)
+    linked = tmp_path / "cases" / "case"
+    _no_projection(monkeypatch)
+    write_exit_report(case, "turn_cap", allow_llm=False)
+    name = report_exit.exit_report_path(case).name
+    assert _shown(linked) == (name, "deterministic", _BASIS)
+    snap = _frozen(linked, "migration")
+    man = load_manifest(case)
+    assert Path(man["report_stage_path"]) == Path(man["last_assembled_path"]) == snap / name
+    assert is_snapshot_path(man["last_assembled_path"], linked)
+    assert _shown(linked) == (name, "deterministic", _BASIS)       # the stage went with its file
+    man["last_deliverable_source"] = "write_projected_final_report"
+    save_manifest(case, man)
+    assert (snap / name).stat().st_size > 64
+    assert official_report_exists(linked) is False and official_report_exists(case) is False

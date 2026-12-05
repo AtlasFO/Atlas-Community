@@ -130,3 +130,56 @@ def test_leave_correct_types_alone():
     assert args["phase_stack"] == "[]"
     assert args["input_call_ids"] == [1, 2]
     assert notes == []
+
+
+_LEAVE = {"type": "object", "required": ["unit", "state", "reason", "reason_kind"], "properties": {
+    "unit": {"type": "string"}, "state": {"type": "string"}, "reason": {"type": "string"},
+    "reason_kind": {"anyOf": [{"enum": ["outside_window", "other_scope"], "type": "string"}, {"type": "null"}]},
+    "proof": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "default": None}}}
+
+
+def test_a_required_parameter_that_allows_null_is_null_when_not_given():
+    args, notes = coerce_tool_arguments({"unit": "u", "state": "relevant", "reason": "r"}, _LEAVE)
+    assert args["reason_kind"] is None and "reason_kind not given, sent as null" in notes
+    assert "proof" not in args                       # not required: left to its default
+    # A required parameter that does not allow null is never filled.
+    args, notes = coerce_tool_arguments({"unit": "u", "state": "left", "reason_kind": "other_scope"}, _LEAVE)
+    assert "reason" not in args and notes == []
+
+
+def test_a_guessed_name_is_renamed_before_the_null_fill():
+    args, notes = coerce_tool_arguments({"unit": "u", "state": "left", "reason": "r", "kind": "outside_window"},
+                                        _LEAVE)
+    assert args["reason_kind"] == "outside_window" and "kind" not in args
+    assert not any("sent as null" in n for n in notes)
+    args, _notes = coerce_tool_arguments({"unit": "u", "state": "left", "reason": "r", "kind": "Other Scope"}, _LEAVE)
+    assert args["reason_kind"] == "other_scope"                # the enum holds it after the spelling repair
+
+
+def test_a_missing_nullable_parameter_does_not_stop_the_rename_of_another():
+    # reason_kind is missing too, but it allows null: the guessed name of a
+    # parameter that does not is still renamed, and reason_kind filled.
+    for given, target in (("unit_id", "unit"), ("reasons", "reason")):
+        sent = {"unit": "u", "state": "relevant", "reason": "r"}
+        sent[given] = sent.pop(target)
+        args, notes = coerce_tool_arguments(sent, _LEAVE)
+        assert given not in args and args[target] in ("u", "r") and args["reason_kind"] is None, (given, args)
+        assert f"{given} renamed to {target} (the parameter this tool takes)" in notes
+
+
+def test_a_value_its_enum_does_not_hold_is_not_renamed_into_it():
+    args, _notes = coerce_tool_arguments({"unit": "u", "state": "left", "reason": "r",
+                                          "reason_detail": "the files predate the incident"}, _LEAVE)
+    assert args["reason_detail"] == "the files predate the incident" and args["reason_kind"] is None
+
+
+def test_a_nullable_enum_reads_the_empty_string_and_the_word_null_as_null():
+    for word in ("", "null", "None", " NULL "):
+        args, notes = coerce_tool_arguments({"unit": "u", "state": "relevant", "reason": "r", "reason_kind": word},
+                                            _LEAVE)
+        assert args["reason_kind"] is None and f"reason_kind: {word!r} sent as null" in notes
+    # The spelling repair comes first; a value the enum holds stays; an enum
+    # that does not allow null keeps the string for the validator to refuse.
+    assert coerce_value("Outside Window", _LEAVE["properties"]["reason_kind"]) == "outside_window"
+    assert coerce_value("none", {"anyOf": [{"enum": ["none", "all"], "type": "string"}, {"type": "null"}]}) == "none"
+    assert coerce_value("null", {"enum": ["a", "b"], "type": "string"}) == "null"

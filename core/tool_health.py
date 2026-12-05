@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -74,7 +75,7 @@ def probe() -> dict[str, Any]:
     Each entry: the declared program (or alternatives), which tools need it,
     where it resolved, and what an operator should do about it.
     """
-    from core.paths import tool_program
+    from core.paths import program_fault, tool_program
     from tools.tool_capabilities import (
         AVAILABILITY_PROBES, EXTERNAL_BINARIES, EXTERNAL_MODULES,
     )
@@ -90,7 +91,14 @@ def probe() -> dict[str, Any]:
                 ((a, tool_program(a)) for a in alternatives if tool_program(a)),
                 (None, None))
             name, path = resolved
-            if path:
+            # The program the wrapper runs (its first name that resolves)
+            # is the one judged: a Python program that dies on an import
+            # is as missing as an absent one.
+            fault = program_fault(path) if path else ""
+            if fault:
+                status = STATUS_MISSING
+                detail = f"{name} at {path} cannot run: {fault}"
+            elif path:
                 status = STATUS_OK if name == alternatives[0] else STATUS_ALTERNATIVE
                 detail = f"{name} at {path}"
             elif any(a in RETIRED for a in alternatives):
@@ -127,19 +135,30 @@ def probe() -> dict[str, Any]:
                             "status": status, "detail": detail,
                             "installed_by": "requirements.txt"})
 
+    # One row per probe function: the tools one key serves share it. A probe
+    # with an operator route (its fourth element) is configuration, e.g. an
+    # API key: absent it is optional, never a fault the install can clear,
+    # and its detail names the variables, never a value.
+    grouped: dict[tuple[str, str], list[str]] = {}
     for owner, spec in sorted(AVAILABILITY_PROBES.items()):
-        module, attr = spec[0], spec[1]
+        grouped.setdefault((spec[0], spec[1]), []).append(owner)
+    for (module, attr), owners in grouped.items():
+        spec = AVAILABILITY_PROBES[owners[0]]
         hint = spec[2] if len(spec) > 2 else ""
+        route = spec[3] if len(spec) > 3 else ""
+        absent = STATUS_OPTIONAL if route else STATUS_MISSING
         try:
             probe_fn = getattr(__import__(module, fromlist=[attr]), attr)
             found = probe_fn() if callable(probe_fn) else probe_fn
-            status = STATUS_OK if found else STATUS_MISSING
-            detail = str(found) if found else (hint or "not found")
+            status = STATUS_OK if found else absent
+            detail = (f"{found} set" if route else str(found)) if found else (hint or "not found")
         except Exception as exc:  # noqa: BLE001
-            status, detail = STATUS_MISSING, f"{module}.{attr}: {exc}"
-        entries.append({"kind": "probe", "needs": owner.split(".")[-1],
-                        "used_by": owner, "status": status, "detail": detail,
-                        "installed_by": "install.sh"})
+            status, detail = absent, f"{module}.{attr}: {exc}"
+        subject = re.match(r"no (.+?) configured", hint) if route else None
+        entries.append({"kind": "config" if route else "probe",
+                        "needs": subject.group(1) if subject else owners[0].split(".")[-1],
+                        "used_by": ", ".join(owners), "status": status, "detail": detail,
+                        "installed_by": route or "install.sh"})
 
     counts: dict[str, int] = {}
     for e in entries:
@@ -193,13 +212,14 @@ SOURCES: dict[str, str] = {
     # python packages from requirements.txt
     "capa": "pip flare-capa", "floss": "pip flare-floss", "olevba": "pip oletools",
     "mraptor": "pip oletools", "usn.py": "pip usnparser", "vol": "pip volatility3",
-    "log2timeline.py": "pip plaso", "hindsight": "pip pyhindsight + install.sh (ccl_chromium_reader, pinned in install-versions.env)",
+    "log2timeline.py": "pip plaso", "hindsight.py": "pip pyhindsight + install.sh (ccl_chromium_reader, pinned in install-versions.env)",
     "pe-carver": "pip pe-carver", "machinae": "pip machinae",
     "analyzemft": "pip analyzeMFT",
     # fetched by an install.sh step
     "rip.pl": "install.sh (RegRipper)", "chainsaw": "install.sh (Chainsaw)",
     "densityscout": "install.sh (DensityScout)",
     "INDXParse.py": "install.sh (INDXParse: pip into the venv, pinned in install-versions.env)",
+    "vinetto": "install.sh (Vinetto: pip into the venv, pinned in install-versions.env)",
     "pdfid.py": "install.sh (Didier Stevens suite)",
     "pdf-parser.py": "install.sh (Didier Stevens suite)",
 }
@@ -211,7 +231,7 @@ def write_install_report(path: Path | None = None) -> Path:
     Run by install.sh as its last step: the board can then distinguish
     "never installed" from "the installer tried and it did not take".
     """
-    from core.paths import tool_program
+    from core.paths import program_fault, tool_program
     from tools.tool_capabilities import EXTERNAL_BINARIES
 
     target = Path(path or INSTALL_REPORT)
@@ -222,16 +242,18 @@ def write_install_report(path: Path | None = None) -> Path:
                 if name in programs:
                     continue
                 resolved = tool_program(name)
+                fault = program_fault(resolved) if resolved else ""
                 programs[name] = {
                     "resolved": resolved or "",
                     "source": SOURCES.get(name, "not provided by the installer"),
-                    "note": ("installed" if resolved else
+                    "note": (f"cannot run: {fault}" if fault else "installed" if resolved else
                              RETIRED.get(name, "install step did not produce it")),
                 }
     payload = {
         "generated_at": _utcnow(),
         "programs": programs,
-        "installed": sum(1 for p in programs.values() if p["resolved"]),
+        # A program that resolves and cannot start is not installed.
+        "installed": sum(1 for p in programs.values() if p["note"] == "installed"),
         "total": len(programs),
     }
     target.parent.mkdir(parents=True, exist_ok=True)

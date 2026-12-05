@@ -661,3 +661,485 @@ def test_ragged_rows_are_counted_and_said_a_clean_file_says_nothing(tmp_path):
     clean.write_text("num,date,action\n1,2031-03-10,accept\n2,2031-03-10,drop\n", encoding="utf-8")
     assert "ragged_rows" not in table_schema(str(clean))
     assert "ragged_rows" not in table_query(str(clean), where=["action=drop"])
+
+
+def _ragged_log(path, rows=40, every=4):
+    """An invented export: each ``every``-th record carries one field more
+    than the header, so its later values sit one column to the right
+    (``every`` 0: no such record). Two records per day of twenty days."""
+    lines = ["time,host,action,src,dst,msg"]
+    for i in range(rows):
+        cells = [f"2031-03-{1 + i % 20:02d} 10:{i % 60:02d}:00", f"CORP-FW{i % 3:02d}", "accept",
+                 f"10.0.0.{1 + i % 200}", "203.0.113.9", f"session {i} closed"]
+        if every and i % every == 0:
+            cells.insert(3, "rule7")
+        lines.append(",".join(cells))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(path)
+
+
+def test_the_ragged_note_leads_with_its_warning():
+    """The note's first sentence is the whole warning with its step and fits
+    the 120 characters a shrunk row view keeps of a string; the counts are
+    the keys beside it, and the note names no place for the header (a
+    format may carry it elsewhere than in the first row)."""
+    from tools.tabular import _ragged_fields
+    fields = _ragged_fields({"rows": 4, "ragged": 1})
+    note = fields["ragged_note"]
+    warning = note[:note.index(". ") + 1]
+    assert len(warning) <= 119 and "bound to columns by position" in warning and "wrong name" in warning
+    assert "read a few raw rows" in warning and "Ragged rows" in warning
+    assert "more or fewer fields than the header" in note and "col<N>" in note and "first row" not in note
+    assert (fields["ragged_rows"], fields["ragged_share"]) == (1, 0.25)
+
+
+@pytest.mark.parametrize("survey", ["1", "0"])
+def test_a_search_says_how_its_ragged_rows_were_bound(tmp_path, monkeypatch, survey):
+    """table_grep on an export with ragged rows among its matches reports
+    their count and share like the other table tools, on the counted route
+    and on the capped scan, and under a time window or a page: those narrow
+    the matches, not how the file's rows were bound. A file whose every row
+    fits the header says nothing."""
+    monkeypatch.setenv("ATLAS_TABLE_SURVEY", survey)
+    p = _ragged_log(tmp_path / "fw.csv")
+    for kw in ({}, {"time_start": "2031-03-01", "time_end": "2031-03-05"}, {"order": "desc"}, {"offset": 0}):
+        r = _fn(table_grep)(p, r"203\.0\.113\.9", **kw)
+        assert r["success"] and (r["ragged_rows"], r["ragged_share"]) == (10, 0.25), kw
+        assert "bound to columns by position" in r["ragged_note"], kw
+    windowed = _fn(table_grep)(p, r"203\.0\.113\.9", time_start="2031-03-01", time_end="2031-03-05")
+    assert (windowed["matched_rows"], windowed["matched_rows_all"]) == (10, 40)
+    clean = _ragged_log(tmp_path / "clean.csv", every=0)
+    for kw in ({}, {"time_start": "2031-03-01", "time_end": "2031-03-05"}):
+        assert "ragged_rows" not in _fn(table_grep)(clean, r"203\.0\.113\.9", **kw), kw
+
+
+def test_a_recount_keeps_the_window_and_the_page(tmp_path, monkeypatch):
+    """Above the parse bound the matches are counted by line and the shown
+    rows read back; a ragged one among them sends the count to the row loop.
+    That recount is narrowed like the first count: a window returns its own
+    matches beside the file's, a page the rows at its offset in time order."""
+    monkeypatch.setenv("ATLAS_TABLE_FULL_PARSE_LINES", "5")
+    clean = _ragged_log(tmp_path / "clean.csv", rows=200, every=0)
+    assert _fn(table_grep)(clean, r"203\.0\.113\.9", offset=0, max_hits=5)["count_path"] == "grep-lines"
+    p = _ragged_log(tmp_path / "fw.csv", rows=200)
+    w = _fn(table_grep)(p, r"203\.0\.113\.9", time_start="2031-03-01", time_end="2031-03-02")
+    assert w["count_path"] == "rows" and (w["matched_rows"], w["matched_rows_all"]) == (20, 200)
+    assert w["selection"] == "all" and {h["time"][:10] for h in w["hits"]} == {"2031-03-01", "2031-03-02"}
+    assert w["ragged_rows"] == 50
+    page = _fn(table_grep)(p, r"203\.0\.113\.9", offset=0, max_hits=5)
+    assert page["count_path"] == "rows" and page["selection"] == "page" and page["matched_rows"] == 200
+    assert [h["_n"] for h in page["hits"]] == [1, 2, 3, 4, 5]
+    assert {h["time"][:10] for h in page["hits"]} == {"2031-03-01"}
+
+
+_RAGGED = ("num;date;time;action;src;dst\n"
+           "1;2031-03-10;10:00:00;accept;10.0.0.5;203.0.113.9\n"
+           "2;2031-03-10;10:00:01;accept\n"                                  # two fields short
+           "3;2031-03-10;10:00:02;drop;rule7;inzone;10.0.0.6;203.0.113.9\n"  # two fields long
+           "4;2031-03-10;10:00:03;accept;10.0.0.7;203.0.113.9\n")
+
+
+@pytest.mark.parametrize("sep", [";", "\t", "|"])
+def test_a_ragged_table_of_another_separator_binds_its_columns(tmp_path, monkeypatch, sep):
+    """Records that leave fields out or append some agree on no count of
+    their separator. The header's separator still splits them, and the row
+    loop, the search and the estate count read the same columns."""
+    import tools.tabular as tabular
+    p = tmp_path / "ragged.csv"
+    p.write_text(_RAGGED.replace(";", sep), encoding="utf-8")
+    schema = table_schema(str(p))
+    sheet = schema["sheets"]["-"]
+    assert sheet["columns"] == ["num", "date", "time", "action", "src", "dst"]
+    assert sheet["time_columns"] == ["date", "time"]
+    assert schema["ragged_rows"] == 2 and schema["ragged_share"] == 0.5
+    q = table_query(str(p), where=["action=accept"])
+    assert q["success"] and q["matched_rows"] == 3
+    g = table_grep(str(p), "accept")
+    assert [h["_row"] for h in g["hits"]] == [r["_row"] for r in q["rows"]] == [1, 2, 4]
+    took = []
+    real = tabular._count_native
+    monkeypatch.setattr(tabular, "_count_native", lambda path, plan: took.append(real(path, plan)) or took[-1])
+    counted = tabular.count_indicators(str(tmp_path), ["ip:203.0.113.9"], ["ragged.csv"])
+    assert took and took[0] is not None                      # counted by the native pass, not declined
+    assert counted["counts"]["ip:203.0.113.9"]["ragged.csv"] == {
+        "full": 3, "name": 0, "first": "2031-03-10 10:00:00", "last": "2031-03-10 10:00:03"}
+
+
+class TestCsvDialect:
+    """The one separator rule every delimited reader shares."""
+
+    @staticmethod
+    def _dialect(sample):
+        from core.input_kind import csv_dialect
+        return csv_dialect(sample)
+
+    def test_records_that_agree_on_no_count_take_the_headers_separator(self):
+        assert self._dialect(_RAGGED).delimiter == ";"
+
+    def test_a_character_once_per_record_that_the_header_lacks_is_not_the_separator(self):
+        sample = "num;date;time;action;src\n" + "".join(
+            f"{i};2031-03-10;10:00:{i:02d},120;accept{';10.0.0.5' * (i % 3)}\n" for i in range(24))
+        assert self._dialect(sample).delimiter == ";"
+
+    def test_a_separator_no_later_line_carries_changes_nothing(self):
+        import csv
+        sample = "http://example.com/a;b\n" + "".join(f"http://example.com/p{i}\n" for i in range(6))
+        assert self._dialect(sample) is csv.excel
+
+    def test_a_blank_after_every_separator_is_skipped(self):
+        d = self._dialect("a; b; c\n1; 2; 3\n4; 5\n6; 7; 8; 9\n1; 2; 3\n")
+        assert d.delimiter == ";" and d.skipinitialspace is True
+        assert self._dialect(_RAGGED).skipinitialspace is False
+
+    def test_a_table_that_reads_right_keeps_its_found_dialect(self):
+        d = self._dialect("name;'note'\n'a; b';'x'\n'c';'y; z'\n'd';'w'\n")
+        assert (d.delimiter, d.quotechar) == (";", "'")
+
+    def test_an_exact_tie_keeps_the_comma(self):
+        # Two of each on the first line, each in every later line: the
+        # same count and the same share, so nothing argues for a change.
+        sample = "seen; first, last; count, note\n" + "".join(
+            (f"10.0.0.{i}; a, b\n" if i % 2 else f"10.0.0.{i}, a; b; c\n") for i in range(8))
+        assert self._dialect(sample).delimiter == ","
+
+    def test_a_title_line_does_not_outvote_the_records(self):
+        # The records agree on ";" and carry decimal commas; the title
+        # holds one comma, fewer than the records hold separators.
+        import csv
+        import io
+        sample = "Report, generated 2031-03-10\n" + "".join(
+            f"{i};2031-03-10;0,5;{'1,5' if i % 3 else 'n/a'}\n" for i in range(30))
+        d = self._dialect(sample)
+        assert d.delimiter == ";"
+        assert len(list(csv.reader(io.StringIO(sample), d))[1]) == 4
+
+
+def test_headers_cached_under_an_earlier_header_rule_are_read_again(tmp_path):
+    """The schema cache key names the rule the columns were read by: an
+    entry written under another rule is not this file's columns, so a query
+    by column reads the header again and is not refused on the stale one."""
+    import os
+    import tools.tabular as tabular
+    case = tmp_path / "case"
+    for d in ("evidence", "analysis", ".atlas"):
+        (case / d).mkdir(parents=True)
+    p = case / "evidence" / "ragged.csv"
+    p.write_text(_RAGGED, encoding="utf-8")
+    st = os.stat(p)
+    earlier = f"{os.path.abspath(p)}|{int(st.st_mtime_ns)}:{st.st_size}|"
+    assert tabular._schema_cache_key(str(p), None) == f"{earlier}|{tabular._HEADER_RULE}"
+    stale = {"columns": ["num;date;time;action;src;dst"], "path": os.path.abspath(p), "sheet": None}
+    (case / ".atlas" / "tabular_schema_cache.json").write_text(json.dumps({earlier: stale}), encoding="utf-8")
+    assert tabular._peek_headers(str(p)) == ["num", "date", "time", "action", "src", "dst"]
+    q = table_query(str(p), where=["action=accept"])
+    assert q["success"] and q["matched_rows"] == 3
+
+
+# W3C extended and Zeek logs name their columns in a fields directive, after
+# other "#" lines and never on line 1. Fixtures written for these tests.
+_IIS_FIELDS = "date time s-ip cs-method cs-uri-stem c-ip sc-status"
+_IIS_HEAD = ("#Software: Microsoft Internet Information Services 10.0\r\n"
+             "#Version: 1.0\r\n"
+             "#Date: 2031-01-01 00:00:00\r\n"
+             f"#Fields: {_IIS_FIELDS}\r\n")
+_IIS = (_IIS_HEAD
+        + "2031-01-01 00:00:01 10.0.0.5 GET /index.htm 203.0.113.7 200\r\n"
+          "2031-01-01 00:00:02 10.0.0.5 POST /app/upload.aspx 203.0.113.9 200\r\n"
+        + _IIS_HEAD.replace("00:00:00", "06:00:00")          # the service restarted
+        + "2031-01-01 06:00:03 10.0.0.5 GET /login.aspx 203.0.113.7 404\r\n")
+
+
+class TestDirectiveLogs:
+    def test_an_iis_log_reads_its_records_under_the_directive_names(self, tmp_path):
+        p = tmp_path / "u_ex310101.log"
+        p.write_bytes(_IIS.encode("utf-8"))
+        schema = table_schema(str(p))
+        assert schema["success"] and schema["format"] == "csv", schema
+        sheet = schema["sheets"]["-"]
+        assert sheet["columns"] == _IIS_FIELDS.split() and sheet["rows"] == 3
+        assert sheet["time_columns"] == ["date", "time"]
+        assert sheet["time_span"] == {"first": "2031-01-01 00:00:01", "last": "2031-01-01 06:00:03"}
+        assert schema["directives"] == _IIS_HEAD.splitlines()
+        assert "ragged_rows" not in schema
+        q = table_query(str(p), where=["c-ip=203.0.113.9"])
+        assert q["matched_rows"] == 1 and q["rows"][0]["cs-uri-stem"] == "/app/upload.aspx"
+        # A word only directive lines hold matches no row.
+        assert table_grep(str(p), "Microsoft")["hit_count"] == 0
+        # The search numbers records as the query does: a directive line is
+        # no record, so the row after the restart block is the third.
+        g = table_grep(str(p), r"203\.0\.113\.7")
+        assert g["count_path"] == "rows" and g["matched_rows"] == 2
+        assert [h["_row"] for h in g["hits"]] == [1, 3]
+        assert [r["_row"] for r in table_query(str(p), where=["c-ip=203.0.113.7"])["rows"]] == [1, 3]
+
+    def test_a_later_fields_directive_names_the_columns_after_it(self, tmp_path):
+        (tmp_path / ".atlas").mkdir()               # a case: table_schema caches the header for the bind gate
+        p = tmp_path / "u_ex310102.log"
+        p.write_text(_IIS_HEAD
+                     + "2031-01-02 00:00:01 10.0.0.5 GET /index.htm 203.0.113.7 200\n"
+                     + f"#Fields: {_IIS_FIELDS} cs-host\n"
+                     + "2031-01-02 00:00:02 10.0.0.5 GET /index.htm 203.0.113.9 200 www.example.com\n",
+                     encoding="utf-8")
+        schema = table_schema(str(p))
+        assert schema["sheets"]["-"]["columns"] == _IIS_FIELDS.split() + ["cs-host"]
+        assert "ragged_rows" not in schema
+        q = table_query(str(p), where=["cs-host=www.example.com"])
+        assert q["success"] and q["matched_rows"] == 1, q
+        assert q["rows"][0]["c-ip"] == "203.0.113.9" and q["rows"][0]["_row"] == 2
+        first = table_query(str(p), where=["c-ip=203.0.113.7"])["rows"][0]
+        assert "cs-host" not in first and first["sc-status"] == "200"
+
+    def test_a_log_with_no_record_yet_still_names_its_columns(self, tmp_path):
+        p = tmp_path / "u_ex310103.log"
+        p.write_text(_IIS_HEAD, encoding="utf-8")
+        schema = table_schema(str(p))
+        assert schema["sheets"]["-"]["columns"] == _IIS_FIELDS.split() and schema["sheets"]["-"]["rows"] == 0
+
+    def test_a_tracking_log_keeps_a_quoted_comma_in_one_field(self, tmp_path):
+        p = tmp_path / "MSGTRK2031010100-1.LOG"
+        p.write_text("#Software: Microsoft Exchange Server\n"
+                     "#Version: 15.02.1118.040\n"
+                     "#Log-type: Message Tracking Log\n"
+                     "#Date: 2031-01-01T00:00:00.000Z\n"
+                     "#Fields: date-time,client-ip,server-hostname,event-id,recipient-address,message-subject\n"
+                     '2031-01-01T00:00:01.123Z,10.0.0.8,CORP-MX01,RECEIVE,jane.doe@example.com,"Invoice, January"\n'
+                     "2031-01-01T00:00:02.456Z,10.0.0.2,CORP-MX01,DELIVER,jane.doe@example.com,Minutes\n",
+                     encoding="utf-8")
+        schema = table_schema(str(p))
+        sheet = schema["sheets"]["-"]
+        assert sheet["rows"] == 2 and sheet["time_columns"] == ["date-time"] and "ragged_rows" not in schema
+        q = table_query(str(p), where=["event-id=RECEIVE"])
+        assert q["rows"][0]["message-subject"] == "Invoice, January"
+
+    def test_a_zeek_log_reads_tab_records_and_no_directive_as_a_row(self, tmp_path):
+        p = tmp_path / "http.log"
+        p.write_text("#separator \\x09\n"
+                     "#set_separator\t,\n"
+                     "#path\thttp\n"
+                     "#open\t2031-01-01-00-00-00\n"
+                     "#fields\tts\tuid\tid.orig_h\tuser_agent\tstatus_code\n"
+                     "#types\ttime\tstring\taddr\tstring\tcount\n"
+                     "1924992001.000000\tC1\t10.0.0.5\tcurl/8.0\t200\n"
+                     # A value that opens with a quote: a tab writer quotes nothing.
+                     '1924992002.000000\tC2\t10.0.0.6\t"><script>x</script>\t404\n'
+                     "#close\t2031-01-01-01-00-00\n", encoding="utf-8")
+        schema = table_schema(str(p))
+        sheet = schema["sheets"]["-"]
+        assert sheet["columns"] == ["ts", "uid", "id.orig_h", "user_agent", "status_code"]
+        assert sheet["rows"] == 2 and "ragged_rows" not in schema
+        assert schema["directives"][-1].startswith("#types") and len(schema["directives"]) == 6
+        row = table_query(str(p), where=["uid=C2"])["rows"][0]
+        assert row["user_agent"] == '"><script>x</script>' and row["status_code"] == "404"
+
+    def test_a_firewall_log_with_a_blank_line_after_its_fields(self, tmp_path):
+        p = tmp_path / "pfirewall.log"
+        p.write_text("#Version: 1.5\n"
+                     "#Software: Microsoft Windows Firewall\n"
+                     "#Time Format: Local\n"
+                     "#Fields: date time action protocol src-ip dst-ip src-port dst-port\n"
+                     "\n"
+                     "2031-01-01 00:00:01 DROP TCP 203.0.113.7 10.0.0.5 51515 3389\n"
+                     "2031-01-01 00:00:02 ALLOW UDP 10.0.0.5 10.0.0.1 53000 53\n", encoding="utf-8")
+        schema = table_schema(str(p))
+        assert schema["sheets"]["-"]["rows"] == 2 and "#Time Format: Local" in schema["directives"]
+        q = table_query(str(p), where=["dst-port=3389"])
+        assert q["matched_rows"] == 1 and q["rows"][0]["action"] == "DROP"
+
+    def test_a_space_separated_value_that_opens_with_a_quote_stays_as_written(self, tmp_path):
+        p = tmp_path / "u_ex310104.log"
+        p.write_text(_IIS_HEAD
+                     + '2031-01-04 00:00:01 10.0.0.5 GET /"><script> 203.0.113.7 400\n'
+                     + '2031-01-04 00:00:02 10.0.0.5 GET "><script> 203.0.113.8 400\n'
+                     + "2031-01-04 00:00:03 10.0.0.5 GET /index.htm 203.0.113.9 200\n", encoding="utf-8")
+        schema = table_schema(str(p))
+        assert schema["sheets"]["-"]["rows"] == 3 and "ragged_rows" not in schema
+        rows = table_query(str(p), where=["s-ip=10.0.0.5"])["rows"]
+        assert [r["cs-uri-stem"] for r in rows] == ['/"><script>', '"><script>', "/index.htm"]
+        assert [r["c-ip"] for r in rows] == ["203.0.113.7", "203.0.113.8", "203.0.113.9"]
+
+    def test_a_space_separated_log_that_quotes_its_strings_reads_them_whole(self, tmp_path):
+        p = tmp_path / "proxy.log"
+        p.write_text("#Software: Example Proxy 7.3\n"
+                     "#Version: 1.0\n"
+                     "#Fields: date time c-ip cs(User-Agent) cs-categories sc-status\n"
+                     '2031-01-01 00:00:01 10.0.0.5 "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" '
+                     '"Technology/Internet" 200\n'
+                     '2031-01-01 00:00:02 10.0.0.6 "curl/8.0" "Technology/Internet" 200\n', encoding="utf-8")
+        schema = table_schema(str(p))
+        assert schema["sheets"]["-"]["rows"] == 2 and "ragged_rows" not in schema
+        rows = table_query(str(p), where=["sc-status=200"])["rows"]
+        assert rows[0]["cs(User-Agent)"] == "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        assert rows[0]["cs-categories"] == "Technology/Internet" and rows[0]["sc-status"] == "200"
+        assert rows[1]["cs(User-Agent)"] == "curl/8.0" and rows[1]["c-ip"] == "10.0.0.6"
+
+    def test_a_capped_search_settles_no_alternative_on_a_directive_line(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ATLAS_TABLE_SURVEY", "0")  # the search before the count pass
+        p = tmp_path / "u_ex310105.log"
+        p.write_bytes(_IIS.encode("utf-8"))
+        r = table_grep(str(p), r"Microsoft|203\.0\.113\.7", max_hits=1)
+        assert r["hit_cap_reached"] is True and r["hit_count"] == 1
+        assert r["alternatives"]["matched"] == [r"203\.0\.113\.7"]
+        assert r["alternatives"]["unmatched"] == ["Microsoft"]
+
+    def test_the_estate_count_reads_a_directive_log_natively(self, tmp_path, monkeypatch):
+        import tools.tabular as tabular
+        (tmp_path / "u_ex310106.log").write_bytes(_IIS.encode("utf-8"))
+        took = []
+        real = tabular._count_native
+        monkeypatch.setattr(tabular, "_count_native", lambda path, plan: took.append(real(path, plan)) or took[-1])
+        iocs = ["ip:203.0.113.7", "domain:Microsoft", "ip:203.0.113.9"]
+        native = tabular.count_indicators(str(tmp_path), iocs, ["u_ex310106.log"])
+        assert took and took[0] is not None                  # counted by the native pass, not declined
+        assert native["counts"]["ip:203.0.113.7"]["u_ex310106.log"] == {
+            "full": 2, "name": 0, "first": "2031-01-01 00:00:01", "last": "2031-01-01 06:00:03"}
+        assert native["counts"]["domain:Microsoft"] == {}    # held by directive lines only
+        monkeypatch.setenv("ATLAS_ESTATE_COUNT_NATIVE", "0")
+        assert tabular.count_indicators(str(tmp_path), iocs, ["u_ex310106.log"]) == native
+
+    def test_the_native_count_skips_a_first_directive_behind_a_byte_order_mark(self, tmp_path):
+        import tools.tabular as tabular
+        p = tmp_path / "MSGTRK2031010200-1.LOG"
+        p.write_bytes(b"\xef\xbb\xbf" + (
+            "#Software: Microsoft Exchange Server\r\n"
+            "#Version: 15.02.1118.040\r\n"
+            "#Fields: date-time,client-ip,event-id,recipient-address\r\n"
+            "2031-01-02T00:00:01.123Z,10.0.0.8,RECEIVE,jane.doe@example.com\r\n"
+            "2031-01-02T00:00:02.456Z,10.0.0.8,DELIVER,jane.doe@example.com\r\n").encode("utf-8"))
+        plan = [("x", "full", ["microsoft"]), ("y", "full", ["jane.doe@example.com"])]
+        out = tabular._count_native(str(p), plan)
+        assert out is not None and out[0]["rows"] == 0
+        assert out[1] == {"rows": 2, "first": "2031-01-02 00:00:01", "last": "2031-01-02 00:00:02"}
+
+    def test_a_later_block_column_binds_before_any_schema_call(self, tmp_path):
+        import tools.tabular as tabular
+        (tmp_path / ".atlas").mkdir()               # a case: the first bind caches the header
+        p = tmp_path / "u_ex310107.log"
+        p.write_text(_IIS_HEAD
+                     + "2031-01-02 00:00:01 10.0.0.5 GET /index.htm 203.0.113.7 200\n"
+                     + f"#Fields: {_IIS_FIELDS} cs-host\n"
+                     + "2031-01-02 00:00:02 10.0.0.5 GET /index.htm 203.0.113.9 200 www.example.com\n",
+                     encoding="utf-8")
+        assert table_query(str(p), where=["c-ip=203.0.113.7"])["matched_rows"] == 1
+        assert tabular._peek_headers(str(p)) == _IIS_FIELDS.split() + ["cs-host"]
+        q = table_query(str(p), where=["cs-host=www.example.com"])
+        assert q["success"] and q["matched_rows"] == 1 and q["rows"][0]["_row"] == 2, q
+
+    def test_logs_joined_with_their_byte_order_marks_read_each_directive_as_one(self, tmp_path, monkeypatch):
+        import tools.tabular as tabular
+        bom = b"\xef\xbb\xbf"
+        head = "#Software: Microsoft Exchange Server\r\n#Version: 15.02.1118.040\r\n"
+        p = tmp_path / "MSGTRK20310103-joined.LOG"
+        p.write_bytes(
+            bom + (head + "#Fields: date-time,client-ip,event-id,recipient-address\r\n"
+                   "2031-01-03T00:00:01.123Z,10.0.0.8,RECEIVE,jane.doe@example.com\r\n").encode("utf-8")
+            + bom + (head + "#Fields: date-time,client-ip,event-id,recipient-address,message-subject\r\n"
+                     "2031-01-03T00:00:02.456Z,10.0.0.8,DELIVER,jane.doe@example.com,Invoice\r\n").encode("utf-8"))
+        schema = table_schema(str(p))
+        assert schema["sheets"]["-"]["rows"] == 2 and "ragged_rows" not in schema, schema
+        assert schema["sheets"]["-"]["columns"][-1] == "message-subject"
+        assert table_query(str(p), where=["message-subject=Invoice"])["matched_rows"] == 1
+        assert table_grep(str(p), "Exchange")["hit_count"] == 0
+        iocs = ["domain:Microsoft", "email:jane.doe@example.com"]
+        native = tabular.count_indicators(str(tmp_path), iocs, [p.name])
+        assert native["counts"]["domain:Microsoft"] == {}
+        assert native["counts"]["email:jane.doe@example.com"][p.name]["full"] == 2
+        monkeypatch.setenv("ATLAS_ESTATE_COUNT_NATIVE", "0")
+        assert tabular.count_indicators(str(tmp_path), iocs, [p.name]) == native
+
+
+# ── a published format's column definitions come with its schema ───────────
+
+MFTECMD_HEADER = ("EntryNumber,SequenceNumber,InUse,ParentEntryNumber,ParentSequenceNumber,ParentPath,FileName,"
+                  "Extension,FileSize,ReferenceCount,ReparseTarget,IsDirectory,HasAds,IsAds,SI<FN,uSecZeros,Copied,"
+                  "SiFlags,NameType,Created0x10,Created0x30,LastModified0x10,LastModified0x30,LastRecordChange0x10,"
+                  "LastRecordChange0x30,LastAccess0x10,LastAccess0x30,UpdateSequenceNumber,LogfileSequenceNumber,"
+                  "SecurityId,ObjectIdFileDroid,LoggedUtilStream,ZoneIdContents")
+MFTECMD_ROW = ("71,3,True,5,5,.\\Users\\jane.doe\\Downloads,invoice.exe,.exe,4096,1,,False,False,False,False,False,"
+               "False,Archive,DosWindows,2031-03-01 08:00:00.1234567,,2031-03-02 07:45:00.0000000,,"
+               "2031-03-02 07:45:00.0000000,,2031-03-03 09:30:00.0000000,,1024,2048,270,,,")
+EVTXECMD_HEADER = ("RecordNumber,EventRecordId,TimeCreated,EventId,Level,Provider,Channel,ProcessId,ThreadId,"
+                   "Computer,ChunkNumber,UserId,MapDescription,UserName,RemoteHost,PayloadData1,PayloadData2,"
+                   "PayloadData3,PayloadData4,PayloadData5,PayloadData6,ExecutableInfo,HiddenRecord,SourceFile,"
+                   "Keywords,ExtraDataOffset,Payload")
+EVTXECMD_ROW = ("1,1,2031-03-04 10:15:00.0000000,4624,LogAlways,Microsoft-Windows-Security-Auditing,Security,4,8,"
+                "CORP-DC01.example.com,0,,Successful logon,EXAMPLE\\jane.doe,10.0.0.5,Target: jane.doe,,,,,,,False,"
+                "C:\\Windows\\System32\\winevt\\Logs\\Security.evtx,Audit success,0,{}")
+L2T_HEADER = "date,time,timezone,MACB,source,sourcetype,type,user,host,short,desc,version,filename,inode,notes,format,extra"
+L2T_ROW = ("03/04/2031,10:15:00,UTC,M...,FILE,NTFS Creation Time,Content Modification Time,-,CORP-DC01,invoice.exe,"
+           "invoice.exe,2,/Users/jane.doe/Downloads/invoice.exe,71,-,filestat,-")
+
+
+@pytest.mark.parametrize("fmt,header,row", [
+    ("mftecmd", MFTECMD_HEADER, MFTECMD_ROW), ("evtxecmd", EVTXECMD_HEADER, EVTXECMD_ROW),
+    ("l2tcsv", L2T_HEADER, L2T_ROW)])
+def test_a_published_formats_schema_carries_its_column_definitions(tmp_path, fmt, header, row):
+    from core.contents_index import FORMAT_NOTES
+    p = tmp_path / f"{fmt}.csv"
+    p.write_text(header + "\n" + row + "\n", encoding="utf-8")
+    schema = table_schema(str(p))
+    assert schema["success"] and schema["format_notes"] == {fmt: FORMAT_NOTES[fmt]}
+    keys = list(schema)
+    assert keys.index("format_notes") == keys.index("format") + 1 < keys.index("sheets")
+
+
+def test_a_header_of_no_published_format_gets_no_notes_and_a_workbook_sheet_gets_its_own(tmp_path):
+    plain = tmp_path / "plain.csv"
+    plain.write_text("num,date,time,action\n1,2031-03-10,10:00:00,accept\n", encoding="utf-8")
+    assert "format_notes" not in table_schema(str(plain))
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "events"
+    ws.append(EVTXECMD_HEADER.split(","))
+    ws.append(EVTXECMD_ROW.split(","))
+    other = wb.create_sheet("notes")
+    other.append(["who", "what"])
+    other.append(["jane.doe", "exported the log"])
+    book = tmp_path / "export.xlsx"
+    wb.save(book)
+    assert list(table_schema(str(book))["format_notes"]) == ["evtxecmd"]
+
+
+def test_a_header_with_a_byte_order_mark_is_still_its_format(tmp_path):
+    from core.contents_index import _sniff, published_format
+    p = tmp_path / "mft_bom.csv"
+    p.write_bytes(b"\xef\xbb\xbf" + (MFTECMD_HEADER + "\n" + MFTECMD_ROW + "\n").encode("utf-8"))
+    assert list(table_schema(str(p))["format_notes"]) == ["mftecmd"]
+    assert published_format(["\ufeffEntryNumber", " ParentPath ", "FILENAME", "FileSize"]) == "mftecmd"
+    assert published_format(["EntryNumber", "ParentPath"]) == "" and published_format(None) == ""
+    assert _sniff(p)[0] == "mftecmd"
+
+
+def test_the_notes_are_definitions_and_short():
+    """What a column means, never what a value suggests: no verdict words,
+    and each note short enough to sit in the head of a small output."""
+    import re
+    from core.contents_index import FORMAT_NOTES
+    assert set(FORMAT_NOTES) == {"l2tcsv", "evtxecmd", "mftecmd"}
+    for fmt, note in FORMAT_NOTES.items():
+        assert not re.search(r"(?i)suspicious|timestomp|indicat|malicious|attacker|anomal", note), fmt
+        assert len(note) <= 620, (fmt, len(note))
+
+
+def test_the_format_notes_and_the_ragged_note_both_survive_the_smallest_output_cut(tmp_path):
+    """The schema of a wide, ragged table of a published format, rendered as
+    the model gets it and cut at the smallest limit a session's window
+    gives: the format's definitions (the head) and the ragged-row note (the
+    tail) are both whole."""
+    from agent.toolbox import _truncate
+    from core.contents_index import FORMAT_NOTES
+    from core.llm_check import MIN_SENSIBLE_WINDOW, limits_for_window
+    smallest = limits_for_window(MIN_SENSIBLE_WINDOW // 2).tool_output_chars
+    assert smallest == min(limits_for_window(w).tool_output_chars for w in (8_000, 64_000, 200_000, 1_000_000))
+    p = tmp_path / "analysis_exports_corp-dc01_mft_output_listing.csv"
+    short = ",".join(MFTECMD_ROW.split(",")[:20])                    # fewer fields than the header
+    p.write_text(MFTECMD_HEADER + "\n" + "\n".join([MFTECMD_ROW] * 3 + [short] * 2) + "\n", encoding="utf-8")
+    schema = table_schema(str(p))
+    assert schema["ragged_rows"] == 2
+    rendered = json.dumps({"_atlas_call_id": 4711, **schema}, indent=2, ensure_ascii=False)
+    assert len(rendered) > smallest
+    cut = _truncate(rendered, smallest)
+    assert "characters omitted" in cut
+    assert json.dumps(FORMAT_NOTES["mftecmd"], ensure_ascii=False) in cut
+    assert json.dumps(schema["ragged_note"], ensure_ascii=False) in cut
+    assert '"ragged_rows": 2' in cut

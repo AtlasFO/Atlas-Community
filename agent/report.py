@@ -12,11 +12,18 @@ and nothing else), and an HTML comment is dropped. A link keeps its target
 only for a web or mail address or a place without a scheme, an image only
 for a place without a scheme. The page also carries a Content-Security-Policy
 under which nothing runs and nothing loads, should anything get past that.
+
+A report the parser cannot take (lists nested deeper than its recursion
+allows, say) is still exported: as its Markdown text, escaped, under a line
+saying so.
 """
 from __future__ import annotations
 
 import html
+import logging
 import re
+
+_LOG = logging.getLogger(__name__)
 
 _STYLE = """
 body { max-width: 60rem; margin: 2rem auto; padding: 0 1rem;
@@ -41,9 +48,14 @@ _CSP = ("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
 # The anchor the report writers place before a finding (core.report_assemble,
 # core.report_projection), the same narrow form the dashboard preview turns
 # back into an anchor; and an HTML comment, such as the writers' section
-# markers.
+# markers: the pattern is its opener, the processor finds its end.
 _ANCHOR = r'<a id="([A-Za-z0-9._-]+)"></a>'
-_COMMENT = r"(?s)<!--.*?-->"
+_COMMENT = r"<!--"
+
+# Said above the text of a report the parser could not take.
+_PLAIN_NOTE = ("The Markdown parser could not render this report with its "
+               "formatting, so it is shown as its Markdown text. The Markdown "
+               "report is unaffected and remains the record.")
 
 # Schemes a link may keep. An image keeps none: fetched from an address, it
 # would tell whoever chose that address, and evidence can choose it, that the
@@ -89,8 +101,15 @@ def _parser(markdown):
             return etree.Element("a", {"id": m.group(1)}), m.start(0), m.end(0)
 
     class Comment(InlineProcessor):
+        # One search from the opener finds the end. An opener with no end
+        # stays text, and the answer sends the inline loop to the end of
+        # the text: no later opener has an end either, and a pattern that
+        # spans to the end would rescan the rest of the block from each.
         def handleMatch(self, m, data):
-            return "", m.start(0), m.end(0)
+            end = data.find("-->", m.end(0))
+            if end < 0:
+                return None, m.start(0), len(data)
+            return "", m.start(0), end + 3
 
     class Targets(Postprocessor):
         # Judges the finished text, after the parser has put back what it
@@ -109,12 +128,27 @@ def _parser(markdown):
 
 
 def render_html(md_text: str, title: str = "Atlas report") -> str:
+    """The report Markdown as a standalone, inert HTML page.
+
+    Never raises for what the text contains: a failure of the parser is
+    logged and the page carries the Markdown text itself, escaped, under a
+    note saying so (the PDF export's contract, core.report_pdf.render_pdf).
+    The fallback bounds the outcome, not the time the parser took to fail.
+    """
     try:
         import markdown
     except ImportError:
         body = f"<pre>{html.escape(md_text)}</pre>"
     else:
-        body = _parser(markdown).convert(md_text)
+        try:
+            body = _parser(markdown).convert(md_text)
+        except Exception as exc:  # noqa: BLE001 - the contract in the docstring
+            # A recursion failure's stack is thousands of the parser's own
+            # frames; its type and message say all of it.
+            _LOG.warning("HTML rendering failed for %s (%s: %s); the report is "
+                         "shown as its Markdown text", title, type(exc).__name__,
+                         exc, exc_info=not isinstance(exc, RecursionError))
+            body = f"<p>{_PLAIN_NOTE}</p>\n<pre>{html.escape(md_text)}</pre>"
     return (f"<!doctype html>\n<html><head><meta charset='utf-8'>"
             f"<meta http-equiv='Content-Security-Policy' content=\"{_CSP}\">"
             f"<title>{html.escape(title)}</title>"

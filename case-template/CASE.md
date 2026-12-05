@@ -47,7 +47,48 @@
      Atlas seeds searches from the indicators here, tests a theory as a
      lead, and reads a fact about the environment as context, never as an
      allowlist. Nothing in this section becomes a finding by itself, and a
-     miss is never taken as proof of absence. -->
+     miss is never taken as proof of absence. The owner's network ranges
+     and domains go in the Environment table below, single machines in a
+     Systems table (see there). -->
+
+## Environment
+
+The ranges and domains below are the system owner's, every address inside a range and every name under a domain included. An attacker can act from inside them: a listed value is never benign by that alone.
+
+<!-- Optional. One row per value; Kind is one of:
+     range         a network the owner runs, as a CIDR (10.0.0.0/24) or one
+                   address; a range broader than /8 (IPv6 /32), or one across
+                   the edge of a private block, is not read
+     domain        the owner's directory or DNS domain; a dotted domain
+                   covers every name under it
+     organisation  the owner's name, context for the model only
+     site          a location of the owner's, context for the model only
+     What a listed value (a range, a domain, a Systems row) does, by the
+     System owner line above. An address in a listed range, a name under
+     a listed domain or a listed host that a finding states as the
+     attacker's is reported as
+       victim: the victim's, marked compromised (used by the attacker);
+       suspect: the subject's, marked compromised (used by the attacker);
+       unknown: on no side (the attacker side is not taken).
+     One typed with no side is the victim's or the subject's; one stated
+     as the victim's or a third party's stays as stated. Under victim, one
+     of the victim's that a finding states as the source of the attacker's
+     activity is marked compromised as well. A listed value is never a
+     block item.
+     Example rows (copy one below the header and fill it in):
+| range | 10.0.0.0/24 | office network |
+| domain | corp.example.com | directory and DNS |
+| organisation | Example Corp | |
+| site | head office | |
+     Single machines go in their own table under a heading of its own,
+     "## Systems", after this section:
+| Host | IP | Serial | Role |
+| CORP-WS01 | 10.0.0.7 | | workstation |
+     Its IP and Serial columns bind the address and the serial to the host
+     (a Domain column binds the owner's domain). -->
+
+| Kind | Value | Notes |
+|------|-------|-------|
 
 ## Evidence Links
 

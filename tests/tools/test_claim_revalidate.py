@@ -89,7 +89,21 @@ class TestTheGate:
         cid = _read(log, OTHER)
         r = _call(case, log, c, [cid])
         assert not r["success"] and "shows nothing the belief names" in r["error"]
-        assert "claim.supersede" in r["error"]
+        # Nothing it names is in the read: it is shown wrong by that read and
+        # withdrawn, never replaced (a replacement keeps its indicators).
+        assert f'claim.supersede(old_id="{c}", reason="shown wrong by call {cid}' in r["error"]
+        assert "without supersedes=" in r["error"] and f"supersedes={c}" not in r["error"]
+
+    def test_a_read_showing_its_identifiers_with_another_time_names_the_re_record(self, tmp_path):
+        case, c = _case(tmp_path)
+        _reviewed_at(case, c, "2020-01-01T00:00:00Z")
+        log = _log(case)
+        cid = _read(log, ROW.replace("2031-02-04 10:54:25", "2031-02-05 07:30:00"))
+        r = _call(case, log, c, [cid])
+        assert not r["success"] and "shows the identifiers the belief names (ps.exe" in r["error"]
+        way = (f"misc.record_finding(supersedes={c}, host=WS01), which replaces the finding and "
+               "keeps its indicators and question links")
+        assert way in r["error"] and "claim.supersede" not in r["error"]
 
     def test_an_unknown_call_and_a_missing_list_are_refused(self, tmp_path):
         case, c = _case(tmp_path)
@@ -113,6 +127,8 @@ class TestTheGate:
         cid = _read(log, '{"where": "run_time = \'2031-02-04 10:54:25\'", "rows": []}', rows=0)
         r = _call(case, log, c, [cid])
         assert not r["success"] and "found nothing" in r["error"]
+        assert f'claim.supersede(old_id="{c}", reason="shown wrong by call {cid}' in r["error"]
+        assert f"supersedes={c}" not in r["error"]
 
     def test_a_row_sharing_only_the_timestamp_is_refused(self, tmp_path):
         """The belief names ps.exe; a logon row at the same second shows an

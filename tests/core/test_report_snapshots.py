@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from core.analyst_context import add_context
 from core.claim_graph import (
     add_claim,
@@ -305,3 +307,113 @@ def test_flat_layout_before_rerun(tmp_path: Path):
     assert (case / "reports" / "SnapTest_report.md").is_file()
     assert not (case / "reports" / "initial_report").exists()
     assert resolve_latest_report_dir(case) == case / "reports"
+
+
+# ── the manifest's deliverable record follows its file into a snapshot ──────
+
+def _named_case(tmp_path: Path, named: str) -> tuple[Path, Path]:
+    """A case with three reports in reports/ and a manifest naming one."""
+    from core.report_projection import save_manifest
+    case = tmp_path / "CASE-A"
+    (case / "evidence").mkdir(parents=True)
+    (case / "reports").mkdir()
+    (case / "CASE.md").write_text("**Case ID** CASE-A\n", encoding="utf-8")
+    for name in ("CASE-A_report.md", "estate_report.md", "host_CORP-DC01_report.md"):
+        (case / "reports" / name).write_text(f"# {name}\n" + "x" * 80, encoding="utf-8")
+    path = case / "reports" / named
+    save_manifest(case, {"last_assembled_path": str(path), "last_assembled_at": "2031-03-16T10:00:00+00:00",
+                         "last_deliverable_source": "close_out", "report_stage": "complete",
+                         "report_stage_path": str(path)})
+    return case, path
+
+
+def _freeze(case: Path, mover: str) -> Path:
+    if mover == "migration":
+        ensure_initial_report_layout(case)
+        return case / "reports" / "initial_report"
+    promote_rerun_snapshot(case, run_id="run-0002", force_snapshot=True)
+    return case / "reports" / "rerun_0002"
+
+
+
+@pytest.mark.parametrize("mover", ["migration", "promotion"])
+@pytest.mark.parametrize("named", ["estate_report.md", "CASE-A_report.md", "host_CORP-DC01_report.md"])
+def test_the_deliverable_record_follows_the_file_it_named_into_the_snapshot(tmp_path, mover, named):
+    """The record names one file. A move of that file re-points the record
+    to the moved copy, whatever the file is called: never to another report
+    picked by its name, and the time of the write stays."""
+    from core.report_projection import load_manifest
+    case, _path = _named_case(tmp_path, named)
+    dest = _freeze(case, mover)
+    man = load_manifest(case)
+    assert man["last_assembled_path"] == str((dest / named).resolve())
+    assert man["report_stage_path"] == man["last_assembled_path"]
+    assert (dest / named).is_file() and not (case / "reports" / named).exists()
+    assert man["last_assembled_at"] == "2031-03-16T10:00:00+00:00"
+
+
+@pytest.mark.parametrize("mover", ["migration", "promotion"])
+def test_a_record_naming_no_moved_file_is_left_as_it_is(tmp_path, mover):
+    from core.report_projection import load_manifest, save_manifest
+    case, _path = _named_case(tmp_path, "estate_report.md")
+    elsewhere = str(tmp_path / "elsewhere" / "estate_report.md")
+    man = load_manifest(case)
+    man["last_assembled_path"] = elsewhere
+    save_manifest(case, man)
+    dest = _freeze(case, mover)
+    man = load_manifest(case)
+    assert man["last_assembled_path"] == elsewhere
+    assert man["report_stage_path"] == str((dest / "estate_report.md").resolve())
+
+
+def test_a_case_without_a_manifest_gets_none_from_a_move(tmp_path):
+    from core.report_projection import manifest_path
+    case, _path = _named_case(tmp_path, "estate_report.md")
+    manifest_path(case).unlink()
+    _freeze(case, "migration")
+    _freeze(case, "promotion")
+    assert not manifest_path(case).exists()
+
+
+def test_a_snapshot_is_told_by_its_resolved_folder_never_by_the_text_of_the_path(tmp_path):
+    from core.report_snapshots import is_snapshot_path, same_file
+    case, _path = _named_case(tmp_path / "rerun_0001" / "initial_report", "estate_report.md")
+    reports = case / "reports"
+    assert not is_snapshot_path(reports / "estate_report.md", case)      # the case sits under such names
+    (reports / "rerun_0001_notes").mkdir()
+    assert not is_snapshot_path(reports / "rerun_0001_notes" / "a.md", case)
+    assert not is_snapshot_path(reports / "rerun_001" / "a.md", case)
+    assert not is_snapshot_path(reports / "rerun_0001" / "deep" / "a.md", case)
+    assert not is_snapshot_path("", case)
+    dest = _freeze(case, "migration")
+    assert is_snapshot_path(dest / "estate_report.md", case)
+    assert is_snapshot_path(reports / "rerun_0007" / "not_written_yet.md", case)
+    # Through the latest link and through a linked case folder it is the same file.
+    assert is_snapshot_path(reports / "latest" / "estate_report.md", case)
+    link = tmp_path / "linked"
+    link.symlink_to(case, target_is_directory=True)
+    assert is_snapshot_path(link / "reports" / "initial_report" / "estate_report.md", case)
+    assert is_snapshot_path(dest / "estate_report.md", link)
+    assert same_file(link / "reports" / "latest" / "estate_report.md", dest / "estate_report.md")
+    assert not same_file("", "") and not same_file(dest / "estate_report.md", dest / "CASE-A_report.md")
+
+
+@pytest.mark.parametrize("mover", ["migration", "promotion"])
+@pytest.mark.parametrize("recorded_through", ["link", "real"])
+def test_the_record_follows_its_file_under_a_linked_case_folder(tmp_path, mover, recorded_through):
+    """The record's path and the folder the move is given need not be
+    spelled alike: one through a link, the other resolved."""
+    from core.report_projection import load_manifest, save_manifest
+    from core.report_snapshots import is_snapshot_path
+    case, _path = _named_case(tmp_path / "real", "estate_report.md")
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    linked = tmp_path / "link" / "CASE-A"
+    record_case, move_case = (linked, case) if recorded_through == "link" else (case, linked)
+    man = load_manifest(case)
+    man["last_assembled_path"] = man["report_stage_path"] = str(record_case / "reports" / "estate_report.md")
+    save_manifest(case, man)
+    dest = _freeze(move_case, mover)
+    man = load_manifest(case)
+    assert Path(man["last_assembled_path"]).resolve() == (dest / "estate_report.md").resolve()
+    assert man["report_stage_path"] == man["last_assembled_path"]
+    assert is_snapshot_path(man["last_assembled_path"], linked) and is_snapshot_path(man["last_assembled_path"], case)

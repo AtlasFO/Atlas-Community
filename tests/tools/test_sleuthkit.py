@@ -301,6 +301,8 @@ class TestTskIndxparse:
         assert cmd == [indxparse, "-d", index]
         assert res["slack_window"] == {"from": "1990-01-01", "to": "2024-01-01"}
         assert "no evidence that it never existed" in res["coverage_note"]
+        # Flat, so the trace stamps them for the completeness gates.
+        assert res["slack_window_fixed"] is True and res["slack_window_end"] == "2024-01-01"
 
     def test_with_the_package_importable_the_window_ends_a_year_after_the_call(
             self, mock_run, indxparse, index, tmp_path, monkeypatch):
@@ -316,6 +318,7 @@ class TestTskIndxparse:
         upper = (date.today() + timedelta(days=365)).isoformat()
         assert mock_run.call_args[0][0] == [sys.executable, _INDX_RUNNER, upper, "-d", index]
         assert res["slack_window"] == {"from": "1990-01-01", "to": upper}
+        assert res["slack_window_fixed"] is False and res["slack_window_end"] == upper
 
     def test_a_failed_window_run_is_reported_not_retried_with_the_stock_window(
             self, mock_run, indxparse, index, monkeypatch):
@@ -429,3 +432,23 @@ class TestIndxparseWindowRunner:
         done = self._run(tmp_path, "def main():\n    print('ran')\n", "2032-01-01", "-d", "x.bin")
         assert done.returncode == 2 and done.stdout == ""
         assert "NTATTR_DIRECTORY_INDEX_SLACK_ENTRY" in done.stderr
+
+
+def test_a_failed_read_carries_the_every_volume_verdict_first(monkeypatch):
+    """_reads_image puts core.coverage_ledger.every_volume_failed's line
+    before any other hint of a failed read, and on no successful one."""
+    from tools import sleuthkit as sk
+    monkeypatch.setattr(sk, "_tsk_readable", lambda image: (image, None))
+    monkeypatch.setattr("core.paths.active_case_dir", lambda: "/tmp/CASE-A")
+    monkeypatch.setattr("core.coverage_ledger.every_volume_failed", lambda case, image: f"VERDICT {image}")
+    said = {}
+
+    @sk._reads_image
+    def read(image, offset_sectors=None):
+        return dict(said)
+
+    said.update(success=False, stderr="Invalid magic value", hint="other")
+    assert read("evidence/CORP-WS02/disk.raw", 2048)["hint"] == "VERDICT evidence/CORP-WS02/disk.raw other"
+    said.clear()
+    said.update(success=True, stdout="r/r 4-128-1:\tfile.txt")
+    assert "hint" not in read("evidence/CORP-WS02/disk.raw", 2048)

@@ -64,13 +64,14 @@ _HIT_RE = re.compile(
 
 
 def findings_recorded(entries: list[dict[str, Any]] | None) -> int:
+    from core.execution_log import is_result_record
     n = 0
     for e in entries or []:
         if e.get("type") == "finding":
             n += 1
             continue
-        if e.get("type") != "tool_call":
-            continue
+        if e.get("type") != "tool_call" or is_result_record(e):
+            continue             # a call's result record is its second entry
         blob = " ".join(
             str(e.get(k) or "") for k in ("mcp_tool", "tool", "cmd")
         )
@@ -273,7 +274,16 @@ class RecordPace:
     id the log holds then, and only later calls count; a resumed log loads
     every earlier entry, and those reads were never shown to this
     conversation. ``check`` returns the text to place, "" to retire the
-    standing copy, or None to leave it."""
+    standing copy, or None to leave it.
+
+    A read no finding cites is still recorded when every cell its shown
+    table rows hold lies in the row ids (tools.misc.record_finding,
+    citation_support.record_ids) of the findings the run asserts, before
+    this conversation too: a re-read of rows a standing finding binds is a
+    new call id and shows nothing new. Such a read is neither named nor
+    counted; a withdrawal or a replacement of that finding brings it back.
+    Limit: only table rows carry ids; any other read keeps the call-id
+    rule."""
 
     def __init__(self) -> None:
         self.after: int | None = None    # the highest call id before this conversation's first check
@@ -287,8 +297,30 @@ class RecordPace:
         self._done: set[int] = set()     # entries already read (a verdict never changes)
         self._action: dict[Any, int] = {}
         self._alias: dict[int, int] = {}
+        self._entry: dict[int, dict[str, Any]] = {}  # read call id -> its entry, while inside the horizon
+        self._ids: dict[int, frozenset[str]] = {}    # read call id -> its record_ids, worked out once
 
-    def check(self, entries: list[dict[str, Any]] | None, suppress: bool = False) -> str | None:
+    def _uncovered(self, open_: list[int], entries: list[dict[str, Any]], case_dir: Any) -> list[int]:
+        """``open_`` without the reads whose shown cells the asserted
+        findings' row ids all hold (the class note). The graph is read only
+        when an open read has ids and a finding carries row ids."""
+        from tools._gates.citation_support import record_ids
+        for c in open_:
+            if c not in self._ids:
+                self._ids[c] = record_ids(self._entry[c]) if c in self._entry else frozenset()
+        if not any(self._ids[c] for c in open_):
+            return open_
+        findings = [e for e in entries if e.get("type") == "finding"]
+        replaced = {int(e["replaces_call_id"]) for e in findings if e.get("replaces_call_id")}
+        bound = [e for e in findings if e.get("row_ids") and int(e.get("call_id") or 0) not in replaced]
+        if not bound:
+            return open_
+        from core.claim_graph import asserted_finding_entries
+        held = {i for e in asserted_finding_entries(bound, case_dir) for i in e.get("row_ids") or ()}
+        return [c for c in open_ if not (self._ids[c] and self._ids[c] <= held)]
+
+    def check(self, entries: list[dict[str, Any]] | None, suppress: bool = False,
+              case_dir: Any = None) -> str | None:
         entries = entries or []
         if self.after is None:
             self.after = max((int(e.get("call_id") or 0) for e in entries), default=0)
@@ -315,12 +347,20 @@ class RecordPace:
                     self._action[act] = cid
                 self.seen[cid] = self.turn
                 self.lines[cid] = _read_line(cid, e)
+                self._entry[cid] = e
         from core.envfile import env_int
         # The loop's turn horizon; with message counts pinned
         # (ATLAS_AGENT_KEEP_TOOL_RESULTS) it is approximate.
         horizon = max(1, env_int("ATLAS_AGENT_KEEP_TOOL_TURNS", 4))
+        for c in [c for c in self._entry if c not in self.seen or self.turn - self.seen[c] >= horizon]:
+            self._entry.pop(c, None)
+            self._ids.pop(c, None)
         open_ = [c for c in sorted(self.seen) if c not in self.cited and self.turn - self.seen[c] < horizon]
-        place = (not suppress and len(open_) >= RECORD_NUDGE_READS
+        try:
+            open_ = self._uncovered(open_, entries, case_dir)
+        except Exception:  # noqa: BLE001 - without row ids every read keeps the call-id rule
+            pass
+        place =(not suppress and len(open_) >= RECORD_NUDGE_READS
                  and len({self.seen[c] for c in open_}) >= RECORD_NUDGE_TURNS)
         named = tuple(open_[:RECORD_NUDGE_NAMED]) if place else ()
         if named == self.named:

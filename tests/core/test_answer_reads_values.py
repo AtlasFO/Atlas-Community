@@ -145,3 +145,20 @@ def test_a_reads_line_carries_no_keep_note_and_unfinished_reads_come_first(case)
     sheet = A.answer_sheet(_task(), _graph_with_values(), [], case_dir=case)
     assert sheet["reads"][0]["id"] == f"w{kept['call_id']}" and "jane.doe" not in sheet["reads"][0]["text"]
     assert sheet["reads"][-1] == {"id": "", "text": "+4 more item(s)"} and "- +4 more item(s)" in sheet["text"]
+
+
+def test_an_uncited_reads_line_is_named_for_a_host_only_it_states(case):
+    """The names refusal of a sentence that cites a belief names the READS
+    line when no uncited shown belief states the name."""
+    item = elog.log.add_work_item("plan", ["task-0001"], "table_table_grep",
+                                  {"host": "CORP-FS01", "path": "evidence/proxy.csv"}, "the proxy log")
+    sheet = A.answer_sheet(_task(), GRAPH, [], case_dir=case)
+    w = f"w{item['call_id']}"
+    assert sheet["reads"] == [{"id": w, "text": "table_grep CORP-FS01 evidence/proxy.csv: due"}]
+    lex = LEX | {"corp-fs01"}
+    reply = "jane.doe ran tool.exe while the proxy log of CORP-FS01 is still due [p1, C0001%s]. Not established [p2]."
+    results, _ = A.check_composed(A.parse_composed(reply % ""), sheet, GRAPH, lex)
+    assert not results[0]["ok"] and (
+        f". {w} states CORP-FS01: if the sentence reports what {w} states, cite {w} too") in results[0]["reasons"][0]
+    results, _ = A.check_composed(A.parse_composed(reply % f", {w}"), sheet, GRAPH, lex)
+    assert results[0]["ok"]

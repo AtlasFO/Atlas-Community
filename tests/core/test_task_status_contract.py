@@ -28,7 +28,8 @@ def test_blocked_missing_evidence_refused_when_raw_exported(tmp_path):
     r = update_task(case, "task-0002", status="blocked_missing_evidence")
     assert r["success"] is False
     assert r.get("gate") == "task_status_contract"
-    assert "tsk.mmls" in r["error"]
+    # The call as the tool list spells it (the name a function call carries), not the plan's dotted alias.
+    assert 'Open it: tsk_mmls(image="analysis/host.raw")' in r["error"] and "tsk.mmls" not in r["error"]
 
 
 def test_blocked_missing_evidence_allowed_for_non_disk_task(tmp_path):

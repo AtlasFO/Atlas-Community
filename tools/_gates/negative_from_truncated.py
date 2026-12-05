@@ -28,6 +28,11 @@ def check(ctx) -> Optional[dict]:
         return None
     if not entry.get("truncated"):
         return None
+    from .universal_from_truncated import backs_all, read_whole_saved_output, view_cut_reason
+    if read_whole_saved_output(entry) and (not view_cut_reason(entry) or backs_all(entry, ctx.description or "")):
+        # Built from the whole saved output, and all of it was shown, or all
+        # of a window that shows every universal sentence whole.
+        return None
     from core.forensic_citation import own_words_entry
     if own_words_entry(entry):
         return None  # the run's own state, not a scan that may hide a match

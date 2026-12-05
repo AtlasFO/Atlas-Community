@@ -258,6 +258,32 @@ def test_strings_lines_render_with_their_pattern_counts():
         assert len(text) <= 330 and note["view_omitted_rows"] >= 1 and "pattern=<p>" in json.loads(text)["next"]
 
 
+def test_a_strings_offset_mark_is_no_part_of_the_term_or_the_match_window():
+    """A strings_grep line is "@<offset> <string>" and its patterns ran on
+    the string: an anchored pattern keeps its rows as that term's, and a
+    digit pattern's window sits on its match in the string, never on the
+    offset; the offset stays in front of the line."""
+    lines = [f"@{1000 + 10 * i} filler line {i}" for i in range(40)]
+    lines[17] = "@1048576 http://example.com/a"
+    payload = {"success": True, "file": "evidence/mem/ws01.raw", "pattern": ["^http", "filler"],
+               "match_count": len(lines), "matches": lines, "matches_by_pattern": {"^http": 1, "filler": 39}}
+    out = render_rows_view(payload, 900, 9, tool="strings_strings_grep")
+    assert out is not None
+    text, note = out
+    assert note["view_omitted_rows"] >= 1 and "^http" in note["view_terms_shown"]
+    assert "#18 @1048576 http://example.com/a" in json.loads(text)["rows"]
+
+    long = "@1048576 " + "x" * 600 + " ticket 20310304 closed " + "y" * 600
+    wide = {"success": True, "file": "evidence/mem/ws01.raw", "pattern": r"\d{6,}", "match_count": 1,
+            "matches": [long], "matches_by_pattern": {r"\d{6,}": 1}}
+    _t, data, _n = _view(wide, tool="strings_strings_grep", call_id=9)
+    assert data["rows"][0].startswith("#1 @1048576 xxxx") and "ticket 20310304 closed" in data["rows"][0]
+    # Another tool's lines are read whole: "@<digits> " is only strings_grep's mark.
+    plain = dict(wide, matches=["@1048576 short"], pattern="^@1048576", matches_by_pattern={"^@1048576": 1})
+    _t, _d, note = _view(plain, tool="search_search_evidence", call_id=9)
+    assert note["view_terms_shown"] == ["^@1048576"]
+
+
 def test_search_evidence_results_take_the_view_too():
     results = [{"call_id": 41, "tool": "tcpdump", "source_path": "", "line_start": 1, "line_end": 3,
                 "event_time": f"2031-03-0{i}T10:00:00", "snippet": f"10.0.0.5 -> 203.0.113.7:443 SYN {i}"}
@@ -315,6 +341,21 @@ def test_time_columns_agree_between_the_profile_and_the_timeline_readers(tmp_pat
         assert _pick_time(row) == first.replace("T", " ")
         assert _row_time(row) == first.replace("T", " ")
 
+def test_an_epoch_time_column_is_one_moment_to_the_profile_and_the_timeline_readers(tmp_path):
+    """Unix time counts (1931000000 is 2031-03-11 12:53:20 UTC, 1931172800
+    two days on): the profile's span, the timeline reader and the
+    reconciliation reader all read the moment the views print."""
+    from core.coverage import profile_tabular
+    from core.cross_source_reconciliation import _row_time
+    from plugins.timeline_builder.mapper.readers import _pick_time
+    p = tmp_path / "t.csv"
+    p.write_text("timestamp,user\n1931090000,jane.doe\n1931000000123,jane.doe\n1931172800,jane.doe\n")
+    prof = profile_tabular(str(p))
+    assert prof["time_column"] == "timestamp"
+    assert (prof["time_min"], prof["time_max"]) == ("2031-03-11T12:53:20", "2031-03-13T12:53:20")
+    row = {"timestamp": "1931000000", "user": "jane.doe"}
+    assert _pick_time(row) == _row_time(row) == "2031-03-11 12:53:20"
+
 
 def test_select_anchors_the_rare_term_and_the_rare_source_before_the_spread():
     n = 40
@@ -337,3 +378,35 @@ def test_a_cut_result_compacted_to_its_artifacts_keeps_its_stamp(tmp_path):
     cut = '{\n  "_atlas_call_id": 57,\n  "truncated": true,\n  "output_path": "' + str(art) + '",\n  "stdout": "x'
     out = json.loads(maybe_compact_rendered(cut))
     assert next(iter(out)) == "_atlas_call_id" and out["_atlas_call_id"] == 57 and out["gate"] == "artifact_ready"
+
+
+def test_a_shrunk_header_keeps_how_ragged_rows_were_bound(tmp_path, monkeypatch):
+    """A search of an export with ragged rows, with enough alternatives that
+    the header passes half of the two tighter limits: there the header
+    shrinks to its control keys (a scalar outside them that the widest view
+    holds is gone), and the ragged count, the share and the note's whole
+    warning sentence stay. The widest view holds the whole note."""
+    from tools.tabular import table_grep
+    monkeypatch.setenv("ATLAS_TABLE_SURVEY", "1")
+    terms = [f"203.0.113.{n}" for n in range(1, 31)]
+    lines = ["time,host,action,src,dst,msg"]
+    for i in range(600):
+        cells = [f"2031-03-{1 + i % 20:02d} 10:{i % 60:02d}:00", f"CORP-FW{i % 3:02d}", "accept",
+                 f"10.0.0.{1 + i % 200}", terms[i % 30], f"session {i} closed"]
+        if i % 4 == 0:
+            cells.insert(3, "rule7")       # one field more than the header: the later values shift right
+        lines.append(",".join(cells))
+    p = tmp_path / "fw.csv"
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result = getattr(table_grep, "fn", table_grep)(str(p), "|".join(re.escape(t) + r"\b" for t in terms))
+    assert result["success"] and (result["ragged_rows"], result["ragged_share"]) == (150, 0.25)
+    note = result["ragged_note"]
+    warning = note[:note.index(". ") + 1]
+    assert "read a few raw rows" in warning
+    _text, wide, _note = _view(result, 12000)
+    assert wide["count_path"] == "rows" and wide["row_numbering"] and wide["ragged_note"] == note
+    for limit in (8000, 2500):
+        _text, data, _note = _view(result, limit)
+        assert "count_path" not in data and "row_numbering" not in data, limit      # the header shrank
+        assert data["ragged_note"].startswith(warning), limit
+        assert (data["ragged_rows"], data["ragged_share"]) == (150, 0.25), limit

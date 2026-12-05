@@ -159,3 +159,37 @@ def test_the_nudges_name_the_replacement():
     from tools.hayabusa import _MITRE_HINT
     assert "supersedes=" in _TTP_NUDGE
     assert "mitre_techniques=" in _MITRE_HINT and "validated_techniques=" not in _MITRE_HINT
+
+
+def test_a_re_record_answers_the_part_that_waited_and_relays_each_other_reason(tmp_path):
+    """The record again a refused link asks for (supersedes=) answers the
+    part that waited for it in the record's own call, and the other waiting
+    parts' refusals reach the record's reply, one line per reason
+    (_supersede_finding_claim(reply=...))."""
+    from core.investigation_tasks import update_task
+    from tests.core.test_part_awaits_successor import (
+        LATERAL,
+        _assert_one_line_per_reason,
+        _three_hosts_waiting,
+    )
+    from tests.core.test_part_host_rule import NO_HOST, _stored
+    case, tid, pids = _three_hosts_waiting(tmp_path)
+    (case / ".atlas" / "evidence_inventory.json").write_text(
+        json.dumps({"complete": True, "summary": {}}), encoding="utf-8")
+    lg = ExecutionLog()
+    lg.configure("SUPERSEDE", str(case / "trace.json"), save_session=False)
+    lg.record_dair_call("Analyze", "", False, "", "", "stay", "")
+    cid = lg.record_tool_call("grep -h RDP notes.txt", True, False, 0, 0, stdout_excerpt=NO_HOST)
+    first = _record(lg, case, description=NO_HOST, confidence="LIKELY", source="grep",
+                    linked_call_id=cid, input_call_ids=[cid], supporting_evidence=NO_HOST)
+    assert first.get("success"), first
+    c = first["claim_id"]
+    assert not update_task(case, tid, parts={p: {"claim_ids": [c]} for p in pids.values()})["success"]
+    assert all([a["id"] for a in _stored(case, h, LATERAL).get("awaits") or []] == [c] for h in pids)
+    named = NO_HOST.replace("An outbound", "On CORP-WS01 an outbound")
+    r = _record(lg, case, description=named, confidence="LIKELY", source="grep",
+                linked_call_id=cid, input_call_ids=[cid], supporting_evidence=NO_HOST,
+                supersedes=str(first["_atlas_call_id"]))
+    assert r.get("success") and r["superseded_claim_id"] == c, r
+    assert _stored(case, "CORP-WS01", LATERAL)["claim_ids"] == [r["claim_id"]]
+    _assert_one_line_per_reason(r["task_parts_not_answered"], tid, pids, r["claim_id"])

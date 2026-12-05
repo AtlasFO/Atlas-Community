@@ -203,17 +203,16 @@ _HEADER_RE = re.compile(r"^[A-Za-z0-9-]+$")
 
 
 def field_error(label: str, value: str) -> str | None:
-    """Why a provider field cannot be written to the env file, or None: a
-    character that breaks the line (core.envfile.unsafe_value), or what the
-    env loader (python-dotenv) would rewrite: a ``${`` it interpolates, a
-    quote it strips at either end. No base URL, model, header or prefix
-    holds one."""
+    """Why a provider field cannot be written to the env file, or None:
+    what no env file value may hold (core.envfile.unsafe_value: a character
+    that breaks the line, the env loader's ``${`` variable syntax), and,
+    for these fields alone, a quote at either end, which the env loader
+    (python-dotenv) strips. No base URL, model, header or prefix holds
+    one."""
     value = str(value or "")
     why = envfile.unsafe_value(value)
     if why:
         return f"The {label} cannot be saved: {why}."
-    if "${" in value:
-        return f"The {label} cannot hold '${{': the env loader would read it as a variable."
     stripped = value.strip()
     if stripped[:1] in ("'", '"') or stripped[-1:] in ("'", '"'):
         return f"The {label} cannot start or end with a quote."

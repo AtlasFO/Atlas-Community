@@ -10,7 +10,7 @@ import shutil
 import sys
 from pathlib import Path
 from typing import Literal, Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from tools import media_types as MT
 from core import run, run_with_output_file, output_safe
@@ -18,7 +18,7 @@ from core.envfile import env_int
 from core.paths import (assert_output_safe, missing_module_result,
                         missing_program_result, program_argv, tool_program)
 
-mcp = FastMCP("misc")
+mcp = ToolServer("misc")
 
 
 def _bin_or_warn(name: str) -> Optional[str]:
@@ -108,15 +108,18 @@ def _evtx_input_refusal(tool: str, evtx_path: str) -> Optional[dict]:
 def _log_inprocess_call(cmd: str, *, success: bool, elapsed: float,
                         stdout: str = "", stderr: str = "",
                         truncated: bool = False, exit_code: int = 0,
-                        extra: Optional[dict] = None) -> Optional[int]:
+                        extra: Optional[dict] = None, scan: Optional[dict] = None,
+                        read_filter: Optional[dict] = None) -> Optional[int]:
     """The trace entry of an in-process read, as the executor writes one for
     a program: ``stdout`` is what the call returned (kept whole on disk and
-    hashed like a program's output). Returns the entry's id."""
+    hashed like a program's output); ``scan`` how much of its file it read
+    (_scan_stamp), ``read_filter`` what a scan from start to end kept
+    (_read_filter), both written with the entry. Returns the entry's id."""
     from core.executor import _log_tool
     res = {
         "success": success, "stdout": stdout, "stderr": stderr[:512],
         "exit_code": exit_code, "truncated": truncated, "cmd": cmd,
-        "retries": 0, "elapsed_seconds": round(elapsed, 2),
+        "retries": 0, "elapsed_seconds": round(elapsed, 2), "scan": scan, "read_filter": read_filter,
     }
     _log_tool(res)
     if extra and res.get("_atlas_call_id"):
@@ -124,6 +127,115 @@ def _log_inprocess_call(cmd: str, *, success: bool, elapsed: float,
         from core.execution_log import log
         log.annotate_tool_call(res["_atlas_call_id"], **extra)
     return res.get("_atlas_call_id")
+
+
+def _chain_start(tool: str, real: str, query: dict, cursor: tuple[int, int]) -> tuple[int, int]:
+    """Where the chain a ``resume_from`` continues began: the ``from`` of a
+    page of this file in the live trace, under the same tool and query, that
+    ended at the cursor: the start of the file when one such page's chain
+    began there (a scan begun past the start that stopped on the same record
+    takes nothing from it), else the newest one's; the cursor itself when
+    there is none or no live trace (a server with no configured log)."""
+    try:
+        from core.execution_log import log
+        if not log.trace_path():
+            return cursor
+        pages = list(log.index().by_tool.get("<py>:" + tool.split(".", 1)[-1]) or [])
+    except Exception:  # noqa: BLE001 - no trace: the chain begins at the call
+        return cursor
+    found: Optional[tuple[int, int]] = None
+    for e in reversed(pages):
+        st = e.get("scan")
+        if (isinstance(st, dict) and st.get("file") == real and st.get("tool") == tool
+                and st.get("query") == query and list(st.get("to") or ()) == list(cursor)):
+            try:
+                begun = int(st["from"][0]), int(st["from"][1])
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            if begun == (0, 0):
+                return begun
+            found = found or begun
+    return found or cursor
+
+
+def _read_filter(evtx_path: str, ids_text: str, window: dict, resume_from: str, scan: Optional[dict],
+                 success: bool, scanned: int, skipped: int, matched: int) -> Optional[dict]:
+    """What a record scan that ran from the start to the end (no scan stamp)
+    kept of its log, declared on its trace entry: {"file", "tool", "filter",
+    "scanned", "matched", "chain", "whole", "dump"} (core.coverage_ledger.read_part
+    reads it as a read in part of kind "filter"). The call is done (no
+    cursor is left); the log is not read whole when the scan left a record
+    out. A scan that kept every record it passed declares nothing and stays
+    a whole read. The last page of a chain always declares: its counts are
+    its own page's, and nothing on its entry says the pages before kept
+    every record (a chain of pages that each kept every record is then
+    credited in part, the safe side), and says so (``chain``: its mark
+    then takes the place of the chain's pages, core.coverage_ledger
+    .extent_key). ``whole`` and ``dump`` name the readers of every record
+    by their listed names: the format's parser and misc.evtx_dump without
+    event_ids."""
+    if not success or scan is not None or not (resume_from or skipped or matched < scanned):
+        return None
+    from tools.eztools import evtx_filter_phrase
+    window_pair = (window.get("time_start", ""), window.get("time_end", "")) if window else None
+    return {"file": os.path.realpath(evtx_path), "tool": "misc.evtx_filter",
+            "filter": evtx_filter_phrase(ids_text, window_pair), "scanned": scanned, "matched": matched,
+            "chain": bool(resume_from), "whole": "ez.evtxecmd", "dump": "misc.evtx_dump"}
+
+
+def _ends_chain(resume_from: str, scan: Optional[dict]) -> bool:
+    """A resume that completed a chain begun at the start of its file: it
+    carries no stamp (_scan_stamp) though its cursor lies past the start, so
+    a page of this file under its query ended there. Only such a call may
+    pass no record and still be a result (the page before it stopped on the
+    last record); a cursor that continues no such chain and reads nothing
+    read nothing, and is no view of the log."""
+    from core import evtx_reader
+    return bool(resume_from) and scan is None and evtx_reader.parse_cursor(resume_from) != (0, 0)
+
+
+def _nothing_read(resume_from: str) -> str:
+    return (f"resume_from=\"{resume_from}\" read no record and continues no scan of this log begun at its "
+            "start: nothing was read. Run the call without resume_from.")
+
+
+def _scan_stamp(tool: str, evtx_path: str, query: dict, args: dict, resume_from: str,
+                to: tuple[int, int], end: bool) -> Optional[dict]:
+    """How far a record loop read its log, written with its trace entry
+    (``scan``, core.coverage_ledger.read_extent): the chain's start ``from``
+    and the cursor ``to`` (exclusive) in the loop's own (chunk, record)
+    pairs, ``end`` when the loop ran out of records. A ``resume_from`` that
+    ends a page of this file under the same tool and ``query`` (what the
+    scan looked for) continues that page's chain and takes its start (each
+    stamp carries it, so one step back reaches it); any other cursor begins
+    a chain of its own, and nothing says the records before it were read: a
+    page of one query is no scan for another. None for a whole read (from
+    the start to the end), which leaves the entry as it always was. ``args``
+    are the call's own arguments but the cursor, for the next page;
+    ``done``/``total`` count records by the chunk headers (None when a
+    header does not read or counts none), ``done`` over the chain and
+    ``step`` over this call alone: what one more call of its kind passes,
+    for the reader's choice of the next read
+    (core.coverage_ledger.next_read); ``whole`` the parser that reads the
+    format natively, named whether or not it is installed (the reader of
+    the stamp asks, core.coverage_ledger.whole_reader)."""
+    from core import evtx_reader
+    real = os.path.realpath(evtx_path)
+    start = own = evtx_reader.parse_cursor(resume_from)
+    if resume_from:
+        start = _chain_start(tool, real, query, start)
+    if start == (0, 0) and end:
+        return None
+    counts = evtx_reader.chunk_counts(evtx_path)
+    done = total = step = None
+    if counts and all(counts):
+        def at(p: tuple[int, int]) -> int:
+            return sum(counts[:p[0]]) + p[1]
+        total = sum(counts)
+        stood = total if end else at(to)
+        done, step = max(0, stood - at(start)), max(0, stood - at(own))
+    return {"file": real, "tool": tool, "query": query, "args": args, "from": list(start), "to": list(to),
+            "end": bool(end), "done": done, "total": total, "step": step, "whole": "ez.evtxecmd"}
 
 
 # Calls cut at their deadline, by what they read and write: an identical call
@@ -170,7 +282,7 @@ def _deadline_note(tool: str, done: int, total: Optional[int], elapsed: float, c
             "format natively. This is part of the log: no absence follows from it.", rate)
 
 
-@mcp.tool()
+@mcp.tool(meta={"input_shape": "file"})
 @output_safe
 def evtx_dump(evtx_path: str, output_path: Optional[str] = None,
               max_records: int = 200, resume_from: str = "") -> dict:
@@ -213,6 +325,10 @@ def evtx_dump(evtx_path: str, output_path: Optional[str] = None,
     truncated = False
     cursor = ""
     error = ""
+    # Where the scan stands (the record after the last one passed) and where
+    # it stopped, for the entry's scan stamp.
+    pos = evtx_reader.parse_cursor(resume_from)
+    stop: Optional[tuple[int, int]] = None
     try:
         if output_path:
             with open(output_path, "a" if resume_from else "w", encoding="utf-8") as out:
@@ -221,7 +337,9 @@ def evtx_dump(evtx_path: str, output_path: Optional[str] = None,
                 for ci, ri, xml, _ts in evtx_reader.iter_from(evtx_path, resume_from):
                     if deadline is not None and time.monotonic() > deadline:
                         cursor = f"{ci}:{ri}"
+                        stop = (ci, ri)
                         break
+                    pos = (ci, ri + 1)
                     if xml is None:
                         unreadable += 1
                         continue
@@ -234,19 +352,32 @@ def evtx_dump(evtx_path: str, output_path: Optional[str] = None,
             for ci, ri, xml, _ts in evtx_reader.iter_from(evtx_path, resume_from):
                 if xml is None:
                     unreadable += 1
+                    pos = (ci, ri + 1)
                     continue
                 if len(records) >= max(1, int(max_records)):
                     truncated = True
+                    stop = (ci, ri)          # this record is not taken
                     break
                 if deadline is not None and time.monotonic() > deadline:
                     cursor = f"{ci}:{ri}"
+                    stop = (ci, ri)
                     break
                 records.append(xml)
+                pos = (ci, ri + 1)
     except Exception as exc:  # noqa: BLE001 — a corrupt log is a result, not a crash
         error = f"{type(exc).__name__}: {exc}"
     elapsed = time.monotonic() - start
     cut = bool(cursor) and not error
-    success = not error and not cut and (written > 0 or bool(records))
+    scan = None if error else _scan_stamp(
+        "misc.evtx_dump", evtx_path, {},
+        {"evtx_path": evtx_path, **({"output_path": output_path} if output_path else
+                                    {"max_records": int(max_records)})},
+        resume_from, stop or pos, stop is None)
+    # A resume that ran to the end with no record left is a result only as
+    # the end of a chain begun at the start (_ends_chain).
+    success = not error and not cut and (written > 0 or bool(records) or _ends_chain(resume_from, scan))
+    if resume_from and not success and not error and not cut:
+        error = _nothing_read(resume_from)
     extra = None
     out: dict = {
         "success": success,
@@ -285,7 +416,8 @@ def evtx_dump(evtx_path: str, output_path: Optional[str] = None,
     cid = _log_inprocess_call(f"<py>:evtx_dump {evtx_path}", success=success,
                               elapsed=elapsed, stderr=error or (out.get("note") or ""),
                               stdout=json.dumps(out, default=str),
-                              truncated=truncated or cut, exit_code=0 if success else 1, extra=extra)
+                              truncated=truncated or cut, exit_code=0 if success else 1, extra=extra,
+                              scan=scan)
     if cid:
         out["_atlas_call_id"] = cid
     if on:
@@ -296,7 +428,7 @@ def evtx_dump(evtx_path: str, output_path: Optional[str] = None,
     return out
 
 
-@mcp.tool()
+@mcp.tool(meta={"input_shape": "file"})
 @output_safe
 def evtx_filter(evtx_path: str, event_ids: str,
                 max_results: int = 200,
@@ -390,12 +522,18 @@ def evtx_filter(evtx_path: str, event_ids: str,
     start = time.monotonic()
     deadline = start + effective_budget
     cursor = next_page = ""
+    # Where the scan stands (the record after the last one passed) and where
+    # it stopped, for the entry's scan stamp.
+    pos = evtx_reader.parse_cursor(resume_from)
+    stop: Optional[tuple[int, int]] = None
     try:
         for ci, ri, xml, ts in evtx_reader.iter_from(evtx_path, resume_from):
             if time.monotonic() > deadline:
                 timed_out = True
                 cursor = f"{ci}:{ri}"
+                stop = (ci, ri)
                 break
+            pos = (ci, ri + 1)
             if xml is None:
                 continue
             scanned += 1
@@ -408,6 +546,7 @@ def evtx_filter(evtx_path: str, event_ids: str,
                 if len(results) >= max(1, int(max_results)):
                     cap_hit = True
                     next_page = f"{ci}:{ri + 1}"     # the record after the last match
+                    stop = pos
                     break
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"
@@ -415,9 +554,20 @@ def evtx_filter(evtx_path: str, event_ids: str,
 
     # A budget cut without reaching the cap is an incomplete scan and is
     # never success: that is exactly the shape that lets an absent Event ID
-    # pass as a clean negative.
+    # pass as a clean negative. A resume that ran to the end with no record
+    # left is a result only as the end of a chain begun at the start
+    # (_ends_chain): any other cursor that reads nothing is no scan at all.
     incomplete = bool(timed_out and not cap_hit)
-    success = not error and not incomplete and (scanned > 0 or bool(results))
+    ids_text = ",".join(str(i) for i in sorted(ids))
+    window = {k: v for k, v in (("time_start", ts_lo), ("time_end", ts_hi)) if v}
+    budget = {} if requested_budget == 60 else {"wall_clock_budget_s": requested_budget}
+    scan = None if error else _scan_stamp(
+        "misc.evtx_filter", evtx_path, {"event_ids": ids_text, **window},
+        {"evtx_path": evtx_path, "event_ids": ids_text, **window, "max_results": int(max_results), **budget},
+        resume_from, stop or pos, stop is None)
+    success = not error and not incomplete and (scanned > 0 or bool(results) or _ends_chain(resume_from, scan))
+    if resume_from and not success and not error and not incomplete:
+        error = _nothing_read(resume_from)
     guidance: list[str] = []
     if incomplete:
         guidance = [
@@ -473,7 +623,9 @@ def evtx_filter(evtx_path: str, event_ids: str,
         stderr=(error or (guidance[0] if incomplete else "")),
         stdout=json.dumps(out, default=str),
         truncated=cap_hit or timed_out, exit_code=0 if success else 1,
-        extra=({"incomplete": True, "resume": {"resume_from": cursor}} if incomplete and deadline_on else None))
+        extra=({"incomplete": True, "resume": {"resume_from": cursor}} if incomplete and deadline_on else None),
+        scan=scan, read_filter=_read_filter(evtx_path, ids_text, window, resume_from, scan, success, scanned,
+                                            skipped, len(results)))
     if cid:
         out["_atlas_call_id"] = cid
     if deadline_on:
@@ -779,7 +931,7 @@ def _resolve_regripper_plugin(plugin: str, index) -> dict:
     return {"mode": "unknown", "suggestions": _regripper_suggest(norm, index)}
 
 
-@mcp.tool(meta={"input_names": ["SYSTEM", "SOFTWARE", "SAM", "SECURITY", "NTUSER.DAT", "UsrClass.dat", "*.hve"]})
+@mcp.tool(meta={"input_shape": "file", "input_names": ["SYSTEM", "SOFTWARE", "SAM", "SECURITY", "NTUSER.DAT", "UsrClass.dat", "*.hve"]})
 @output_safe
 def regripper_hive(
     hive_path: str,
@@ -871,7 +1023,11 @@ def regripper_list_plugins() -> dict:
 
 # ── USN Journal ───────────────────────────────────────────────────────────────
 
-@mcp.tool(meta={"input_names": ["$UsnJrnl:$J"]})
+# The journal's live name plus the names public collectors give its copy
+# (KAPE and MFTECmd "$J"; Velociraptor's percent-escaped colon, as
+# core.evidence_profile._VOLUME_PART_RE reads "C%3A"): input-format knowledge,
+# from no case; the same names as eztools.ez_mftecmd_usn.
+@mcp.tool(meta={"input_names": ["$UsnJrnl:$J", "$J", "$UsnJrnl%3A$J"]})
 @output_safe
 def usnparser_parse(usn_journal: str, output_path: Optional[str] = None) -> dict:
     """
@@ -971,11 +1127,15 @@ def onedrive_odl(odl_dir: str, settings_dir: str = "", output_path: Optional[str
 
 # ── Browser forensics ─────────────────────────────────────────────────────────
 
-# What a refusal of hindsight_chrome tells the model to do instead. Nothing
-# else in Atlas reads a Chromium profile's SQLite stores on Linux: table.*
-# reads csv, tsv, xlsx and jsonl only and refuses the raw files, and SQLECmd
-# does not run here, so the honest outcome is a stated gap.
-_HINDSIGHT_UNPARSED = "browser history could not be parsed on this system: record that as a limitation"
+# What a refusal of hindsight_chrome tells the model to do instead: the
+# profile's SQLite stores are tables the table tools read as they lie. What
+# those tools do not read (the profile's LevelDB folders and its cache, which
+# hindsight alone decodes) is a stated gap when a question needs it.
+_HINDSIGHT_UNPARSED = (
+    "read the profile's SQLite stores (History, Cookies, Login Data, Web Data) directly: "
+    "table.table_schema on one file lists its tables and columns, then table.table_query with "
+    "sheet=<table>. The profile's other stores (its LevelDB folders, the cache) stay unparsed on this "
+    "system: record that as a limitation when a question needs them")
 
 
 @mcp.tool()
@@ -1012,7 +1172,28 @@ def hindsight_chrome(
         "-o", output_file,
         "-f", fmt,
     ]
-    res = run(cmd, timeout=300, output_dir=output_dir)
+    # Left to itself hindsight keeps its log and its copies of the profile's
+    # stores beside its own script (a relative path is re-rooted there too):
+    # one place for every case, where a store's -wal left by one profile is
+    # replayed into the next profile's copy of the same name. Both go beside
+    # the run's spills, which no evidence walk reads: one log per case, the
+    # copies in a folder of this call alone, removed after any outcome.
+    # Without a spill folder they go under output_dir. A remote run keeps
+    # hindsight's own places: these paths are local ones.
+    import uuid
+
+    from core import remote as _remote
+    copies = ""
+    if not _remote.is_enabled():
+        from core.executor import _spill_target_dir
+        side = os.path.abspath(_spill_target_dir() or output_dir)
+        copies = os.path.join(side, f"hindsight-temp-{uuid.uuid4().hex}")
+        cmd += ["-l", os.path.join(side, "hindsight.log"), "--temp_dir", copies]
+    try:
+        res = run(cmd, timeout=300, output_dir=output_dir)
+    finally:
+        if copies:
+            shutil.rmtree(copies, ignore_errors=True)
     # hindsight imports its Chromium readers when it starts: a missing one
     # kills every call, and the traceback reads like a call to retry.
     return missing_module_result(
@@ -1163,6 +1344,375 @@ def parse_scheduled_tasks(tasks_dir: str) -> dict:
         return {"success": False, "error": str(e)}
 
 
+# ── Microsoft Defender quarantine ─────────────────────────────────────────────
+#
+# What the reader knows of the format, and from where:
+# - Layout and key: ERNW's public quarantine-formats notes
+#   (docs/Windows_Defender.md). An Entries file is a 0x3C header (magic, the
+#   two section lengths at 0x28 and 0x2C) and two sections, each RC4
+#   encrypted on its own with one published 256-byte key. Section 1: the
+#   entry GUID, 16 bytes not described, a FILETIME at 0x20, the first eight
+#   bytes of the GUID again at 0x28, a count at 0x30 and the detection name
+#   (UTF-8, NUL-ended) at 0x34. Section 2: a count, that many offsets, and at
+#   each offset one resource: a UTF-16LE path, a field count, a UTF-8 type
+#   name, then 4-aligned fields (length, a 12-bit identifier with a 4-bit
+#   data type above it, data). A ResourceData file is RC4 with the same key
+#   over the whole file. A Resources file has the same header magic and a
+#   0x20-byte first section, which is how it is told from an entry.
+# - The stream sequence inside a ResourceData file: Microsoft's
+#   WIN32_STREAM_ID documentation (BackupRead's stream header: id,
+#   attributes, 64-bit size, name length, name). The ids used below are its
+#   BACKUP_DATA and BACKUP_ALTERNATE_DATA; the others are named for the row.
+# - What the field identifiers mean (0x02 the resource id that names the
+#   ResourceData file, 0x0C the path, 0x0F/0x10/0x11 the file's creation,
+#   last access and last write times, 0x12 its size), that the eight bytes at
+#   0x28 are the threat id, and that a ResourceData file is such a stream
+#   sequence: the dissect.target project's published description of the
+#   format, the one public source for them (facts only, no code of it here).
+_DQ_KEY = bytes.fromhex(
+    "1e87781b8dbaa844ce69702c0c78b786a3f623b738f5edf9af83530fb3fc54fa"
+    "a21eb9cf1331fd0f0da954f687cb9e18279697900e53fb317c9cbce48e23d053"
+    "71ecc15951b8f3649d7ca33ed68dc9047e82c9baad9799d0d458cb847ca9ffbe"
+    "3c8a775233557dde13a8b14087cc1bc8f10f6ecdd083a959cff84a9d1d50755e"
+    "3e191818af23e2293558766d2c07e25712b2ca0b535ed8f6c56ce73d24bdd029"
+    "1771861a54b4c285a9a3db7aca6d224aeacd621db9f2a22ed1e9e11d75bed7dc"
+    "0ecb0a8e68a2ff1263408dc808dffd164b116774cd0b9b8d05411ed6262e429b"
+    "a495676b8398db2f35d3c1b9ced52636f2765e1a95cb7ca4c3ddabddbff38253")
+_DQ_MAGIC = bytes.fromhex("dbe8c501010001000000000000000000")
+# The content check reads the first four of these bytes only: one source
+# lists all sixteen as magic, the other names four as magic and the next
+# four as an undescribed field, which another platform version may set to
+# another value.
+_DQ_MAGIC_HEAD = _DQ_MAGIC[:4]
+_DQ_HEADER = 0x3C
+_DQ_SECTION1_MIN = 0x34
+# An entry lists a detection's resources in a few kilobytes. A section
+# length beyond this is a damaged or foreign record, refused before a read
+# is sized by it.
+_DQ_SECTION_MAX = 16 * 1024 * 1024
+_DQ_CHUNK = 1024 * 1024
+_DQ_STREAM_NAME_MAX = 4096
+_DQ_STREAMS = {1: "DATA", 2: "EA_DATA", 3: "SECURITY_DATA", 4: "ALTERNATE_DATA", 5: "LINK",
+               6: "PROPERTY_DATA", 7: "OBJECT_ID", 8: "REPARSE_DATA", 9: "SPARSE_BLOCK", 10: "TXFS_DATA"}
+_DQ_ENTRY_NAME = "{????????-0000-0000-????-????????????}"
+
+
+class _DamagedQuarantine(ValueError):
+    """A record whose counts, offsets or lengths do not fit its section."""
+
+
+def _dq_filetime(value: int) -> str:
+    import datetime as _dt
+    if not value:
+        return ""
+    try:
+        moment = _dt.datetime(1601, 1, 1, tzinfo=_dt.timezone.utc) + _dt.timedelta(microseconds=value // 10)
+    except OverflowError:
+        return ""
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _dq_text(buf: bytes, pos: int, wide: bool) -> tuple[str, int]:
+    """(text, position after its terminator) of a NUL-ended UTF-16LE or
+    UTF-8 string at ``pos``; a string with no terminator in the section is
+    damage."""
+    if wide:
+        end = pos
+        while end + 2 <= len(buf) and buf[end:end + 2] != b"\x00\x00":
+            end += 2
+        if end + 2 > len(buf):
+            raise _DamagedQuarantine("a path runs past its section")
+        return buf[pos:end].decode("utf-16-le", "replace"), end + 2
+    end = buf.find(b"\x00", pos)
+    if end < 0:
+        raise _DamagedQuarantine("a name runs past its section")
+    return buf[pos:end].decode("utf-8", "replace"), end + 1
+
+
+def _dq_is_entry(path: str) -> bool:
+    """An Entries file by content: the format's magic (_DQ_MAGIC_HEAD) and
+    a first section long enough to be an entry's (a Resources file shares
+    the magic and has a shorter one). A section that does not fit the file
+    is damage, an error row of _dq_entry, not another format."""
+    from Crypto.Cipher import ARC4
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(_DQ_HEADER)
+    except OSError:
+        return False
+    if len(head) < _DQ_HEADER:
+        return False
+    import struct
+    header = ARC4.new(_DQ_KEY).decrypt(head)
+    return header[:4] == _DQ_MAGIC_HEAD and struct.unpack_from("<I", header, 0x28)[0] >= _DQ_SECTION1_MIN
+
+
+def _dq_entry(path: str) -> list[dict]:
+    """The resources one Entries file lists, a row each, every count, offset
+    and length checked against its section before it is used; damage raises
+    _DamagedQuarantine."""
+    import struct
+    from Crypto.Cipher import ARC4
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        header = ARC4.new(_DQ_KEY).decrypt(fh.read(_DQ_HEADER))
+        n1, n2 = struct.unpack_from("<II", header, 0x28)
+        if n1 > _DQ_SECTION_MAX or n2 > _DQ_SECTION_MAX or _DQ_HEADER + n1 + n2 > size:
+            raise _DamagedQuarantine("the section lengths exceed the file")
+        s1 = ARC4.new(_DQ_KEY).decrypt(fh.read(n1))
+        s2 = ARC4.new(_DQ_KEY).decrypt(fh.read(n2))
+    if len(s1) < _DQ_SECTION1_MIN or len(s2) < 4:
+        raise _DamagedQuarantine("a section is shorter than its fixed part")
+    stamp, threat = struct.unpack_from("<QQ", s1, 0x20)
+    detection, _ = _dq_text(s1, 0x34, False)
+    base = {"entry_file": os.path.basename(path), "detection": detection, "threat_id": threat,
+            "entry_time_utc": _dq_filetime(stamp)}
+    count = struct.unpack_from("<I", s2, 0)[0]
+    if count > (len(s2) - 4) // 4:
+        raise _DamagedQuarantine(f"{count} resources do not fit the section")
+    rows = []
+    for k in range(count):
+        start = struct.unpack_from("<I", s2, 4 + 4 * k)[0]
+        if start >= len(s2):
+            raise _DamagedQuarantine("a resource offset lies past the section")
+        path_text, pos = _dq_text(s2, start, True)
+        if pos + 2 > len(s2):
+            raise _DamagedQuarantine("a resource ends before its field count")
+        fields = struct.unpack_from("<H", s2, pos)[0]
+        kind, pos = _dq_text(s2, pos + 2, False)
+        row = {**base, "type": kind, "path": path_text}
+        for _ in range(fields):
+            pos = start + ((pos - start + 3) & ~3)
+            if pos + 4 > len(s2):
+                raise _DamagedQuarantine("a field header lies past the section")
+            length, ident = struct.unpack_from("<HH", s2, pos)
+            data = s2[pos + 4:pos + 4 + length]
+            if len(data) < length:
+                raise _DamagedQuarantine("a field runs past the section")
+            pos += 4 + length
+            fid = ident & 0x0FFF
+            if fid == 0x02:
+                row["resource_id"] = data.hex().upper()
+            elif fid == 0x0C:
+                row["path"] = data.decode("utf-16-le", "replace").rstrip("\x00")
+            elif fid == 0x12:
+                row["size"] = int.from_bytes(data[:8], "little")
+            elif fid in (0x0F, 0x10, 0x11):
+                name = {0x0F: "created_utc", 0x10: "accessed_utc", 0x11: "modified_utc"}[fid]
+                row[name] = _dq_filetime(int.from_bytes(data[:8], "little"))
+        rows.append(row)
+    return rows
+
+
+def _dq_safe_name(text: str, fallback: str) -> str:
+    """One file-name component from a name the quarantined file supplied:
+    its last component by either separator, without separators, NUL, control
+    characters and leading dots."""
+    last = re.split(r"[\\/]", str(text or ""))[-1]
+    clean = "".join(ch for ch in last if ch >= " " and ch != "\x7f").lstrip(". ")
+    return clean or fallback
+
+
+def _dq_fit(name: str, room: int) -> str:
+    """``name`` cut to ``room`` bytes (a file name may have 255)."""
+    return name.encode("utf-8", "replace")[:room].decode("utf-8", "ignore")
+
+
+def _dq_child(folder: str, name: str) -> str:
+    """The child of ``folder`` named ``name`` in any case, "" for none."""
+    try:
+        for entry in os.listdir(folder):
+            if entry.casefold() == name.casefold():
+                return os.path.join(folder, entry)
+    except OSError:
+        pass
+    return ""
+
+
+def _dq_streams(path: str, out_base: str = "") -> dict:
+    """Walk the stream sequence of one ResourceData file, decrypted in
+    chunks by one cipher object (RC4 keeps its place between calls), never
+    read whole: each stream's kind and size, the three hashes of the DATA
+    stream, and with ``out_base`` the DATA stream written there and each
+    named stream beside it. A header that does not fit what is left of the
+    file ends the walk with ``damage``."""
+    import hashlib
+    import struct
+    from Crypto.Cipher import ARC4
+    cipher = ARC4.new(_DQ_KEY)
+    left = os.path.getsize(path)
+    out: dict = {"streams": [], "written": []}
+    named = {out_base}
+    with open(path, "rb") as fh:
+        def take(n: int) -> bytes:
+            nonlocal left
+            data = fh.read(n)
+            left -= len(data)
+            return cipher.decrypt(data) if data else b""
+
+        while left >= 20:
+            head = take(20)
+            if len(head) < 20:
+                break                 # the file ended under the read
+            sid, _attrs, size, name_len = struct.unpack("<IIQI", head)
+            if not (sid or size or name_len):
+                break                 # zero bytes after the last stream: the format's padding
+            if name_len > min(left, _DQ_STREAM_NAME_MAX) or size > left - name_len:
+                out["damage"] = "a stream header does not fit the rest of the file"
+                break
+            name = take(name_len).decode("utf-16-le", "replace").rstrip("\x00")
+            kind = _DQ_STREAMS.get(sid, f"stream {sid}")
+            out["streams"].append(f"{kind}{' ' + name if name else ''} ({size} bytes)")
+            is_data = sid == 1 and "md5" not in out
+            digests = [hashlib.md5(), hashlib.sha1(), hashlib.sha256()] if is_data or (out_base and sid == 4) else []
+            target = ""
+            if out_base and is_data:
+                target = out_base
+            elif out_base and sid == 4:
+                # ":name:$DATA" is how the stream header spells a named
+                # stream. The base name leaves room for the suffix, and a
+                # second stream of the same cleaned name gets a number, so
+                # no stream is written over the data stream or another.
+                ads = _dq_fit(_dq_safe_name(name.strip(":").rsplit(":$", 1)[0].replace(":", "_"), "stream"), 60)
+                target, n = f"{out_base}.{ads}", 1
+                while target in named:
+                    n += 1
+                    target = f"{out_base}.{ads}.{n}"
+            named.add(target)
+            sink = None
+            if target:
+                assert_output_safe(target)
+                sink = open(target, "wb")
+            try:
+                todo = size
+                while todo:
+                    block = take(min(todo, _DQ_CHUNK))
+                    if not block:
+                        out["damage"] = "a stream ends before its stated size"
+                        break
+                    todo -= len(block)
+                    for d in digests:
+                        d.update(block)
+                    if sink:
+                        sink.write(block)
+            finally:
+                if sink:
+                    sink.close()
+            if is_data:
+                out.update(md5=digests[0].hexdigest(), sha1=digests[1].hexdigest(), sha256=digests[2].hexdigest())
+                if target:
+                    out["recovered_to"] = target
+            elif target:
+                out["written"].append(f"{target} ({size} bytes, sha256 {digests[2].hexdigest()})")
+            if "damage" in out:
+                break
+    return out
+
+
+@mcp.tool(meta={"input_shape": "either", "input_names": [_DQ_ENTRY_NAME]})
+@output_safe
+def defender_quarantine(quarantine_path: str, output_dir: Optional[str] = None) -> dict:
+    """
+    Read Microsoft Defender's quarantine: what was detected, where the file
+    was, and the quarantined file itself.
+    quarantine_path: the Quarantine folder (ProgramData/Microsoft/Windows
+        Defender/Quarantine), its Entries folder, or one Entries file.
+    output_dir: also write each quarantined file there (its data stream, and
+        any alternate data stream beside it) and every row to
+        quarantine_entries.csv. Without it nothing is written.
+
+    One row per quarantined resource: detection (Defender's name for it),
+    threat_id, entry_time_utc (the timestamp the quarantine entry carries),
+    type (file, regkey, ...), path (where the resource was), and for a file
+    its size, created_utc / modified_utc / accessed_utc (the original file's
+    own times), the streams kept, and md5 / sha1 / sha256 of its content.
+    """
+    try:
+        from Crypto.Cipher import ARC4  # noqa: F401
+    except ImportError:
+        return {"success": False, "error": "pycryptodome is not installed; it installs with "
+                "requirements.txt (pip install pycryptodome)."}
+    from core.paths import resolve_path_ci
+    path, _ = resolve_path_ci(os.path.expanduser(quarantine_path))
+
+    def wrong_kind(why: str) -> dict:
+        return {"success": False, "gate": "wrong_input_kind", "failure_class": "wrong_input_kind",
+                "error": f"{quarantine_path!r} is no Defender quarantine: {why}", "path": quarantine_path,
+                "use_instead": "the Quarantine folder under ProgramData/Microsoft/Windows Defender, "
+                               "or strings.file_identify to see what this file is"}
+
+    if os.path.isdir(path):
+        entries_dir = _dq_child(path, "Entries") or path
+        root = path if entries_dir != path else os.path.dirname(path.rstrip("/"))
+        try:
+            names = sorted(os.listdir(entries_dir))
+        except OSError as e:
+            return {"success": False, "error": f"cannot list {entries_dir}: {e}"}
+        found = [os.path.join(entries_dir, n) for n in names if os.path.isfile(os.path.join(entries_dir, n))]
+        files = [f for f in found if _dq_is_entry(f)]
+        skipped = len(found) - len(files)
+        if not files:
+            return wrong_kind("the folder holds no Entries file (none starts with the format's header)")
+    elif os.path.isfile(path):
+        if not _dq_is_entry(path):
+            return wrong_kind("the file does not start with an Entries file's header")
+        files, skipped = [path], 0
+        root = os.path.dirname(os.path.dirname(path))
+    else:
+        return {"success": False, "error": f"not found: {quarantine_path}"}
+
+    if output_dir:
+        assert_output_safe(output_dir)
+        os.makedirs(output_dir, exist_ok=True)
+    data_dir = _dq_child(root, "ResourceData")
+    rows: list[dict] = []
+    for entry in files:
+        try:
+            listed = _dq_entry(entry)
+        except (_DamagedQuarantine, OSError, ValueError) as e:
+            rows.append({"entry_file": os.path.basename(entry), "error": f"damaged entry: {e}"})
+            continue
+        for row in listed:
+            rid = row.get("resource_id")
+            if rid:
+                held = _dq_child(_dq_child(data_dir, rid[:2]), rid) if data_dir else ""
+                if not data_dir:
+                    row["resource_file"] = ("no ResourceData folder beside the Entries folder: read the whole "
+                                            "Quarantine folder to get the file")
+                elif not held:
+                    row["resource_file"] = "not present in ResourceData: the entry is listed, the file is not kept"
+                else:
+                    row["resource_file"] = held
+                    target = ""
+                    if output_dir:
+                        name = _dq_fit(f"{rid}_{_dq_safe_name(row.get('path'), 'file')}", 180)
+                        target = os.path.join(output_dir, name)
+                    try:
+                        got = _dq_streams(held, target)
+                    except OSError as e:
+                        got = {"damage": f"cannot read: {e}"}
+                    row.update({k: v for k, v in got.items() if v or k == "streams"})
+            rows.append(row)
+
+    result = {"success": True, "quarantine": root, "entry_files": len(files),
+              **({"files_that_are_no_entry": skipped} if skipped else {}),
+              "row_count": len(rows), "rows": rows}
+    if output_dir:
+        import csv
+        csv_path = os.path.join(output_dir, "quarantine_entries.csv")
+        assert_output_safe(csv_path)
+        cols = list(dict.fromkeys(k for r in rows for k in r))
+        with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=cols)
+            writer.writeheader()
+            for r in rows:
+                writer.writerow({k: "; ".join(map(str, v)) if isinstance(v, list) else v for k, v in r.items()})
+        result["csv_path"] = csv_path
+    elif any("md5" in r for r in rows):
+        result["hint"] = "pass output_dir to write the quarantined files out (under analysis/ or exports/)"
+    return result
+
+
 # ── PDF analysis ──────────────────────────────────────────────────────────────
 
 @mcp.tool(meta={"reads": list(MT.PDF)})
@@ -1258,8 +1808,21 @@ def _pe_report(pe, path: str) -> dict:
         hints.append(f"writable+executable section(s) {rwx}")
     if overlay:
         hints.append(f"{overlay} bytes of overlay data after the last section")
+    # The import hash: pefile's MD5 over the ordered "dll.function" list.
+    # An empty answer is a file with no import directory (the hint below
+    # says so); a raise (a name it cannot order) is said, since a missing
+    # key must not read as "no imports".
+    imphash = ""
+    try:
+        imphash = str(pe.get_imphash() or "")
+    except AttributeError:
+        pass                      # a parser object without the method
+    except Exception as e:  # noqa: BLE001 - pefile raises several types on a damaged import table
+        hints.append(f"import hash not computed ({type(e).__name__}): the import table could not be ordered")
     if imports and len(flat) < 8:
-        hints.append("very small import table: a loader or packed stub")
+        hints.append("very small import table: a loader or packed stub"
+                     + ("; an imphash over so few imports is shared by unrelated files built on the same stub"
+                        if imphash else ""))
     if not imports:
         hints.append("no import table")
     return {
@@ -1276,6 +1839,9 @@ def _pe_report(pe, path: str) -> dict:
         "sections": sections,
         "import_dlls": sorted(imports),
         "import_count": len(flat),
+        **({"imphash": imphash,
+            "imphash_is": "the MD5 of the ordered import list, not of the file: files built on one "
+                          "import list share it"} if imphash else {}),
         "apis_of_interest": interesting,
         "exports": exports[:50],
         "overlay_bytes": overlay,
@@ -1287,7 +1853,8 @@ def _pe_report(pe, path: str) -> dict:
 @output_safe
 def pe_scanner(file_path: str) -> dict:
     """Triage a PE executable: headers, timestamps, sections with entropy,
-    imports of interest, overlay and packer hints (pefile, in process)."""
+    imports of interest, the import hash (imphash), overlay and packer hints
+    (pefile, in process)."""
     try:
         import pefile
     except ImportError:
@@ -1347,7 +1914,7 @@ def _pre_report_ready_gate() -> dict | None:
     the listed work and re-running reason.pre_report_check — there is no
     partial-report bypass on retry.
     """
-    from core.execution_log import log
+    from core.execution_log import is_result_record, log
 
     pre_report_entry = None
     substantive_after = 0
@@ -1355,7 +1922,7 @@ def _pre_report_ready_gate() -> dict | None:
         if e.get("type") == "reason_call" and e.get("tool") == "reason_pre_report_check":
             pre_report_entry = e
             break
-        if (e.get("type") == "tool_call"
+        if (e.get("type") == "tool_call" and not is_result_record(e)
                 and not str(e.get("cmd", "")).startswith(_PRE_REPORT_NEUTRAL_CMDS)):
             substantive_after += 1
     if pre_report_entry is None:
@@ -1577,36 +2144,28 @@ def _normalize_finding_text(text: str) -> str:
 _LINEAGE_LOOKBACK = 400
 
 
-# Artifact names per trace entry, keyed by call id and text length: the
-# text an entry is judged on does not change once recorded, and extracting
-# names from a few hundred 4 KB excerpts on every finding would otherwise
-# cost most of a second.
-_ENTRY_TOKENS: dict[tuple[int, int], frozenset[str]] = {}
+def _calls_about(entries: list[dict], wanted: dict[str, bool], *,
+                 spill: bool = True) -> list[dict]:
+    """The tool/reason calls in ``entries`` that show the ``wanted`` names
+    (``lineage_relevance.described_names``), in order: searched by name in
+    the command, evidence reference, arguments, excerpt and, with ``spill``,
+    the head of the spilled output (``lineage_relevance.names_in_entry``),
+    so a call that showed the artifact in a row past the excerpt, or as row
+    cells no path extractor reads, is found.
 
-
-def _entry_artifact_tokens(entry: dict, *, include_file: bool = False) -> frozenset[str]:
-    from core.entities import artifact_tokens
-    from tools._gates.lineage_relevance import entry_text
-    text = entry_text(entry, include_file=include_file)
-    key = (int(entry.get("call_id") or 0), len(text))
-    tokens = _ENTRY_TOKENS.get(key)
-    if tokens is None:
-        tokens = frozenset(artifact_tokens(text))
-        if len(_ENTRY_TOKENS) > 5000:
-            _ENTRY_TOKENS.clear()
-        _ENTRY_TOKENS[key] = tokens
-    return tokens
-
-
-def _calls_about(entries: list[dict], wanted: set[str]) -> list[dict]:
-    """The tool/reason calls in ``entries`` whose command, evidence reference,
-    arguments or output name one of the ``wanted`` artifacts, in order."""
-    return [
-        e for e in entries
+    When some call shows a described file name, only those calls: a call
+    that shows only a folder of the path (a listing of other files in the
+    same profile folder) is about another file. Limit: a generic file name
+    the finding names beside a folder (``cmd.exe`` run from a staging
+    folder) ranks every call that shows it above a listing of the folder."""
+    from tools._gates.lineage_relevance import names_in_entry
+    shown = [
+        (e, names_in_entry(e, wanted, spill=spill)) for e in entries
         if e.get("type") in ("tool_call", "reason_call") and e.get("call_id")
         and not _own_words_entry(e)
-        and wanted & _entry_artifact_tokens(e)
     ]
+    files = [e for e, found in shown if any(wanted[n] for n in found)]
+    return files or [e for e, found in shown if found]
 
 
 def _infer_input_call_ids(window: list[dict], k: int = 5,
@@ -1623,8 +2182,8 @@ def _infer_input_call_ids(window: list[dict], k: int = 5,
     window) and then in the window; recency is the fallback only when
     nothing names them.
     """
-    from core.entities import artifact_tokens
     from tools._gates.citation_support import complete_view, is_absence_claim
+    from tools._gates.lineage_relevance import described_names
 
     recent = [
         e for e in window
@@ -1642,12 +2201,14 @@ def _infer_input_call_ids(window: list[dict], k: int = 5,
         def _basis(e: dict) -> bool:
             return True
     recent = [e for e in recent if _basis(e)]
-    wanted = artifact_tokens(description) if description else set()
+    wanted = described_names(description) if description else {}
     if wanted:
-        about = _calls_about(entries if entries is not None else window, wanted)
+        # Ranked among the calls that may be the basis, so a file-name call
+        # that is no basis does not hide a folder call that is one.
+        pool = [e for e in (entries if entries is not None else window) if _basis(e)]
+        about = _calls_about(pool, wanted)
         if not about and entries is not None:
-            about = _calls_about(window, wanted)
-        about = [e for e in about if _basis(e)]
+            about = _calls_about([e for e in window if _basis(e)], wanted)
         if about:
             return [int(e["call_id"]) for e in about[-k:]]
     return [int(e["call_id"]) for e in recent[-k:]]
@@ -1792,24 +2353,26 @@ def _claim_terms_text(description: str, host: str = "") -> str:
         return "what this finding names"
 
 
-def _not_shown_line(log, description: str, host: str = "") -> str:
-    """The citation line of a not_shown finding: the values no row of the
-    trace holds at all (unseen_terms), or, when each stands in some row but
-    no row binds them as the finding does, all of them, said to be apart."""
+def _not_shown_line(log, description: str, host: str = "", result: dict | None = None) -> str:
+    """The citation line of a finding no record binds (not_shown or
+    shown_apart), rendered from the result its status came from
+    (citation_support.citation_line): the values no eligible output holds
+    and what to do about each, or, when each stands in some row, where, and
+    that Atlas's row check found no one row or block holding them. Without
+    ``result`` the split is computed over the trace (citation_split)."""
+    line = ""
     try:
-        from core.forensic_citation import known_case_hosts
-        from tools._gates.citation_support import unseen_terms
-        tool_calls = [e for e in (getattr(log, "_entries", None) or []) if e.get("type") == "tool_call"]
-        unseen, every = unseen_terms(description, tool_calls, hosts=known_case_hosts(log.case_dir()),
-                                     host=host, case_dir=log.case_dir())
+        from tools._gates.citation_support import citation_line, citation_split
+        if result is None:
+            from core.forensic_citation import known_case_hosts
+            tool_calls = [e for e in (getattr(log, "_entries", None) or []) if e.get("type") == "tool_call"]
+            result = citation_split(description, [], tool_calls, host=host,
+                                    hosts=known_case_hosts(log.case_dir()), case_dir=log.case_dir())
+        line = citation_line(result)
     except Exception:  # noqa: BLE001 - the line falls back to every value
-        unseen, every = [], []
-    if unseen:
-        return (f"no call in the trace shows {', '.join(unseen[:6])}; the report states that. Cite the "
-                "call whose row carries it, or leave that detail out.")
-    terms = ", ".join(every[:6]) if every else _claim_terms_text(description, host)
-    return (f"no row in the trace shows {terms} together as the finding states them; the report states "
-            "that. Cite the call whose row carries them together, or leave the detail out.")
+        line = ""
+    return line or (f"no row in the trace shows {_claim_terms_text(description, host)} as the finding states "
+                    "it; the report states that. Cite the call whose row carries it.")
 
 
 def _locate_for(log, cited: list[int], description: str, host: str = "") -> list[int]:
@@ -1839,33 +2402,30 @@ def _replace_irrelevant_lineage(log, lookback: list[dict], cited: list[int],
     names artifacts names other ones; None when the citation is fine, or
     when nothing in the trace is about the named artifacts.
 
-    Judged as lineage_relevance judges: on concrete artifact names only,
-    and only when both the finding and the cited calls name some.
+    Judged as lineage_relevance judges, by its own reader
+    (``judged_calls``): on concrete artifact names only, and only when both
+    the finding and the cited calls name some.
     """
-    from core.entities import artifact_tokens
-    wanted = artifact_tokens(description)
+    from tools._gates.lineage_relevance import described_names, judged_calls
+    wanted = described_names(description)
     if not wanted:
         return None
     try:
         by = log.index().by_call_id or {}
     except Exception:  # noqa: BLE001
         return None
-    named: set[str] = set()
-    for cid in cited:
-        ent = by.get(cid) or {}
-        if ent.get("type") == "tool_call":
-            named |= _entry_artifact_tokens(ent, include_file=True)
-    if not named or (named & wanted):
+    judged = judged_calls([(c, by.get(c) or {}) for c in cited], wanted)
+    if not judged:
         return None
     about = _calls_about(lookback, wanted)
     if not about:
         return None
     relevant = [int(e["call_id"]) for e in about[-k:]]
-    # Cited calls that name no artifact (a reasoning step, a listing) are
-    # neutral and stay.
-    neutral = [c for c in cited
-               if (by.get(c) or {}).get("type") != "tool_call"
-               or not _entry_artifact_tokens(by.get(c) or {})]
+    # Cited calls the gate does not judge against the finding (a reasoning
+    # step, a listing that names no artifact, a cut result kept nowhere)
+    # are neutral and stay.
+    against = {c for c, _, _ in judged}
+    neutral = [c for c in cited if c not in against]
     return list(dict.fromkeys(neutral + relevant))
 
 
@@ -1950,9 +2510,14 @@ def _tool_entry_text_blobs(entry: dict, *, include_files: bool = False) -> list[
     too — that is where the rows of a table result live once they exceed
     the trace excerpt.
     """
+    from core.execution_log import searched_head
     blobs: list[str] = []
     if not isinstance(entry, dict):
         return blobs
+    # The argument record counts to its head: a search's pattern is the
+    # analyst's words, and past the head it would ground a quotation or an
+    # auto-cited value.
+    entry = searched_head(entry)
     if include_files and entry.get("stdout_file"):
         try:
             with open(str(entry["stdout_file"]), "r", encoding="utf-8", errors="replace") as fh:
@@ -1999,6 +2564,38 @@ def _is_evidence_entry(entry: dict) -> bool:
     return citation_class(entry) == "evidence"
 
 
+def _named_hosts(log, description: str, host: str = "") -> set[str]:
+    """The hosts a claim names, lower-cased: ``host`` and the case hosts
+    its text names (citation_support.claim_terms)."""
+    try:
+        from core.forensic_citation import known_case_hosts
+        from tools._gates.citation_support import claim_terms
+        return {h.lower() for h in claim_terms(description or "", known_case_hosts(log.case_dir()),
+                                                host=host or "")["hosts"] if h}
+    except Exception:  # noqa: BLE001
+        return {host.lower()} if host else set()
+
+
+def _blobs_of_hosts(ent: dict, named: set[str], log) -> list[str] | None:
+    """The text of ``ent`` a claim naming ``named`` may borrow from: none
+    when the call read evidence of case hosts and none of them (the host
+    test of citation_support.call_shows); of a trace search, the hits of
+    a named host or with no host key; None when the host test leaves the
+    call whole."""
+    import json as _json
+
+    from tools._gates.citation_support import _read_paths, is_trace_search, row_host
+    if is_trace_search(ent):
+        from core.indicators import SPILL_READ_CHARS, _output_text, _rows_of
+        rows = _rows_of(ent, _output_text(ent, SPILL_READ_CHARS))[0]
+        if not any(row_host(r) for r in rows):
+            return None
+        return [_json.dumps(r, ensure_ascii=False, default=str) for r in rows
+                if not row_host(r) or row_host(r).lower() in named]
+    read = _read_paths(ent, log.case_dir())[1]
+    return [] if read and not (read & named) else None
+
+
 def _auto_fill_supporting_evidence(
     *,
     description: str,
@@ -2006,6 +2603,7 @@ def _auto_fill_supporting_evidence(
     input_call_ids: list[int],
     linked_call_id: int,
     log,
+    host: str = "",
 ) -> tuple[str, list[int]]:
     """Append uncited claim values found in tool outputs; return the evidence
     and the ids of the calls it drew on beyond the cited ones.
@@ -2017,7 +2615,10 @@ def _auto_fill_supporting_evidence(
     names artifacts, only in the calls that name one of them (``_calls_about``),
     so a value that recurs in unrelated output is not borrowed from it. A
     call used that way is returned, and the caller cites it, so the record
-    and the report judge the finding on the same calls.
+    and the report judge the finding on the same calls. A claim that names
+    hosts (``host`` and the case hosts its text names) borrows from no call
+    that read another host's evidence only, nor from a search hit of
+    another host (citation_support.call_shows' host test).
     """
     try:
         from tools._gates._citation import deterministic_cite_check, extract_claims
@@ -2065,17 +2666,21 @@ def _auto_fill_supporting_evidence(
         # do not contain (a column the query left out, a row from an
         # earlier query) is still cited when a tool result about the same
         # artifacts holds it.
-        window = list(getattr(log, "_entries", []) or [])[-300:]
-        from core.entities import artifact_tokens
-        wanted = artifact_tokens(description or "")
+        window = [
+            e for e in list(getattr(log, "_entries", []) or [])[-300:]
+            if e.get("type") == "tool_call" and _is_evidence_entry(e)
+            and e.get("success") is not False
+        ]
+        from tools._gates.lineage_relevance import described_names
+        wanted = described_names(description or "")
         if wanted:
-            window = _calls_about(window, wanted)
+            # Judged on the text a value is borrowed from (the excerpt, not
+            # the spill): a call whose file row lies only in its spill would
+            # lend a value from a row about another file.
+            window = _calls_about(window, wanted, spill=False)
         n_blobs = 0
+        named = _named_hosts(log, description, host)
         for ent in reversed(window):
-            if ent.get("type") != "tool_call" or not _is_evidence_entry(ent):
-                continue
-            if ent.get("success") is False:
-                continue
             cid = ent.get("call_id")
             try:
                 cid_i = int(cid) if cid is not None else None
@@ -2083,7 +2688,10 @@ def _auto_fill_supporting_evidence(
                 cid_i = None
             if cid_i is not None and cid_i in seen_cids:
                 continue
-            for b in _tool_entry_text_blobs(ent):
+            blobs = _blobs_of_hosts(ent, named, log) if named else None
+            if blobs is None:
+                blobs = _tool_entry_text_blobs(ent)
+            for b in blobs:
                 recent.append((cid_i, b))
                 n_blobs += 1
             if cid_i is not None:
@@ -2099,7 +2707,7 @@ def _auto_fill_supporting_evidence(
     from core.forensic_citation import MACHINE_CITATION_MARK
     additions: list[str] = []
     added_cids: list[int] = []
-    from tools._gates._citation import held_form
+    from tools._gates._citation import held_form, held_span
     evid_l = evidence.lower()
     # Each blob lowered once; a value is looked for in every form it takes in
     # evidence text (JSON-escaped included), and the window spans the form found.
@@ -2109,13 +2717,15 @@ def _auto_fill_supporting_evidence(
             continue
         low = val.lower()
         for cid_i, blob, blob_l in sources:
-            form = held_form(val, blob_l)
-            pos = blob_l.find(form) if form else -1
-            if pos < 0:
+            # The span held_span found, never a find() of its text: a
+            # drive-less form is held only where it starts a path.
+            span = held_span(val, blob_l)
+            if span is None:
                 continue
+            pos, form_end = span
             # a short window around the match for the citation line
             start = max(0, pos - 40)
-            end = min(len(blob), pos + len(form) + 40)
+            end = min(len(blob), form_end + 40)
             snippet = " ".join(blob[start:end].split())
             if cid_i is not None:
                 snippet = f"[call_id={cid_i}] {snippet}"
@@ -2239,23 +2849,11 @@ def _citation_relevance_advisory(description, input_call_ids, linked_call_id, lo
     }
 
 
-def _near_duplicate_min() -> float:
-    """Share of a new finding's content words that a recorded finding must
-    already carry for the new one to count as its restatement; 0 or "off"
-    disables the guard."""
-    import os
-    raw = (os.environ.get("ATLAS_FINDING_NEAR_DUPLICATE_MIN") or "0.7").strip().lower()
-    if raw in ("0", "false", "no", "off"):
-        return 0.0
-    try:
-        return max(0.0, min(1.0, float(raw)))
-    except ValueError:
-        return 0.7
-
-
 # "The same fact" is one rule, core.entities.relation, shared with the answer
-# points (core.answer_synthesis); the guard applies it at its own threshold.
+# points (core.answer_synthesis); the guard applies it at its own threshold
+# (core.entities.near_duplicate_min, which a part's carry reads too).
 from core.entities import NUMBER_RE as _NUMBER_RE  # noqa: E402
+from core.entities import near_duplicate_min as _near_duplicate_min  # noqa: E402
 from core.entities import adds_information as _adds_information  # noqa: E402,F401
 
 
@@ -2339,14 +2937,16 @@ def standing_duplicate_pairs(nodes: dict) -> list[dict]:
     entity or a number, carries every number of the older (a template
     repeated with another time or id is another fact), and is not of a
     lower tier. A pair linked by ``refines`` is kept on purpose and is not
-    listed."""
+    listed, and so is a pair whose cited calls read different hosts
+    (core.claim_graph._hosts_meet)."""
     from core import entities as _ent
+    from core.claim_graph import _hosts_meet
     claims = _standing(nodes, ("claim",))
     out: list[dict] = []
     for i, new in enumerate(claims):
         for old in claims[:i]:
             if " ".join(str(new.get("host") or "").split()).lower() != \
-                    " ".join(str(old.get("host") or "").split()).lower():
+                    " ".join(str(old.get("host") or "").split()).lower() or not _hosts_meet(new, old):
                 continue
             if new.get("refines") == old.get("id") or old.get("refines") == new.get("id"):
                 continue
@@ -2368,6 +2968,127 @@ def standing_duplicate_pairs(nodes: dict) -> list[dict]:
             out.append({"older": old["id"], "newer": new["id"], "relation": kind,
                         "similarity": round(score, 2), "adds": [str(a) for a in added[:3]]})
     return out
+
+
+def declined_supersede_pairs(nodes: dict) -> list[dict]:
+    """Pairs of standing claims where the newer was recorded to replace the
+    older (supersedes=) and the name was not applied, its words not
+    restating the older (``supersedes_declined`` on the newer; not set
+    when the record restated, refined or repaired another standing
+    finding, the likelier target of the name, which its own rule names).
+    The restatement rule is silent on exactly these pairs, so they are
+    listed by the stamp, while both stand."""
+    standing = {str(n.get("id")): n for n in _standing(nodes, ("claim",))}
+    return [{"older": str(n["supersedes_declined"]), "newer": cid} for cid, n in standing.items()
+            if str(n.get("supersedes_declined") or "") in standing]
+
+
+def standing_duplicates_warning(nodes: dict) -> str:
+    """The pre-report advisory naming standing_duplicate_pairs and
+    declined_supersede_pairs, or ""."""
+    pairs = standing_duplicate_pairs(nodes)
+    lines = []
+    for p in pairs:
+        if p["relation"] == "restates":
+            lines.append(f"{p['newer']} restates {p['older']} in other words: supersede one by the other")
+        elif p["relation"] == "elaborates":
+            lines.append(f"{p['newer']} restates {p['older']} at more length: supersede one by the other")
+        else:
+            adds = ", ".join(a.split(":", 1)[-1] for a in p["adds"])
+            lines.append(f"{p['newer']} refines {p['older']}" + (f" (adds {adds})" if adds else "")
+                         + f": supersede {p['older']} by {p['newer']} if it replaces it")
+    listed = {(p["older"], p["newer"]) for p in pairs}
+    # Not duplicates by the rule above: their own sentence, the judgement
+    # before the call.
+    declined = [f"{d['newer']} was recorded to replace {d['older']}, not applied (other words): retire "
+                f"{d['older']} by {d['newer']} only if {d['newer']} states what {d['older']} stated"
+                for d in declined_supersede_pairs(nodes) if (d["older"], d["newer"]) not in listed]
+    out = []
+    if lines:
+        out.append("Standing duplicates, one finding twice in the report: " + "; ".join(lines)
+                   + " (claim.supersede). Keep both where they are different facts.")
+    if declined:
+        out.append("A supersedes= that was not applied, both findings stand: " + "; ".join(declined)
+                   + " (claim.supersede); else keep both.")
+    return " ".join(out)
+
+
+def wording_key_clause(key: dict) -> str:
+    """What a failed wording key says of the record (supersedes_target.wording_key)."""
+    vals = ", ".join(v.partition(":")[2] for v in (key.get("values") or [])[:6])
+    ids = ", ".join(str(c) for c in key.get("calls") or []) or "none recorded"
+    return {"K4": "it asserts no identifier outside its absence sentences, so it states nothing those calls "
+                  "could show",
+            "K1": f"it states {vals}, which calls {ids} do not show",
+            "K2": f"its absence sentences name {vals}, which {key.get('claim')} never stated",
+            "K3": f"it names none of {key.get('claim')}'s identifiers that calls {ids} show"}.get(
+        str(key.get("key")), "it does not pass the key")
+
+
+def wording_exits(key: dict, claim: str, new_claim_id: str = "") -> str:
+    """The ways out of an open wording point, the same words wherever a
+    record or a revision of ``claim`` in other words stands beside it or is
+    refused: where the point stands (key["next"], supersedes_target.
+    point_key: owed with its step, or stated, waiting for the next review)
+    and the withdrawal of ``claim`` as shown wrong by the new one. An owed
+    point with no calls behind the claim names its withdrawal in its step
+    (core.work_order.no_call_exits)."""
+    new = new_claim_id or "<this record's claim id>"
+    out = str(key.get("next") or "")
+    if key.get("calls") or not key.get("owed"):
+        out += (f"; if {new} shows {claim} wrong, withdraw it: claim.supersede(old_id={claim}, reason=\"shown "
+                f"wrong by {new}: ...\")")
+    return out
+
+
+def _wording_beside_note(beside: dict, new_claim_id: str = "") -> str:
+    key = beside["point"]
+    claim = str(beside.get("claim_id") or key.get("claim") or "")
+    ids = ", ".join(str(c) for c in key.get("calls") or []) or "none recorded"
+    return (f"supersedes={beside.get('name')} not applied: this record stands beside {claim}. {claim} has an "
+            f"open reviewer correction (P{key.get('id')}) and is replaced in other words only by a record that "
+            f"asserts an identifier, names one of {claim}'s own, and states none that its calls ({ids}) do not "
+            f"show; {wording_key_clause(key)}. " + wording_exits(key, claim, new_claim_id) + ".")
+
+
+def _supersedes_beside_note(beside: dict, near: dict | None, new_claim_id: str = "",
+                            repaired: dict | None = None) -> str:
+    """What record_finding says when supersedes= named a finding the record
+    does not restate. The judgement comes before the call: the named
+    finding is retired only if this record states what it stated. When the
+    record refines or restates another standing finding, or is another
+    one's citation repair, that one is named first: it is the likelier
+    target of a mistyped name, and the named one gets no ready-made call.
+    A named finding an open review point asks to reword is named with the
+    key the record failed (supersedes_target.wording_key) and where the
+    point stands (misc.wording_exits): no hand revision, which would hand the finding's rows to
+    a record the key refused."""
+    def _short(text, n):
+        return " ".join(str(text or "").split())[:n]
+
+    name, cid = beside.get("name"), beside.get("call_id")
+    if isinstance(beside.get("point"), dict):
+        return _wording_beside_note(beside, new_claim_id)
+    other = ""
+    if repaired is not None:
+        other = (f"This record is the citation repair of finding call_id {repaired.get('call_id')} "
+                 f"('{_short(repaired.get('description'), 60)}'), which it replaces.")
+    elif near is not None:
+        how = {"refines": "is a sharper version of",
+               "elaborates": "restates at more length"}.get(str(near.get("relation")), "restates")
+        other = (f"This record {how} finding call_id {near.get('call_id')} "
+                 f"('{_short(near.get('description'), 60)}'): if that is the finding it replaces, supersede "
+                 "that one's claim with this one (claim.supersede).")
+    if other:
+        return (f"supersedes={name} not applied. {other} It does not restate finding call_id "
+                f"{cid} ('{_short(beside.get('description'), 60)}'), the one named, which stands; retire "
+                "it only if this record states what it stated")
+    call = (f"claim.supersede(old_id={beside['claim_id']}, new_id={new_claim_id}, reason=...)"
+            if beside.get("claim_id") and new_claim_id else
+            "claim.supersede with its claim id as old_id and this record's as new_id")
+    return (f"supersedes={name} not applied: this record does not restate finding call_id {cid} "
+            f"('{_short(beside.get('description'), 90)}'), so both stand. Retire that finding only if "
+            f"this record states what it stated: {call}")
 
 
 def standing_contradictions(nodes: dict) -> list[dict]:
@@ -2412,13 +3133,15 @@ def standing_contradictions(nodes: dict) -> list[dict]:
 
 def standing_contradictions_warning(nodes: dict) -> str:
     """The pre-report advisory naming standing_contradictions, or ""."""
+    from core.claim_graph import withdraw_exit
     pairs = standing_contradictions(nodes)
     if not pairs:
         return ""
     return ("Standing contradictions: " + "; ".join(
         f"{p['older']} and {p['newer']} say opposite things about " + ", ".join(p["words"])
-        for p in pairs) + ". Record the conflict (claim.add_conflict) or supersede the wrong one "
-        "(claim.supersede).")
+        for p in pairs) + ". Record the conflict (claim.add_conflict) while the evidence does not decide; "
+        "the one the evidence shows wrong is withdrawn naming the other: "
+        + withdraw_exit("<the wrong one>", "<the other>") + ".")
 
 
 def _citation_repair_of(existing: dict, description: str, supporting_evidence: str,
@@ -2467,20 +3190,33 @@ def _not_applied(entry: dict, confidence: str, mitre_techniques) -> str:
     return " and ".join(lost)
 
 
-def _supersede_finding_claim(existing: dict, new_claim_id: str, reason: str) -> str:
+def _supersede_finding_claim(existing: dict, new_claim_id: str, reason: str, *, named_only: bool = False,
+                             reply: dict | None = None) -> str:
     """Retire the claim the finding ``existing`` minted in favour of
     ``new_claim_id``, recording why: a citation repair, or a re-record that
-    names the finding it replaces. Returns the superseded claim id, or ''."""
+    names the finding it replaces. ``named_only``: a replacement a review
+    point's key admitted carries only the typed rows it still names
+    (core.claim_graph._supersede). ``reply``: the record's result, which
+    takes the question parts that waited for the record and refused it
+    (task_parts_not_answered). Returns the superseded claim id, or ''."""
     try:
         from core.claim_graph import (find_claim_by_finding_call_id, is_current_belief,
                                       load_graph, resolve_case_dir, supersede)
         cd = resolve_case_dir(None)
         if not cd:
             return ""
-        old = find_claim_by_finding_call_id(load_graph(cd), int(existing.get("call_id") or 0))
+        # A belief of an earlier run has no entry in this trace: it carries
+        # no call id and is named by its claim id
+        # (tools/_gates/supersedes_target._review_claim).
+        graph = load_graph(cd)
+        old = (graph.get("nodes") or {}).get(existing.get("claim_id")) \
+            if existing.get("call_id") is None \
+            else find_claim_by_finding_call_id(graph, int(existing.get("call_id") or 0))
         if not old or old.get("id") == new_claim_id or not is_current_belief(old):
             return ""
-        res = supersede(cd, old["id"], new_claim_id, reason=reason)
+        res = supersede(cd, old["id"], new_claim_id, reason=reason, named_only=named_only)
+        if reply is not None and res.get("task_parts_not_answered"):
+            reply.setdefault("task_parts_not_answered", []).extend(res["task_parts_not_answered"])
         return old["id"] if res.get("success") else ""
     except Exception:  # noqa: BLE001
         return ""
@@ -2583,7 +3319,7 @@ def _confirmed_presence(log, description: str, host: str, analyst_call_ids: list
     ATLAS_LINEAGE_WIRING); else the record of the lowering to LIKELY with
     the line that names the call to cite for each value."""
     from tools._gates.citation_support import (
-        _wiring_on, citation_status, shown_values, showing_call)
+        _wiring_on, citation_result, host_gap_text, shown_values, showing_call)
     if not _wiring_on():
         return None
     from core.forensic_citation import known_case_hosts
@@ -2592,8 +3328,9 @@ def _confirmed_presence(log, description: str, host: str, analyst_call_ids: list
     hosts = known_case_hosts(case_dir)
     tool_calls = [e for e in log._entries if e.get("type") == "tool_call"]
     own = [by[c] for c in dict.fromkeys(analyst_call_ids) if c in by]
-    status, located, _detail = citation_status(description, own, located_call_ids, host or "",
-                                               tool_calls, hosts=hosts, case_dir=case_dir)
+    cited_as = citation_result(description, own, located_call_ids, host or "",
+                               tool_calls, hosts=hosts, case_dir=case_dir)
+    status, located = cited_as["status"], cited_as["located"]
     check = shown_values(description, own, hosts=hosts, host=host or "", case_dir=case_dir,
                          tool_calls=tool_calls, supporting_evidence=supporting_evidence or "")
     if status == "cited" and not check["unshown"] and not check["unsupported"]:
@@ -2610,6 +3347,18 @@ def _confirmed_presence(log, description: str, host: str, analyst_call_ids: list
                      f"{label}: no tool output of this run shows it; leave it out, or read it first")
     for sentence in check["unsupported"][:2]:
         parts.append(f"'{_cut_words(sentence, 120)}': cite the complete search that would have shown it")
+    if status == "shown_apart" and cited_as["detail"]:
+        # Every value is shown; what is missing is one row holding them.
+        parts.append(f"{cited_as['detail']}; a call that prints them in one row (a parsed table) binds them")
+    near = next((v for v in cited_as.get("values") or [] if v.get("state") == "host"), None)
+    if status == "not_shown" and near is not None:
+        # Name and time, or a quotation, stand in a row that names no host,
+        # on a case of several (the host value of citation_split or
+        # _host_gap): the host is what no cited row binds, and the same
+        # calls bind it no better a second time.
+        parts.append(f"{host_gap_text(near)}; a host binds only by a row that names it or by a call that read "
+                     "only evidence the Evidence Links tie to it, so with these calls a finding that names "
+                     f"{near['value']} stays LIKELY")
     if not parts:
         parts.append({
             "located": "the calls you cited show none of its values; "
@@ -2620,15 +3369,18 @@ def _confirmed_presence(log, description: str, host: str, analyst_call_ids: list
                              "quote the row text or name its values",
         }.get(status, "the rows of the calls you cited do not show it"))
     line = ("Cite the call whose row shows each: " + "; ".join(parts) + ". Recorded at LIKELY: "
-            "CONFIRMED needs every checkable entity, minute time and quotation of the finding in a "
-            "row of the calls it cites.")
+            "CONFIRMED needs every checkable entity, minute time and quotation of the finding in the "
+            "rows of the calls it cites, a minute time in the same row or block as one of its other values.")
     # A statement of several sentences whose cited rows show some of its
     # values takes the tier of its least-shown part: a part that is a fact
-    # of its own can be recorded on its own and keep its tier.
+    # of its own can be recorded on its own and keep its tier. Not when the
+    # gap is the host: the finding's host holds for every part, so a part
+    # bound by a name, time or quotation is no more CONFIRMED on its own.
+    # Limit: a part bound by an entity alone (host-free) loses the advice.
     from tools._gates.universal_from_truncated import split_sentences
     split = (" A sentence that states a separate fact is a finding of its own: record it with "
              "the call that shows it, and the facts these rows show can be CONFIRMED on their own."
-             if check["shown"] and len(split_sentences(description)) > 1 else "")
+             if check["shown"] and len(split_sentences(description)) > 1 and near is None else "")
     # The error is cut to its bound before the split advice, which is kept whole.
     return {"tier_auto_downgraded_from": "CONFIRMED", "tier_auto_downgraded_to": "LIKELY",
             "tier_auto_downgrade_reason": "citation_values_not_shown",
@@ -2673,15 +3425,67 @@ def _auto_evaluate(description: str, evidence: str,
         note["error"] = str(result.get("error") or "evaluation did not run")[:300]
     if result.get("guidance"):
         note["guidance"] = str(result["guidance"])[:400]
-    from core.envfile import env_flag
-    if env_flag("ATLAS_EXTERNAL_LOOKUP_FIRST"):
-        # The read that would raise the tier travels with the verdict, on a
-        # refusal and on the recorded finding alike.
-        from tools.reasoning import additional_investigation
-        more = additional_investigation(str(result.get("conclusion") or ""))
-        if more:
-            note["additional_investigation"] = more
+    # The read that would raise the tier travels with the verdict, on a
+    # refusal and on the recorded finding alike. It is read on the
+    # evaluator's own answer, before the appended repeated-challenge
+    # guidance, which a section 6 without a "7." heading would run into.
+    from tools.reasoning import additional_investigation
+    more = additional_investigation(
+        str(result.get("conclusion") or "").split("\n\nREPEATED CHALLENGE: ", 1)[0])
+    if more:
+        note["additional_investigation"] = more
     return note
+
+
+def _current_evaluation(log, description: str, evidence: str, cited: list[int],
+                        own: dict | None) -> dict | None:
+    """An evaluation of these words that judged what the record offers now:
+    this call's own auto-evaluation (``own``), else the newest evaluate call
+    that reviewed the words, counted only while it saw every evidence line
+    and every cited call (confirmed_requires_supported_evaluate._unjudged_rows).
+    A matched call's verdict is parsed: at LIKELY the evaluate gate stamps a
+    matched review whatever it said. An own evaluation that made no call (it
+    failed) is its own answer. None when no evaluation is current."""
+    from tools._gates._match import find_reason_call, normalize_desc
+    from tools._gates.confirmed_requires_supported_evaluate import _VERDICT_RE, _unjudged_rows
+    if own is not None and not own.get("call_id"):
+        return own
+    entry = None
+    if own is not None:
+        entry = next((e for e in reversed(list(getattr(log, "_entries", None) or []))
+                      if e.get("type") == "reason_call" and e.get("call_id") == own["call_id"]), None)
+    if entry is None:
+        try:
+            entry = find_reason_call(log.gate_window(30), "reason_evaluate_finding", normalize_desc(description))
+        except Exception:  # noqa: BLE001 - no window, no review to reuse
+            entry = None
+    if entry is None or _unjudged_rows(entry, evidence, cited):
+        return None
+    if own is not None and entry.get("call_id") == own.get("call_id"):
+        return own
+    m = _VERDICT_RE.search(str(entry.get("conclusion") or ""))
+    note = {"verdict": m.group(1).upper() if m else "", "call_id": int(entry.get("call_id") or 0), "reused": True}
+    if note["verdict"] != "SUPPORTED":
+        from tools.reasoning import challenge_reason
+        text = challenge_reason(str(entry.get("conclusion") or ""), note["verdict"])
+        if text:
+            note["text"] = text
+    return note
+
+
+def _lift_clause(values: list[str], evaluation: dict | None) -> str:
+    """Why a record whose stated absence of ``values`` no row can show was
+    lowered: the evaluation that did not support it, with its words, or why
+    no evaluation supported it."""
+    vals = ", ".join(values)
+    verdict = (evaluation or {}).get("verdict") or ""
+    if verdict in ("CHALLENGED", "UNCERTAIN"):
+        return (f"the adversarial evaluation did not support the stated absence of {vals} (VERDICT: {verdict}): "
+                + str(evaluation.get("text") or "it gave no reason"))
+    why = ("the evaluation is switched off (ATLAS_FINDING_AUTO_EVALUATE=0)" if evaluation is None
+           else f"the evaluation failed: {evaluation['error']}" if evaluation.get("error")
+           else "the evaluation returned no verdict")
+    return f"no adversarial evaluation supported the stated absence of {vals}: {why}"
 
 
 def _repeat_without_evaluation(failure: dict | None, description: str,
@@ -2799,6 +3603,110 @@ def _infer_host_from_description(description: str, log) -> tuple[str, str]:
     return named[0], f"host={named[0]!r} taken from the description"
 
 
+def _case_hosts_text(known: list[str], first=()) -> str:
+    """The case's hosts for a note: at most eight names, those in ``first``
+    ahead, the rest as a count."""
+    order = list(dict.fromkeys([h for h in first if h in known] + list(known)))
+    return ", ".join(order[:8]) + (f" and {len(order) - 8} more" if len(order) > 8 else "")
+
+
+def _row_names_label(label: str, entries: list[dict]) -> bool:
+    """Whether a row one of ``entries`` printed names ``label`` as written,
+    or by its first DNS label when the name is dotted (four characters or
+    more, holding a letter). The rows are citation_support.call_rows, so a
+    request that names the label (a filter, a pattern) is no row. The word
+    boundary is forensic_citation.host_mentioned's; a dash suffix of the
+    label or a part of an address never matches (those forms belong to the
+    evidence table's own labels)."""
+    from tools._gates.citation_support import call_rows
+    low = label.strip().lower()
+    first = low.split(".", 1)[0]
+    forms = [low] + ([first] if first != low and len(first) >= 4 and re.search(r"[a-z]", first) else [])
+    rx = re.compile("|".join(rf"(?<![a-z0-9-]){re.escape(f)}(?![a-z0-9-])" for f in forms))
+    for e in entries:
+        try:
+            if any(rx.search(row) for row in call_rows(e)):
+                return True
+        except Exception:  # noqa: BLE001 - rows that cannot be read name nothing
+            continue
+    return False
+
+
+def _settle_unknown_host(label: str, description: str, cited: set[int], analyst: list[int],
+                         known: list[str], log, case_dir) -> tuple[str, str]:
+    """``(host, note)`` for a host= label that is none of the hosts the
+    case knows. Nothing downstream judges such a label, and it would become
+    a node host, a row of the analysed hosts and an own asset. In order:
+
+    - Kept as written when a source other than earlier findings states it
+      as a machine of the case (core.own_assets: the brief's table, a
+      baseline's computer name), the name an image's label stands for.
+    - When every evidence call the analyst cited read a case host and
+      together they read exactly one (citation_support.call_read_hosts),
+      the finding takes that host: a finding belongs to the host whose
+      evidence shows it, and a name printed in that host's rows is a peer.
+      A description that names one case host wins over the read host.
+    - Else kept when it has a host name's shape, no source other than
+      earlier findings states it as a domain or an account of the case
+      (a directory name and a principal fill the same columns a machine
+      name does), and a row a cited evidence call printed names it
+      (_row_names_label): a machine in a network export that is itself no
+      evidence item.
+    - Else dropped, with the case's hosts in the note. The note ends at the
+      reason; _settle_host adds what the record carries.
+
+    A label of NON_HOST_LABELS (the evidence table's words for evidence
+    that is no machine) is never kept."""
+    from core.forensic_citation import NON_HOST_LABELS, citation_class, looks_like_host
+    non_host = label.strip().lower() in NON_HOST_LABELS
+    # What the case's sources other than earlier findings state the label
+    # as. The lookup is asked per kind: asked for any kind it answers with a
+    # host entry that earlier findings alone may have made.
+    stated: set[str] = set()
+    try:
+        from core.own_assets import FINDING_SOURCES, lookup, own_assets
+        assets = own_assets(case_dir)
+        for k in ("host", "domain", "account"):
+            hit = lookup(assets, label, k) or {}
+            if hit.get("type") == k and set(hit.get("sources") or ()) - FINDING_SOURCES:
+                stated.add(k)
+    except Exception:  # noqa: BLE001 - an unreadable source states nothing
+        stated = set()
+    if "host" in stated and not non_host:
+        return label, ""
+    other = "a domain" if "domain" in stated else "an account" if "account" in stated else ""
+    try:
+        entries = [e for e in log._entries if isinstance(e, dict) and e.get("call_id") in cited
+                   and citation_class(e) == "evidence"]
+    except Exception:  # noqa: BLE001
+        entries = []
+    read: dict[int, list[str]] = {}
+    try:
+        from tools._gates.citation_support import call_read_hosts
+        read = call_read_hosts(entries, case_dir)
+    except Exception:  # noqa: BLE001
+        read = {}
+    own = [e["call_id"] for e in entries if e["call_id"] in set(analyst)]
+    one = {h for c in own for h in read.get(c) or []}
+    names = _case_hosts_text(known, sorted({h for hosts in read.values() for h in hosts}, key=str.lower))
+    if own and all(c in read for c in own) and len(one) == 1:
+        named = _infer_host_from_description(description, log)[0]
+        if named:
+            return named, (f"host={label!r} is none of the case's hosts ({names}); the finding takes "
+                           f"host={named!r}, the case host its description names.")
+        single = next(iter(one))
+        return single, (f"host={label!r} is none of the case's hosts ({names}); the finding takes "
+                        f"host={single!r}, the host whose evidence {_calls_text(sorted(own))} you cited read.")
+    if not non_host and not other and looks_like_host(label) and _row_names_label(label, entries):
+        return label, ""
+    return "", (
+        f"host={label!r} dropped: it is none of the case's hosts ({names})"
+        + (f"; the case's sources state it as {other}" if other else "")
+        + ". A finding takes the one case host whose evidence every call you cited read, or a machine name "
+        f"that a row of the cited calls {sorted(cited) or '(none)'} prints; neither holds here."
+    )
+
+
 def _drop_unsupported_host(
     host: str,
     description: str,
@@ -2806,6 +3714,7 @@ def _drop_unsupported_host(
     input_call_ids: list[int],
     linked_call_id: int,
     log,
+    analyst_call_ids: list[int] | None = None,
 ) -> tuple[str, str]:
     """``(host, note)``: the host to record, and why it changed.
 
@@ -2814,8 +3723,12 @@ def _drop_unsupported_host(
     files a network observation under that host. A case host that neither
     the description, the cited
     evidence nor the supporting evidence mentions is dropped, and the result
-    says so; a host the case does not know is left to the consistency
-    warning. Never refuses — a lost turn costs more than an empty host.
+    says so; a label that is none of the case's hosts is settled by
+    _settle_unknown_host (``analyst_call_ids``: the cited calls the analyst
+    named, every cited call when not given). A case that knows no host
+    keeps the label. A drop's note ends at the reason and the way to
+    attribute the host; _settle_host adds what the record carries. Never
+    refuses — a lost turn costs more than an empty host.
     """
     if not host:
         return host, ""
@@ -2825,12 +3738,20 @@ def _drop_unsupported_host(
         known = known_case_hosts(cd) if cd else []
     except Exception:  # noqa: BLE001
         return host, ""
-    if not any(host_mentioned(k, host) for k in known):
-        return host, ""
-    texts = [description or "", supporting_evidence or ""]
     wanted = {int(c) for c in (input_call_ids or []) if str(c).isdigit()}
     if linked_call_id:
         wanted.add(int(linked_call_id))
+    if not known:
+        return host, ""
+    if not any(host_mentioned(k, host) for k in known):
+        try:
+            return _settle_unknown_host(
+                host, description or "", wanted,
+                sorted(wanted) if analyst_call_ids is None else [int(c) for c in analyst_call_ids],
+                known, log, cd)
+        except Exception:  # noqa: BLE001 - never a refusal, never a lost record
+            return host, ""
+    texts = [description or "", supporting_evidence or ""]
     try:
         for e in log._entries:
             if e.get("call_id") in wanted:
@@ -2845,9 +3766,70 @@ def _drop_unsupported_host(
     return "", (
         f"host={host!r} dropped: neither the description, the supporting "
         f"evidence nor the cited calls {sorted(wanted) or '(none)'} mention "
-        "that host. Recorded without a host — name the host in the "
-        "description or cite an artifact from its evidence to attribute it."
+        "that host. Name the host in the description or cite an artifact "
+        "from its evidence to attribute it."
     )
+
+
+def _settle_host(host: str, description: str, supporting_evidence: str, input_call_ids: list[int],
+                 linked_call_id: int, log, analyst_call_ids: list[int]) -> tuple[str, str]:
+    """``(host, note)``: the one host a record carries, for its gates and
+    for its node alike: the given host as _drop_unsupported_host leaves it,
+    and for a record left without one the single case host its description
+    names. A drop's note ends with what the record carries, that host or
+    none, so the note never states a host the record does not have."""
+    host, note = _drop_unsupported_host(host, description, supporting_evidence, input_call_ids,
+                                        linked_call_id, log, analyst_call_ids)
+    if not host:
+        host, inferred = _infer_host_from_description(description, log)
+        if not note:
+            note = inferred
+        elif host:
+            note += f" The finding takes host={host!r}, the one case host its description names."
+        else:
+            note += " The finding takes no host."
+    return host, note
+
+
+def _address_host_note(*, description: str, host: str, case_dir) -> str:
+    """Advisory, never a refusal: the statement names an own internal
+    address whose bound host (core.own_assets, the system baseline first)
+    it names by none of that host's names (its label and the computer
+    names bound to it, matched as forensic_citation.host_mentioned does),
+    or names a host another source also states for the address. The note
+    gives the binding with its basis (static or a DHCP lease and its
+    window). Empty when no address of the statement is bound."""
+    try:
+        from core.indicators import is_private_ip
+        from core.own_assets import _IPV4_RE, binding_text, bound_hosts, lookup, own_assets
+        ips = [m.group(0) for m in _IPV4_RE.finditer(description or "") if is_private_ip(m.group(0))]
+        if not ips or not case_dir:
+            return ""
+        from core.forensic_citation import host_mentioned
+        assets = own_assets(case_dir)
+        text = f"{description} {host or ''}"
+        notes = []
+        for ip in dict.fromkeys(ips):
+            hit = lookup(assets, ip, "ip")
+            if not hit or not hit.get("bindings"):
+                continue
+            bound = hit.get("host") or ""
+            names = [bound] + [e["value"] for e in assets["values"].values()
+                               if bound and e.get("type") == "host" and e.get("host") == bound and e["value"] != bound]
+            others = [h for h in bound_hosts(hit) if h.casefold() != bound.casefold() and host_mentioned(h, text)]
+            if bound and any(host_mentioned(n, text) for n in names) and not others:
+                continue
+            if not bound:
+                notes.append(f"{ip} is an own address with {binding_text(hit)}: no single host is bound to it.")
+            elif others:
+                notes.append(f"{ip} is an own address bound to {binding_text(hit)}; the statement names "
+                             f"{', '.join(others)}, which another source also states for it.")
+            else:
+                notes.append(f"{ip} is an own address bound to {binding_text(hit)}; the statement names none "
+                             f"of that host's names ({', '.join(names)}).")
+        return " ".join(notes)
+    except Exception:  # noqa: BLE001 - advisory only
+        return ""
 
 
 def _host_consistency_warning(
@@ -2908,6 +3890,87 @@ def _host_consistency_warning(
         return ""
 
 
+def _calls_text(ids) -> str:
+    ids = [str(c) for c in ids]
+    return f"call {ids[0]}" if len(ids) == 1 else "calls " + ", ".join(ids)
+
+
+def _records_of(ids) -> str:
+    return f"call {ids[0]}'s records" if len(ids) == 1 else "the records of calls " + ", ".join(str(c) for c in ids)
+
+
+def _one_of(names) -> str:
+    names = list(names)
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
+
+
+def _cited_hosts_line(log, description: str, host: str, cited: list[int], located: list[int],
+                      read: dict[int, list[str]], finding_call_id: int) -> tuple[str, bool]:
+    """``(line, no_cited_call_read_a_named_host)``: the record result's
+    ``cited_hosts`` line, or "". It names the analyst-cited evidence calls
+    (``cited``) that read evidence of case hosts and none the claim names
+    (``host`` and the case hosts its text names), the host test of
+    citation_support.call_shows, and fires only when the claim names a
+    host. Such a call does not show the finding, and the report leaves its
+    records out of the finding's cited records. (a) Another cited call read
+    a named host: a record of the other host is named in the description
+    on a re-record. (b) None did: the attribution is checked, the other
+    host's finding is recorded with host= and supersedes=; a finding one
+    host's log recorded of another keeps its host and names the recording
+    host in the description, which makes that call one of a named host;
+    when a call Atlas located read a named host, the line names it.
+    Ceiling: a trace search reads the union of its hits' hosts, so a search
+    whose hits meet a named host gets no line while its other hosts' hits
+    are skipped per row."""
+    try:
+        from core.forensic_citation import known_case_hosts
+        from tools._gates.citation_support import claim_terms
+        known = known_case_hosts(log.case_dir())
+        label = {h.lower(): h for h in known}
+        named = {h.lower() for h in claim_terms(description or "", known, host=host or "")["hosts"] if h}
+    except Exception:  # noqa: BLE001
+        return "", False
+    if not named:
+        return "", False
+    meets = {c: bool({h.lower() for h in read[c]} & named) for c in dict.fromkeys(cited) if read.get(c)}
+    foreign = [c for c, ok in meets.items() if not ok]
+    if not foreign:
+        return "", False
+    names = _one_of(sorted((label.get(h, h) for h in named), key=str.lower))
+    groups: dict[str, list[int]] = {}
+    for c in foreign:
+        groups.setdefault(", ".join(read[c]), []).append(c)
+    read_of = " and ".join(f"{_calls_text(ids)} {'read evidence of ' if i == 0 else 'of '}{hosts}"
+                           for i, (hosts, ids) in enumerate(groups.items()))
+    other = sorted({h for c in foreign for h in read[c]}, key=str.lower)
+    left_out = _records_of(foreign)
+    home = [c for c, ok in meets.items() if ok]
+    if home:
+        home_hosts = _one_of(sorted({h for c in home for h in read[c] if h.lower() in named}, key=str.lower))
+        return (f"{read_of[0].upper()}{read_of[1:]}, not of {names}, so "
+                f"{'it does' if len(foreign) == 1 else 'they do'} not show this finding; {_calls_text(home)} "
+                f"read {home_hosts}. The report leaves {left_out} out of this finding's cited records. If "
+                f"the finding states a record of {_one_of(other)}, record it again with that host named in "
+                f"the description and supersedes={finding_call_id}; otherwise nothing to do."), False
+    route = f"host={other[0]}" if len(other) == 1 else "host= set to that host"
+    recorded = (f"if {left_out} show it on {names} (one host's log recording another host), record it again "
+                f"with the host unchanged, {other[0] if len(other) == 1 else 'the recording host'} named in "
+                f"the description and supersedes={finding_call_id}")
+    shown = [c for c in dict.fromkeys(located) if c not in foreign
+             and {h.lower() for h in read.get(c) or []} & named]
+    if shown:
+        shown_hosts = _one_of(sorted({h for c in shown for h in read[c] if h.lower() in named}, key=str.lower))
+        return (f"No call you cited read evidence of {names}: {read_of}. {_calls_text(shown).capitalize()}, located by "
+                f"Atlas, read {shown_hosts} and "
+                f"{'shows' if len(shown) == 1 else 'show'} the finding: the report cites "
+                f"{'it' if len(shown) == 1 else 'them'} and leaves {left_out} out of this finding's cited "
+                f"records. If the finding is about {_one_of(other)} instead, record it again with {route} "
+                f"and supersedes={finding_call_id}; {recorded}; otherwise nothing to do."), True
+    return (f"No cited call read evidence of {names}: {read_of}. Verify the attribution: if the finding is "
+            f"about {_one_of(other)}, record it again with {route} and supersedes={finding_call_id}; "
+            f"{recorded}; otherwise cite the call that read {names}'s evidence."), True
+
+
 def _window_text(func):
     """ATLAS_WINDOW_NOTES off at import: the attacker_from sentence leaves
     the parameter text, so the schema the model reads carries no window note."""
@@ -2940,9 +4003,10 @@ def record_finding(
     A finding is a claim about the case. A record of work done is not one:
     an indicator searched and not found, a sweep that came back empty or a
     series read to its end go through misc.record_agent_message with
-    disposition=True, never here. A negative conclusion the case question
-    needs ("no exfiltration from this host, having searched X, Y and Z")
-    is a finding.
+    disposition=True, never here, and so does a value ruled out as no
+    indicator (the owner's own, another party's: its rules_out). A negative
+    conclusion the case question needs ("no exfiltration from this host,
+    having searched X, Y and Z") is a finding.
 
     description: one fact: an event, the state of an artifact, a link
         between two artifacts (one finding citing both) or a conclusion with
@@ -2995,6 +4059,16 @@ def record_finding(
                     anyone else, undetermined when the evidence shows the
                     value but not whose it is (the row is listed with its
                     sighting and no use until a later row states the side).
+                    A row of the owner's own system, address or account
+                    also carries "role": "source" when the activity this
+                    finding records came from it or was carried out with
+                    it (the address a logon or connection came from, the
+                    server a file was fetched from, the account it ran
+                    as), "target" when the activity only reached it. The
+                    side still says whose it is; an owner's value that is
+                    the source in a finding that also types something of
+                    the attacker's or gives mitre_techniques is listed as
+                    the owner's, used by the attacker.
                     The person the brief names as Subject and
                     what is theirs (accounts, devices, mailboxes, tools) are
                     subject in every frame, an insider on the owner's system
@@ -3017,7 +4091,11 @@ def record_finding(
                     finding still records. A host or account row may carry
                     "attacker_from": when the attacker first acted on this
                     host or with this account (the time of that first row),
-                    not when the value first appears. A value
+                    not when the value first appears. An attacker account
+                    row may carry "at": the outside server or service the
+                    account exists on (where it exists, never where it
+                    logged on from; omit it for an account on the owner's
+                    systems). A value
                     that is one of the case's own assets is listed as such
                     whatever side is stated (`indicators_resided`). Rows can
                     be added to a recorded claim later with
@@ -3033,7 +4111,22 @@ def record_finding(
                     record replaces: a finding recorded again to change its tier
                     or add techniques. Its claim is superseded by this one;
                     without supersedes= the re-record stands beside it as a
-                    second finding.
+                    second finding. The name replaces only a record that keeps
+                    the finding's words; a record in other words stands beside
+                    the named finding, and the result says so
+                    (`supersedes_not_applied`). A finding under review or one
+                    the citation check flagged is replaced in other words too.
+                    A finding a review point asks to reword is replaced in
+                    other words when the record names one of its identifiers
+                    and states no identifier that finding's own cited calls do
+                    not show; the point then waits for the next
+                    reason.synthesize. Also replaced is
+                    the finding an answer to confirm or correct rests on
+                    (the id its note names, also of an earlier run), by a
+                    record at LIKELY or above that confirms that answer on
+                    its host (`replaced_weak_answer`, or why not). A record
+                    that shows that answer wrong names nothing here: it
+                    withdraws the finding with claim.supersede.
 
     Gates (any failure refuses the call; the response carries a broad
     `gate: "<snake_case_identifier>"` field the agent can switch on. Some
@@ -3055,8 +4148,11 @@ def record_finding(
       - `dair_required`: Recent dair_assess required (any tier). Findings only
         exist inside an active DAIR-directed investigation.
       - `supersedes_target`: supersedes= names a standing finding of this run
-        on the same host (claim id or call id); else refused with the standing
-        findings named.
+        on the same host (claim id or call id), or by claim id a finding under
+        review that an earlier run recorded, or a finding an answer below
+        LIKELY rests on; else refused with the standing
+        findings named. A record that does not restate the named finding is
+        not refused: it is recorded beside it (`supersedes_not_applied`).
       - `tool_output_inventory`: a parse clause whose object is a list of
         counts after a colon ("X parsed: 292 entries, 97 shortcuts") is an
         inventory of a tool's output, not a finding. Refused alone, with no
@@ -3072,6 +4168,11 @@ def record_finding(
         records "located by Atlas". A finding no call shows keeps its tier
         and is listed under Evidence Gaps (result `citation`). The gate
         refuses only when nothing in the trace is about the named artifacts.
+      - `host_count_grounding`: a sentence that counts machines ("all five
+        hosts", "both systems") needs one sighting per counted host among
+        the cited calls: a read of that host's evidence, or a row that holds
+        the sentence's terms and names the host. Cite those calls, or state
+        only the hosts they show.
       - duplicate guard (not a gate): the same statement, or a restatement
         adding no entity or number, is folded into the recorded finding (the
         result says when a higher tier or techniques were not applied) -
@@ -3147,6 +4248,7 @@ def record_finding(
         input_call_ids=list(input_call_ids) if input_call_ids else [],
         linked_call_id=int(linked_call_id or 0),
         log=log,
+        host=host or "",
     )
     # A value taken from an uncited call makes that call part of the
     # finding's lineage: the report-time citation check reads the cited
@@ -3156,6 +4258,14 @@ def record_finding(
         # The calls the auto-fill added are Atlas's, recorded as located too.
         located_call_ids = list(dict.fromkeys(located_call_ids + [
             int(c) for c in _filled_cids if int(c) not in analyst_call_ids]))
+
+    # The host is settled once, here: the gates (an absence is judged on
+    # ctx.host) and the node then carry the same one.
+    _final_ids = {int(c) for c in (input_call_ids or []) if c} | ({int(linked_call_id)} if linked_call_id else set())
+    host, _host_note = _settle_host(
+        host or "", description, supporting_evidence or "",
+        list(input_call_ids) if input_call_ids else [], int(linked_call_id or 0), log,
+        [c for c in dict.fromkeys(analyst_call_ids) if c in _final_ids])
 
     # A CONFIRMED finding whose cited rows do not show every checkable
     # entity, minute time and quotation it states is recorded at LIKELY
@@ -3208,6 +4318,54 @@ def record_finding(
 
     ctx, failures = _run_at_tier(requested_confidence)
     failure = failures[0] if failures else None
+
+    # A record that names the finding it replaces and states nothing a
+    # standing claim does not is that claim again: the named claim is handed
+    # to the standing one as claim.supersede(old_id, new_id) hands it (its
+    # review point key, its point line), never minted beside it nor folded
+    # into it with the name dropped. A refused hand leaves the record to
+    # replace the named claim itself, so the step a point owes stays one a
+    # record can take; only the very same words fold, saying the name was
+    # not applied.
+    def _claim_id_of(e: dict | None) -> str:
+        # A claim of an earlier run (supersedes_target._review_claim) has no call id, its claim id instead.
+        from tools._gates.supersedes_target import _claim_of
+        if not e:
+            return ""
+        if e.get("call_id") is None:
+            return str(e.get("claim_id") or "")
+        return str((_claim_of(e, log) or {}).get("id") or "")
+
+    def _handed(old_cid: str, new_cid: str, standing: dict | None) -> dict | None:
+        if not old_cid or not new_cid or old_cid == new_cid:
+            return None
+        try:
+            from tools.claim_tools import supersede as _hand_sup
+            out = _hand_sup(old_cid, new_cid, case_dir=str(log.case_dir() or ""),
+                            reason=f"re-recorded in values {new_cid} states (record_finding supersedes=)")
+        except Exception:  # noqa: BLE001 - not handed, the record path below
+            return None
+        if not out.get("success"):
+            return None
+        _lost = _not_applied(standing or {}, confidence, mitre_techniques) if standing else ""
+        return {"success": True, "duplicate": True, "handed_to": new_cid, "superseded_claim_id": old_cid,
+                **({"review_point": out["review_point"]} if out.get("review_point") else {}),
+                "note": (f"Not recorded: {new_cid} already states every value of this record, so {old_cid} is "
+                         f"handed to {new_cid}, as claim.supersede(old_id={old_cid}, new_id={new_cid}) does"
+                         + (f". Not applied: {_lost}" if _lost else ""))}
+
+    # The gate's hand is taken before any objection to the record as a claim
+    # of its own (its shape, a tier gate, the auto-evaluation): it mints
+    # nothing, and its doors are claim.supersede's.
+    _hand = getattr(ctx, "supersedes_hand", None)
+    if _hand:
+        from core.claim_graph import asserted_finding_entries
+        _std = next((e for e in asserted_finding_entries(
+            [e for e in log._entries if e.get("type") == "finding"], log.case_dir())
+            if _claim_id_of(e) == _hand["new"]), None)
+        _done = _handed(_hand["old"], _hand["new"], _std)
+        if _done is not None:
+            return _done
     # An inventory of a tool's output is refused for its shape alone. No
     # evaluation is run and no further objection or repair hint rides on
     # the refusal: each would be about a statement that is not a finding
@@ -3268,9 +4426,12 @@ def record_finding(
             input_call_ids=list(input_call_ids) if input_call_ids else [],
             linked_call_id=int(linked_call_id or 0),
             log=log,
+            host=host or "",
         )
         if _filled_cids:
             input_call_ids = list(dict.fromkeys(list(input_call_ids or []) + _filled_cids))
+            located_call_ids = list(dict.fromkeys(located_call_ids + [
+                int(c) for c in _filled_cids if int(c) not in analyst_call_ids]))
         original_failure = dict(failure)
         # The evidence just gained citations: the tier that was asked for
         # deserves one more try before anything is lowered.
@@ -3295,6 +4456,42 @@ def record_finding(
                         original_failure.get("error") or "")[:400],
                 }
                 break
+
+    # A value the cite check let through because the record's sentences deny
+    # it (ctx.lifted_absent_values) has no row that shows it, and what a
+    # denial covers is the sentence's meaning. A LIKELY record that carries
+    # one keeps LIKELY only on a SUPPORTED adversarial evaluation of these
+    # words that judged the rows it cites now (one already made is reused);
+    # CHALLENGED, UNCERTAIN, no verdict, an error or the evaluation switched
+    # off lower it to SUSPECTED, never a refusal. It runs whatever the
+    # attribution switch says and is the one evaluation of a record that is
+    # also an attribution.
+    _lifted = list(ctx.lifted_absent_values or []) if failure is None else []
+    if _lifted and (confidence or "").strip().upper() == "LIKELY":
+        _lift_cited = _review_call_ids(input_call_ids, linked_call_id)
+        _lift_eval = _current_evaluation(log, description, supporting_evidence or "", _lift_cited, evaluation)
+        if _lift_eval is None and _finding_auto_evaluate_enabled():
+            _lift_eval = _auto_evaluate(description, (supporting_evidence or "").strip(), _lift_cited)
+        if _lift_eval is not None:
+            evaluation = _lift_eval
+        if (_lift_eval or {}).get("verdict") == "SUPPORTED":
+            if _lift_eval.get("call_id"):
+                ctx.gated_by_evaluate_call_id = _lift_eval["call_id"]
+        else:
+            _ctx_s, _fail_s = _run_at_tier("SUSPECTED")
+            if not _fail_s:
+                ctx = _ctx_s
+            confidence = "SUSPECTED"
+            tier_downgrade = {
+                "tier_auto_downgraded_from": (tier_downgrade or {}).get("tier_auto_downgraded_from") or "LIKELY",
+                "tier_auto_downgraded_to": "SUSPECTED",
+                "tier_auto_downgrade_reason": "absence_lift_not_supported",
+                "tier_auto_downgrade_error": _cut_words(_lift_clause(_lifted, _lift_eval), 400),
+            }
+            if _fail_s:
+                tier_downgrade["tier_auto_downgrade_objection"] = (
+                    f"[{_fail_s[0].get('detail_gate') or _fail_s[0].get('gate')}] "
+                    + str(_fail_s[0].get("error") or ""))[:400]
 
     # A LIKELY verdict that binds an act or an account to a person gets the
     # adversarial evaluation a CONFIRMED finding gets: its prompt asks for
@@ -3339,21 +4536,41 @@ def record_finding(
 
     if failure is not None:
         failure = dict(failure)
+        if _host_note:
+            # The gates judged the settled host, not the one that was sent.
+            failure["host_note"] = _host_note
         if evaluation is not None:
             failure["evaluation"] = evaluation
         if _presence:
             # Asked CONFIRMED, judged at LIKELY: the refusal says why.
             failure["tier_auto_downgraded_from"] = "CONFIRMED"
             failure["citation"] = _presence.get("citation") or _presence["tier_auto_downgrade_error"]
-        # What each gate that named no sentence asks for, kept beside the
-        # objected sentences: the finish's own deferral of this refused finding
-        # quotes both (core.work_order.refused_deferral).
+        # What each refusing gate asks for, kept beside the objected
+        # sentences: the finish's own deferral of this refused finding quotes
+        # both (core.work_order.refused_deferral), after the refusal has left
+        # the context. A gate's step is its remedy without the sentences it
+        # quotes (the line lists them once) when it returns one, else its
+        # error; cut to whole sentences, the last one kept, since a gate
+        # names its cheaper way out there as often as early. The key itself
+        # is not handed back: the model reads the remedy in the error.
+        from core.text_bounds import cut_keep_end
+        from tools._gates.universal_from_truncated import owed_by_rewrite
+        # A citation objection over values only the sentences a window
+        # refusal offers a backed form for name waits for the re-record.
+        failures = [failures[0], *[f for f in failures[1:] if not owed_by_rewrite(failures[0], f)]]
+        failure.pop("step", None)
         failure["gate_steps"] = [
             {"gate": str(f.get("detail_gate") or f.get("gate") or ""),
-             "step": " ".join(str(f.get("error") or "").split())[:600]}
-            for f in failures if not f.get("objected_sentences")][:8]
+             "step": cut_keep_end(f.get("step") or f.get("error"), 600)}
+            for f in failures][:8]
         # Every further objection rides on the refusal: the first gate's
         # error is the headline, the rest are listed so one edit fixes all.
+        # A review point's copy (supersedes_target.review_copy) is not to be
+        # re-recorded at all: the error is the first gate's alone (the copy
+        # text when it heads), no "re-record" sentence and no repair hint,
+        # the other gates kept in also_refused_by.
+        from core.work_order import REVIEW_POINT_COPY
+        copy_refused = any(f.get("detail_gate") == REVIEW_POINT_COPY for f in failures)
         if len(failures) > 1:
             others = [{"gate": f.get("gate"),
                        "detail_gate": f.get("detail_gate") or f.get("gate"),
@@ -3363,6 +4580,7 @@ def record_finding(
             objected = [s for f in failures for s in f.get("objected_sentences") or []]
             if objected:
                 failure["objected_sentences"] = list(dict.fromkeys(objected))
+        if len(failures) > 1 and not copy_refused:
             failure["error"] = (
                 str(failure.get("error") or "")
                 + f" ALSO REFUSED BY {len(others)} MORE GATE(S) - address every "
@@ -3378,7 +4596,7 @@ def record_finding(
             )
         # Structured repair hint for citation / evidence_strength refuses
         detail = str(failure.get("error") or failure.get("detail") or "")
-        if "citation" in detail.lower() or failure.get("gate") == "evidence_strength":
+        if not copy_refused and ("citation" in detail.lower() or failure.get("gate") == "evidence_strength"):
             failure["repair_hint"] = (
                 "Add each uncited concrete value (paths, IPs, hashes) to "
                 "supporting_evidence with its tool/field reference, or remove "
@@ -3399,12 +4617,6 @@ def record_finding(
     def _norm(s: str) -> str:
         return " ".join((s or "").split()).lower()
 
-    host, _host_note = _drop_unsupported_host(
-        host, description, supporting_evidence or "",
-        list(input_call_ids) if input_call_ids else [], int(linked_call_id or 0), log,
-    )
-    if not host:
-        host, _host_note = _infer_host_from_description(description, log)
     _norm_desc = _norm(description)
     _norm_host = _norm(host)
     # Only findings the run still asserts can be duplicated: recording the
@@ -3422,6 +4634,16 @@ def record_finding(
     # into: the re-record is how its tier or techniques change.
     _replaces: dict | None = getattr(ctx, "supersedes_entry", None)
     _replace_cid = _replaces.get("call_id") if _replaces else None
+    # Replaced in other words through a review point's key: only the typed
+    # rows the record still names are carried (core.claim_graph._supersede).
+    _replace_point = getattr(ctx, "supersedes_point", None) if _replaces else None
+    # A named finding this record does not restate is not replaced: the
+    # record stands beside it (tools/_gates/supersedes_target.py), folds as
+    # any record does, and every result says the name was not applied.
+    _beside: dict | None = getattr(ctx, "supersedes_beside", None)
+    _beside_fold = (f". supersedes={_beside.get('name')} was not applied: this record does not restate "
+                    f"finding call_id {_beside.get('call_id')}, which stands" if _beside else "")
+
     for _e in _asserted:
         if _replace_cid is not None and _e.get("call_id") == _replace_cid:
             continue
@@ -3431,6 +4653,14 @@ def record_finding(
                                    list(input_call_ids or []), int(linked_call_id or 0), log):
                 _repairs = _e
                 break
+            # The same words twice never stand: a refused hand folds as before, and says so.
+            _kept = ""
+            if _replaces is not None:
+                _done = _handed(_claim_id_of(_replaces), _claim_id_of(_e), _e)
+                if _done is not None:
+                    return _done
+                _kept = (f". supersedes={getattr(ctx, 'supersedes', '')} was not applied: "
+                         f"{_claim_id_of(_replaces)} stands")
             _lost = _not_applied(_e, confidence, mitre_techniques)
             return {
                 "success": True,
@@ -3441,8 +4671,8 @@ def record_finding(
                          "problem, re-record it citing the calls that show it: a "
                          "citation repair is not a duplicate"
                          + (f". Not applied: {_lost}; to give them to that finding, record "
-                            f"it again with supersedes={_e.get('call_id')}, which replaces it"
-                            if _lost else "")),
+                            f"it again in these words with supersedes={_e.get('call_id')}, which replaces it"
+                            if _lost else "") + _beside_fold + _kept),
             }
 
     # Near-duplicate guard: the same conclusion in other words. A
@@ -3458,6 +4688,24 @@ def record_finding(
                 list(input_call_ids or []), int(linked_call_id or 0), log):
             _repairs = _old
             _near = None
+        elif _replaces is not None:
+            # The words relation reads no account or other untyped value, so the
+            # values are checked too (supersedes_target._adds_value), on the
+            # rows of both claims' calls and the record's: a record that adds
+            # one replaces the named claim itself.
+            from tools._gates.citation_support import cited_ids as _cids, key_values as _kv
+            from tools._gates.supersedes_target import _adds_value
+            _was = _kv(str(_replaces.get("description") or ""), host=host)
+            _by = log.index().by_call_id
+            _rows_of = [_by[c] for c in dict.fromkeys([
+                *_cids(_replaces), *_cids(_old or {}), *analyst_call_ids, *(input_call_ids or []),
+                int(linked_call_id or 0)]) if c in _by]
+            _done = None if _old is None or _adds_value(description, str(_old.get("description") or ""),
+                                                        {*_was[0], *_was[1]}, host, _rows_of, log.case_dir()) \
+                else _handed(_claim_id_of(_replaces), _claim_id_of(_old), _old)
+            if _done is not None:
+                return _done
+            _near = None
         else:
             _lost = _not_applied(_old or {}, confidence, mitre_techniques)
             return {
@@ -3472,8 +4720,8 @@ def record_finding(
                          "it. If its citations were the problem, re-record it citing the "
                          "calls that show it: a citation repair is not a duplicate"
                          + (f". Not applied: {_lost}; to give them to that finding, record "
-                            f"it again with supersedes={_near['call_id']}, which replaces it"
-                            if _lost else "")),
+                            f"it again in these words with supersedes={_near['call_id']}, which replaces it"
+                            if _lost else "") + _beside_fold),
             }
 
     # A sharper re-record is a refinement; when the finding it sharpens is
@@ -3499,28 +4747,32 @@ def record_finding(
 
     # The finding's citation status (tools._gates.citation_support
     # .citation_status), computed once over the trace so far and stored on
-    # the trace entry and the claim node: cited, located, not_shown,
-    # not_checkable or own_words. A CONFIRMED finding whose analyst-cited
+    # the trace entry and the claim node: cited, located, shown_apart,
+    # not_shown, not_checkable or own_words, with its detail and the records
+    # it rests on (citation_result). A CONFIRMED finding whose analyst-cited
     # calls do not show it was recorded at LIKELY before its gates
     # (_confirmed_presence: a "located" status never passes it).
     _citation_status = ""
     _citation_detail = ""
+    _citation_result: dict | None = None
     try:
         from tools._gates.citation_support import _wiring_on as _wiring
         if _wiring():
             from core.forensic_citation import known_case_hosts
-            from tools._gates.citation_support import citation_status as _cstatus
+            from tools._gates.citation_support import citation_result as _cresult
             _by = log.index().by_call_id or {}
             _cited_now = [_by[c] for c in dict.fromkeys(
                 [*analyst_call_ids, *(_filled_cids or [])]) if c in _by]
             _tool_calls = [e for e in log._entries if e.get("type") == "tool_call"]
-            _citation_status, _located_now, _citation_detail = _cstatus(
+            _citation_result = _cresult(
                 description, _cited_now, located_call_ids, host or "", _tool_calls,
                 hosts=known_case_hosts(log.case_dir()), case_dir=log.case_dir())
+            _citation_status, _located_now, _citation_detail = (
+                _citation_result["status"], _citation_result["located"], _citation_result["detail"])
             if _citation_status == "located":
                 located_call_ids = list(dict.fromkeys(located_call_ids + list(_located_now)))
     except Exception:  # noqa: BLE001 - the finding stands without its status
-        _citation_status = ""
+        _citation_status, _citation_detail, _citation_result = "", "", None
 
     # Carry every gate-matched call_id onto the finding entry as an explicit
     # foreign key. The Process view, accuracy report, and synthesize all use
@@ -3532,13 +4784,37 @@ def record_finding(
         gate_metadata["citation_status"] = _citation_status
     if _citation_detail:
         gate_metadata["citation_detail"] = _citation_detail
+    try:
+        # The cells of the table rows the finding's own calls bind
+        # (citation_support.record_ids): the recording nudge
+        # (agent.belief_starvation.RecordPace) takes off a re-read that shows
+        # nothing these do not hold. A trace-entry key only.
+        if _citation_result:
+            from tools._gates.citation_support import record_ids as _record_ids
+            _own = {int(c) for c in [*analyst_call_ids, *(_filled_cids or [])]}
+            _row_ids: set[str] = set()
+            for _rec in _citation_result.get("records") or []:
+                if _rec.get("role") == "bind" and _rec.get("call") in _own and _rec["call"] in _by:
+                    _first, _last = _rec["span"]
+                    _row_ids |= _record_ids(_by[_rec["call"]], range(int(_first), int(_last) + 1))
+            if _row_ids:
+                gate_metadata["row_ids"] = sorted(_row_ids)
+    except Exception:  # noqa: BLE001 - the finding stands without its row ids
+        pass
     if _near is not None:
         gate_metadata["refines_call_id" if _near["relation"] == "refines"
                       else "restates_call_id"] = _near["call_id"]
     if _repairs is not None:
         gate_metadata["repairs_call_id"] = _repairs.get("call_id")
     if _replaces is not None:
-        gate_metadata["replaces_call_id"] = _replaces.get("call_id")
+        # A replaced belief of an earlier run is named by its claim: its
+        # finding call is no call of this trace.
+        gate_metadata["replaces_call_id" if _replace_cid is not None else "replaces_claim_id"] = (
+            _replace_cid if _replace_cid is not None else _replaces.get("claim_id"))
+    if _beside is not None:
+        gate_metadata["supersedes_declined_call_id"] = _beside.get("call_id")
+        if _beside.get("claim_id"):
+            gate_metadata["supersedes_declined_claim_id"] = _beside["claim_id"]
     if ctx.gated_by_evaluate_call_id:
         gate_metadata["gated_by_evaluate_call_id"] = ctx.gated_by_evaluate_call_id
     if ctx.gated_by_confidence_call_id:
@@ -3550,6 +4826,9 @@ def record_finding(
         gate_metadata["gated_by_hypothesize_call_id"] = ctx.gated_by_hypothesize_call_id
     if ctx.validated_techniques:
         gate_metadata["validated_techniques"] = ctx.validated_techniques
+    if _lifted:
+        # The denied values the cite check let through without a row.
+        gate_metadata["absent_values_lifted"] = _lifted
     if ctx.citation_mode:
         # "deterministic" ⇒ citation verified inline from supporting_evidence
         # (no confidence_score/cite_check model round-trips were needed).
@@ -3576,16 +4855,12 @@ def record_finding(
     if tier_downgrade:
         gate_metadata.update(tier_downgrade)
 
-    # Tier-language lint. Prose tier words that contradict the confidence
-    # field mislead report readers. Non-fatal: the
-    # finding records unchanged; the note tells the agent to align wording
-    # and tier in either direction.
-    _tier_words = {
-        m.upper()
-        for m in re.findall(r"\b(unconfirmed|confirmed|likely|suspected)\b",
-                            description or "", re.IGNORECASE)
-    }
-    _mismatched = sorted(_tier_words - {(confidence or "").upper()})
+    # Tier-language lint (core.tier_words): a scale word the description
+    # asserts above the tier the finding is recorded at misleads the
+    # report's reader. Non-fatal: the finding records unchanged. A weaker
+    # word under a stronger tier is a hedge and raises nothing.
+    from core.tier_words import above as _above_tier
+    _mismatched = _above_tier(description or "", (confidence or "").upper())
 
     # Host-consistency lint (advisory): a finding naming host A while every
     # cited artifact lives under host B's evidence tree is a wrong-attribution
@@ -3601,6 +4876,8 @@ def record_finding(
         log=log,
     )
 
+    _addr_note = _address_host_note(description=description, host=host, case_dir=log.case_dir())
+
     finding_call_id = log.record_finding(
         description, confidence, source, linked_call_id, tested_hypothesis_id,
         gate_metadata=gate_metadata,
@@ -3614,6 +4891,29 @@ def record_finding(
         "confidence": confidence,
         "_atlas_call_id": finding_call_id,
     }
+    # The hosts each cited call read (citation_support.call_read_hosts),
+    # kept on the claim node for the fold and the report; the cited_hosts
+    # line names an analyst-cited call that read another host's evidence.
+    _call_hosts = None
+    _cited_hosts, _cited_hosts_b = "", False
+    try:
+        from tools._gates.citation_support import call_read_hosts
+        _by_now = log.index().by_call_id or {}
+        _final = list(dict.fromkeys([int(c) for c in (input_call_ids or []) if c]
+                                    + ([int(linked_call_id)] if linked_call_id else [])))
+        _stamp_ids = [c for c in dict.fromkeys(_final + [int(c) for c in located_call_ids]) if c in _by_now]
+        _read_now = call_read_hosts([_by_now[c] for c in _stamp_ids], log.case_dir())
+        _call_hosts = {str(c): v for c, v in _read_now.items()}
+        _cited_hosts, _cited_hosts_b = _cited_hosts_line(
+            log, description, host or "", [c for c in analyst_call_ids if c in _final],
+            located_call_ids, _read_now, finding_call_id)
+        # The read test decided the hosts of every cited evidence call: the
+        # text test of the host-consistency lint has nothing left to add.
+        _evidence_now = [c for c in _final if c in _by_now and _is_evidence_entry(_by_now[c])]
+        if _cited_hosts or (_evidence_now and all(c in _read_now for c in _evidence_now)):
+            _host_warning = ""
+    except Exception:  # noqa: BLE001 - the finding stands without its hosts
+        _call_hosts = None
     # Typed indicators: checked against the cited outputs, never a reason
     # to refuse the finding. The kept rows travel with the claim mirror
     # and are stamped on the trace entry.
@@ -3643,9 +4943,10 @@ def record_finding(
                     m = mark_text(shared_mark(str(r.get("type") or ""), str(r.get("value") or "")))
                     return {"mark": m} if m else {}
                 result["indicators_kept"] = [
-                    {**{k: v for k, v in r.items() if k in ("type", "value", "side", "first_seen", "last_seen",
+                    {**{k: v for k, v in r.items() if k in ("type", "value", "side", "role", "first_seen", "last_seen",
                                                             "first_seen_note", "last_seen_note", "note",
-                                                            "attacker_from", "attacker_from_note")},
+                                                            "attacker_from", "attacker_from_note",
+                                                            "at", "at_note")},
                      **({"seen": seen_text(r)} if r.get("sightings") else {}), **_marked(r)}
                     for r in _typed_rows]
             if _iv["dropped"]:
@@ -3676,10 +4977,16 @@ def record_finding(
             result["citation"] = (
                 f"{_citation_detail}; the report states that. Cite the call whose row shows each file "
                 "with its hash, or leave the pairing out.")
-        elif _citation_status == "not_shown" and not _is_absence_statement(description):
-            result["citation"] = _not_shown_line(log, description, host or "")
+        elif _citation_status in ("not_shown", "shown_apart") and not _is_absence_statement(description):
+            result["citation"] = _not_shown_line(log, description, host or "", _citation_result)
     if _presence and _presence.get("citation"):
         result["citation"] = _presence["citation"]
+    if _cited_hosts:
+        result["cited_hosts"] = _cited_hosts
+        if _cited_hosts_b:
+            # No cited call read the claim's host: the values line would
+            # send the model after rows of a host it did not read.
+            result.pop("citation", None)
     from tools._gates.citation_support import is_absence_claim as _is_absence
     # A flagged statement the rows already settled (cited or located) needs
     # no advice to re-record; one they did not is pointed at its search.
@@ -3700,16 +5007,12 @@ def record_finding(
         result["refinement"] = (
             f"sharper version of finding call_id {_near['call_id']}; if it replaces "
             "that finding, supersede its claim with this one (claim.supersede)")
+    if _beside is not None:
+        # Rewritten with both claim ids once the claim is mirrored.
+        result["supersedes_not_applied"] = _supersedes_beside_note(_beside, _near, repaired=_repairs)
     if _replaces is not None:
-        result["replaces_call_id"] = _replaces.get("call_id")
-        _was = str(_replaces.get("description") or "")
-        if _relation(description, _was, elaborates=True) is None:
-            # Named explicitly, so replaced; the words do not show it is the
-            # same finding, which the analyst should see.
-            result["supersedes_advisory"] = (
-                f"this record does not restate finding call_id {_replaces.get('call_id')} "
-                f"('{' '.join(_was.split())[:90]}') in its words; check that it replaces that "
-                "finding, which is superseded now")
+        result["replaces_call_id" if _replace_cid is not None else "replaces_claim_id"] = (
+            _replace_cid if _replace_cid is not None else _replaces.get("claim_id"))
         if _inherited_hypothesis and _repairs is None:
             result["tested_hypothesis_id"] = _inherited_hypothesis
     if _repairs is not None:
@@ -3739,6 +5042,8 @@ def record_finding(
         )
     if _host_warning:
         result["host_consistency_warning"] = _host_warning
+    if _addr_note:
+        result["address_host_note"] = _addr_note
     # Investigation Claim Graph mirror (fail-open): epistemic state lives in
     # <case>/.atlas/claim_graph.json; process audit remains the execution trace.
     _cg = None
@@ -3759,6 +5064,22 @@ def record_finding(
             located_call_ids=list(located_call_ids) if (located_call_ids or _citation_status) else None,
             analyst_call_ids=list(dict.fromkeys(analyst_call_ids)) if _citation_status else None,
             citation_status=_citation_status,
+            citation=_citation_result if _citation_status else None,
+            call_hosts=_call_hosts,
+            # The hosts the host-count gate sighted for a sentence that
+            # counts machines ([] when it judged no count: a re-record
+            # without the count drops them).
+            counted_hosts=ctx.notes.get("counted_hosts"),
+            # Kept on the claim: what reads its techniques later (the
+            # response plan, a report written by another process) has no trace.
+            techniques=[str(_t.get("technique_id")).upper() for _t in ctx.validated_techniques or []
+                        if isinstance(_t, dict) and _t.get("technique_id")
+                        and str(_t.get("relevance") or "").lower() != "unsupported"],
+            # The evaluation behind the tier, only where the finding lands at
+            # CONFIRMED: there the gate stamps a SUPPORTED verdict alone;
+            # below it the stamp may be a CHALLENGED or UNCERTAIN review.
+            evaluate_call_id=(int(ctx.gated_by_evaluate_call_id or 0)
+                              if str(confidence or "").strip().upper() == "CONFIRMED" else 0),
         )
         if _cg and _cg.get("skipped"):
             # Distinct from "no active case" (mirror_finding_fail_open
@@ -3770,21 +5091,72 @@ def record_finding(
             result["claim_mirror_skip_reason"] = _cg.get("reason") or ""
         elif _cg and _cg.get("claim_id"):
             result["claim_id"] = _cg["claim_id"]
+            if _beside is not None:
+                result["supersedes_not_applied"] = _supersedes_beside_note(
+                    _beside, _near, _cg["claim_id"], repaired=_repairs)
+                if _beside.get("claim_id") and _near is None and _repairs is None:
+                    # The pair is named before the report while both stand.
+                    # A record that sharpens, restates or repairs another
+                    # finding is paired with that one by its own rule, and
+                    # no line hands over the pairing the note withheld.
+                    try:
+                        from core.claim_graph import mark_supersede_declined, resolve_case_dir
+                        _bcd = resolve_case_dir(None)
+                        if _bcd:
+                            mark_supersede_declined(_bcd, _cg["claim_id"], _beside["claim_id"])
+                    except Exception:  # noqa: BLE001 - the record stands without the stamp
+                        pass
             if _repairs is not None:
                 _sup = _supersede_finding_claim(
                     _repairs, _cg["claim_id"],
                     reason=("citation repair: the same finding re-recorded citing "
-                            f"calls {list(input_call_ids or [])} that support it"))
+                            f"calls {list(input_call_ids or [])} that support it"), reply=result)
                 if _sup:
                     result["superseded_claim_id"] = _sup
             if _replaces is not None and (_repairs is None
                                           or _repairs.get("call_id") != _replace_cid):
                 _rep = _supersede_finding_claim(
                     _replaces, _cg["claim_id"],
-                    reason="replaced by a re-record of the finding (supersedes=)")
+                    reason="replaced by a re-record of the finding (supersedes=)",
+                    named_only=_replace_point is not None, reply=result)
                 if _rep:
                     result["superseded_claim_id" if "superseded_claim_id" not in result
                            else "also_superseded_claim_id"] = _rep
+                    # What the re-record left of a review point on the claim.
+                    try:
+                        from core.work_order import point_after_supersede
+                        _pt = point_after_supersede(log, log.case_dir(), _rep)
+                        if _pt:
+                            result["review_point"] = _pt
+                    except Exception:  # noqa: BLE001 - the record stands without the line
+                        pass
+                    # The question parts the record answers now: carried from
+                    # the claim it replaced, or waiting for it after a refused
+                    # link (investigation_tasks.carry_links_on_supersede).
+                    try:
+                        from core.investigation_tasks import parts_answered_by
+                        _pa = parts_answered_by(log.case_dir(), _cg["claim_id"])
+                        if _pa:
+                            result["task_parts_answered"] = _pa
+                    except Exception:  # noqa: BLE001 - the record stands without the line
+                        pass
+            # supersedes= named the claim an answer below the answer floor
+            # rests on: the record replaces it when the structure agrees
+            # with the name, else says why not and the claim stands
+            # (core.investigation_tasks.replace_weak_answer). A record that
+            # names nothing replaces nothing. Non-fatal.
+            _weak_name = str(getattr(ctx, "supersedes_weak", "") or "")
+            if _weak_name:
+                try:
+                    from core.claim_graph import resolve_case_dir
+                    from core.investigation_tasks import replace_weak_answer
+                    _wacd = resolve_case_dir(None)
+                    _wok, _wline = (replace_weak_answer(_wacd, str(_cg["claim_id"]), _weak_name)
+                                    if _wacd else (True, ""))
+                    if _wline:
+                        result["replaced_weak_answer" if _wok else "supersedes_not_applied"] = _wline
+                except Exception:  # noqa: BLE001 - the record stands without it
+                    pass
             # A substantiated finding that names techniques, or whose own
             # wording matches the intake threat-class vocabulary, earns
             # recommendations without a model turn.
@@ -3811,6 +5183,24 @@ def record_finding(
                             result["derived_recommendations"] = _derived_ids
                 except Exception:  # noqa: BLE001 — never touch the finding
                     pass
+            # The class plan follows the beliefs whatever the tier: a
+            # finding recorded lower, or merged into a standing claim, can
+            # take a step's ground away (the substantiated path above
+            # synced already). A finding with an attacker-side value no step
+            # acts on is told so, once, with the steps that rest on it.
+            try:
+                from core.claim_graph import resolve_case_dir
+                from core.recommendations import plan_ask, sync_class_plan
+                _pcd = resolve_case_dir(None)
+                if _pcd:
+                    if str(confidence or "").upper() not in ("CONFIRMED", "LIKELY"):
+                        from core.case_config import get_report_language
+                        sync_class_plan(_pcd, get_report_language(_pcd))
+                    _ask = plan_ask(_pcd, _cg["claim_id"])
+                    if _ask:
+                        result["plan_ask"] = _ask
+            except Exception:  # noqa: BLE001 — never touch the finding
+                pass
             if _cg.get("finding_id"):
                 result["finding_id"] = _cg["finding_id"]
             # Stamp claim_id onto the live finding entry so pre_report_check
@@ -3842,6 +5232,17 @@ def record_finding(
                 pass
     except Exception:
         pass
+    # A write of this call (the record, a supersession it carried) may have
+    # switched a neutral brief's frame to incident: said once, on the result
+    # of the call that did it (core.indicators.announce_evidence_frame).
+    try:
+        from core.claim_graph import resolve_case_dir as _fcd
+        from core.indicators import announce_evidence_frame
+        _frame_note = announce_evidence_frame(_fcd(None), "record_finding")
+        if _frame_note:
+            result["frame_note"] = _frame_note
+    except Exception:  # noqa: BLE001 - the finding stands without the note
+        pass
     if host:
         result["host"] = host
     else:
@@ -3860,13 +5261,13 @@ def record_finding(
                 "disposition table can attribute it."
             )
     if _mismatched:
-        result["tier_language_warning"] = (
-            f"Description uses tier word(s) {', '.join(_mismatched)} but the "
-            f"finding is tiered {(confidence or '').upper()}. Readers take the "
-            "prose at face value — reword the description to match the tier, "
-            "or record it again at the tier the evidence supports with "
-            f"supersedes={finding_call_id}, which replaces this record."
-        )
+        from core.tier_words import wording_note
+        result["tier_language_warning"] = wording_note(
+            "description", _mismatched, (confidence or "").upper(),
+            (f" (lowered from {tier_downgrade['tier_auto_downgraded_from']}: "
+             f"{tier_downgrade['tier_auto_downgrade_reason']})" if tier_downgrade else ""),
+            "Reword the description to that grade, or record it again at the tier the evidence supports, "
+            f"with supersedes={finding_call_id}, which replaces this record.")
     if _missing_artifact_hash(description, supporting_evidence, confidence):
         result["missing_artifact_hash_warning"] = (
             "This finding names a malicious/dropped file artifact but cites no "
@@ -3908,14 +5309,26 @@ def record_finding(
             result["window_note"] = _note
     except Exception:  # noqa: BLE001
         pass
+    _label_conflicts: list[str] = []
     try:
         # The incident map follows the claim graph (outside its lock): the
         # belief just recorded reaches the map's entities, labels and feed.
         from core import incident_map
-        _map_notes = incident_map.record_notes(_wdir)
+        _map_notes = incident_map.record_notes(_wdir, _label_conflicts)
         if _map_notes:
             # Disclosures, never refusals: the record and its tier stand.
             result["map_notes"] = _map_notes
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        # Standing beliefs on an object this record names that say something
+        # else about it (core.same_object): a disclosure with its exits,
+        # computed after this call's own supersessions, for a created claim.
+        from core.same_object import record_note as _same_note
+        if _cg and _cg.get("claim_id") and claim_is_new(_wdir, result, _cg, finding_call_id):
+            _same = _same_note(_wdir, str(_cg["claim_id"]), _label_conflicts)
+            if _same:
+                result["same_object"] = _same
     except Exception:  # noqa: BLE001
         pass
     return result
@@ -4017,12 +5430,24 @@ _LINT_ESTATE_SCOPE_RE = re.compile(
 )
 
 
-def _report_lint(content: str, output_path: str = "") -> list[str]:
+def _report_lint(content: str, output_path: str = "", *, projected: bool = False) -> list[str]:
     """Return advisory warnings for client-facing report defects.
 
     Host vs estate (Claim Graph architecture): host reports must not carry
     estate-wide recommendations; estate reports still need estate-scoped recs
     when the findings describe an estate-wide incident.
+
+    ``projected``: the text is the projection of the recorded state, and
+    the caller of the write sent no word of it: its lines are the recorded
+    findings' statements, the answer composer's sentences (which state a
+    failed read as the limit of an answer) and the report writer's. The two
+    rules for prose a writer can change are therefore not applied to it.
+    The host rule: its Recommendations section is the response plan listed
+    by code, each row's scope decided when it was recorded. The tool-noise
+    rule: a deferral asks for a revision, and this caller has none to make
+    short of recording a finding anew at report time, with no evidence in
+    hand; narration in a finding's statement is a question for the record,
+    where its writer holds the evidence.
     """
     warnings: list[str] = []
     heading = ""
@@ -4040,7 +5465,7 @@ def _report_lint(content: str, output_path: str = "") -> list[str]:
             recs_text.append(line)
         else:
             body_text.append(line)
-            if not in_gaps and _LINT_TOOL_NOISE_RE.search(line):
+            if not projected and not in_gaps and _LINT_TOOL_NOISE_RE.search(line):
                 noise_hits.append(f"[{heading or 'top'}] {line.strip()[:160]}")
     if noise_hits:
         warnings.append(
@@ -4059,7 +5484,7 @@ def _report_lint(content: str, output_path: str = "") -> list[str]:
     is_estate = scope == "estate"
     is_host_report = scope == "host"
 
-    if is_host_report and _LINT_ESTATE_SCOPE_RE.search(recs):
+    if is_host_report and not projected and _LINT_ESTATE_SCOPE_RE.search(recs):
         warnings.append(
             "host_vs_estate_recommendations: this appears to be a host report "
             "but Recommendations include estate-wide actions (containment, "
@@ -4187,11 +5612,12 @@ def update_investigation_task(
 ) -> dict:
     """Update an investigation task: its status, the beliefs that answer it,
     and its parts (the things a request lists, each with the kind of value it
-    asks for). A part is answered by a linked belief whose statement carries
-    a value of that kind in the clause naming it; the linked beliefs are
-    tested automatically, and the task's status follows its parts:
-    ``answered`` is refused while a part is open (the response lists the open
-    parts and the kind each needs). CASE.md is the investigator inbox; the
+    asks for). The task's status follows its parts: ``answered`` is refused
+    while a part is open (the response lists the open parts). A request with
+    one part is closed by ``related_claim_ids``. A request with several parts
+    is closed part by part: ``parts`` names for each part the belief that
+    answers it, or its limitation, and the same beliefs stand in
+    ``related_claim_ids``. CASE.md is the investigator inbox; the
     lifecycle lives in ``.atlas/investigation_tasks.json``. Call as work
     progresses; do not paste findings into CASE.md. Best practice: promote
     the belief that states the answer with ``claim.promote_conclusion``
@@ -4205,17 +5631,22 @@ def update_investigation_task(
     part: one part, by its id (p3) or its text.
     part_claim_ids: the beliefs that answer that part.
     limitation_basis: why that part cannot be answered: source_absent (the
-        source is not in the evidence; refused for a source the case holds),
-        examined (the source was read and holds no answer: cite the read),
-        unreadable (cite the failed read), out_of_scope (the brief excludes it).
+        source is not in the evidence; refused for a source the case holds,
+        and on a host whose evidence no successful analyst call listed or
+        read yet: Atlas's intake listing, a call pointed at a folder above
+        it and one that only opened or identified it are not looks),
+        examined (the source was read and holds no answer: cite the read of
+        the part's host's evidence), unreadable (cite the failed read of
+        that host's evidence), out_of_scope (the brief excludes it).
     limitation_reason: the reason in words.
     limitation_call_ids: the calls the limitation rests on.
-    parts: several parts in one call, ``{"p3": {"claim_ids": ["C0012"]}}``
+    parts: the belief or the limitation of each part, several in one call:
+        ``{"p1": {"claim_ids": ["C0012"]}, "p2": {"claim_ids": ["C0015"]}}``
         or ``{"p2": {"limitation": {"basis": "examined", "reason": "...",
         "call_ids": [412]}}}``; not together with part=.
     """
     from core.claim_graph import resolve_case_dir
-    from core.investigation_tasks import TASK_STATUSES, update_task
+    from core.investigation_tasks import nothing_saved, update_task
 
     cd = resolve_case_dir(case_dir or None)
     if not cd:
@@ -4228,31 +5659,26 @@ def update_investigation_task(
         }
     kwargs: dict = {}
     if status:
-        from core.investigation_tasks import normalize_task_status
-        status = normalize_task_status(status)
-        if status not in TASK_STATUSES:
-            return {
-                "success": False,
-                "error": f"invalid status {status!r}; "
-                         f"expected one of {sorted(TASK_STATUSES)}",
-            }
+        # update_task tests the label and refuses one that is no status.
         kwargs["status"] = status
     if related_claim_ids is not None:
         kwargs["related_claim_ids"] = related_claim_ids
     flat = bool(part or part_claim_ids or limitation_basis or limitation_reason or limitation_call_ids)
     if flat and not _parts_flat_on():
-        return {"success": False, "gate": "task_part_args",
+        # A call refused for the shape of its parts never reaches the task:
+        # each of these refusals says that nothing of it was saved.
+        return nothing_saved({"success": False, "gate": "task_part_args",
                 "error": "the one-part parameters (part=, part_claim_ids=, limitation_*) are off in this run: "
-                         "pass parts={\"<part>\": {\"claim_ids\": [...]}} or {\"limitation\": {...}}"}
+                         "pass parts={\"<part>\": {\"claim_ids\": [...]}} or {\"limitation\": {...}}"}, True)
     if flat and _parts_flat_on():
         # The flat form for one part (ATLAS_PARTS_FLAT_ARGS), translated into
         # the parts object; the object stays for several parts in one call.
         if parts:
-            return {"success": False, "gate": "task_part_args",
-                    "error": "pass either parts= for several parts or part=/limitation_basis= for one, not both"}
+            return nothing_saved({"success": False, "gate": "task_part_args", "error":
+                    "pass either parts= for several parts or part=/limitation_basis= for one, not both"}, True)
         if not str(part or "").strip():
-            return {"success": False, "gate": "task_part_args",
-                    "error": "part= names the part (its id such as p2, or its text)"}
+            return nothing_saved({"success": False, "gate": "task_part_args",
+                    "error": "part= names the part (its id such as p2, or its text)"}, True)
         entry: dict = {}
         if part_claim_ids:
             entry["claim_ids"] = list(part_claim_ids)
@@ -4268,11 +5694,12 @@ def update_investigation_task(
         except ValueError:
             parts = None
             from core.investigation_tasks import PARTS_HOW
-            return {"success": False, "error": f"parts is not readable JSON; {PARTS_HOW}"}
+            return nothing_saved({"success": False, "error": f"parts is not readable JSON; {PARTS_HOW}"}, True)
     if parts:
         if not isinstance(parts, dict):
             from core.investigation_tasks import PARTS_HOW
-            return {"success": False, "error": f"parts must be an object mapping part ids to their answer; {PARTS_HOW}"}
+            return nothing_saved({"success": False, "error":
+                                  f"parts must be an object mapping part ids to their answer; {PARTS_HOW}"}, True)
         kwargs["parts"] = parts
     if not kwargs:
         return {
@@ -4450,12 +5877,14 @@ def _commit_final_report(
         if refusal is not None:
             return refusal
 
-    lint_warnings = _report_lint(content, output_path)
+    from core.report_exit import PROJECTED_SOURCES
+    projected = source in PROJECTED_SOURCES
+    lint_warnings = _report_lint(content, output_path, projected=projected)
     try:
         from core.claim_graph import lint_report_against_graph
         from core.execution_log import log as _elog
         lint_warnings = lint_warnings + lint_report_against_graph(
-            content, _elog.case_dir(), output_path=output_path,
+            content, _elog.case_dir(), output_path=output_path, projected=projected,
         )
     except Exception:
         pass
@@ -4540,6 +5969,11 @@ def write_projected_final_report(
     Layer-4 investigation-exit policy writes a *degraded/partial* report with
     an explicit Timeline-unavailable + Limitations section instead of hard-
     blocking the exit. See ``core.investigation_exit.degraded_report_decision``.
+
+    output_path: the case report has one name, which this tool chooses
+    (reports/estate_report.md for a case of several hosts, else
+    reports/<case>_investigation_report.md); a host's report is
+    reports/host_<HOST>_report.md. Leave it empty for the case report.
     """
     from core.claim_graph import infer_report_scope, resolve_case_dir
     from core.investigation_state import project_report_from_state
@@ -4560,11 +5994,19 @@ def write_projected_final_report(
             ),
         }
 
-    if not output_path:
-        case_id = detect_case_id(cd) or "CASE"
-        output_path = str(
-            Path(cd) / "reports" / f"{case_id}_investigation_report.md"
-        )
+    # The case report's name is the case's (core.report_exit.case_report_path),
+    # whatever name a call gives it: one file a reader, the dashboard and a
+    # later run find. A host's report keeps its own path.
+    from core.report_exit import case_report_path
+    path_note = ""
+    asked = output_path
+    asked_scope = infer_report_scope(output_path, case_dir=cd).get("scope") if output_path else ""
+    if asked_scope != "host":
+        output_path = str(case_report_path(cd, asked_scope or ""))
+        if asked and os.path.realpath(os.path.join(cd, asked) if not os.path.isabs(asked) else asked) \
+                != os.path.realpath(output_path):
+            path_note = (f"written to {os.path.relpath(output_path, cd)}, the case report's name "
+                         f"({asked} was asked for)")
 
     scope_info = infer_report_scope(output_path, case_dir=cd)
     scope = scope_info.get("scope") or "case"
@@ -4643,6 +6085,16 @@ def write_projected_final_report(
                 "investigation-driven-degraded" if degraded else "investigation-driven"
             )
             result["degraded"] = degraded
+            if path_note:
+                result["note"] = path_note
+            if projected.get("success"):
+                # What the report role did not write of this report, in one
+                # line right after the outcome: the per-section record is
+                # under projection.regenerate.fallbacks.
+                from core.report_projection import narrative_gap_note, narrative_record
+                gap_note = narrative_gap_note(narrative_record(cd))
+                if gap_note:
+                    result = {"success": result.pop("success"), "narratives": gap_note, **result}
     return result
 
 
@@ -4813,6 +6265,58 @@ def write_case_document(output_path: str, content: str,
     }
 
 
+def _disposition_void_refusal(log, content: str, input_call_ids) -> dict | None:
+    """The record gate's refusal of an absence over a void read
+    (negative_completeness.void_refusal), for a disposition. A disposition
+    rules on the values it names and its clause about a value stands in the
+    report's Limitations (core.ioc_pivots.ruled_out_without_finding), so its
+    words carry a claim out as a finding's do; a plain note carries none and
+    is not read. It rests on the calls it cites, as a finding does."""
+    from tools._gates.negative_completeness import void_refusal
+    try:
+        case = log.case_dir()
+        entries = list(log.index().by_type.get("tool_call", []))
+    except Exception:  # noqa: BLE001 - a trace this cannot read refuses nothing
+        return None
+    return void_refusal(str(content or ""), input_call_ids or [], entries, case) if case else None
+
+
+# Whose a value is, for a ruling that it is no indicator: the finding's side
+# vocabulary (record_finding's indicators). Attacker and subject values are
+# evidence, an undetermined one is unknown; none of them is ruled out.
+_RULE_OUT_SIDES = ("victim", "third_party")
+
+
+def _rules_out_rows(rules_out) -> tuple[list[dict], list[str]]:
+    """(the {value, side} rows a disposition rules out, a line for each
+    entry left out): a non-empty value with a side of _RULE_OUT_SIDES. The
+    value is kept as written, not as the extractor reads it: the texts that
+    ask for a ruling print an account or a key in the form the scan keys it
+    by (domain/user), which the extractor does not read back, and the
+    reader matches either form (core.ioc_pivots._ruled_by). The line says
+    what the entry lacks: an attacker or subject value is evidence for a
+    finding, any other side points to the two sides that rule out and to
+    the finding an undetermined value goes in."""
+    rows: list[dict] = []
+    dropped: list[str] = []
+    for r in rules_out if isinstance(rules_out, list) else []:
+        value = str((r.get("value") if isinstance(r, dict) else r) or "").strip()
+        # record_finding's side spelling (core.indicators): "third-party" is third_party.
+        side = (str(r.get("side") or "").strip().lower().replace("-", "_").replace(" ", "_")
+                if isinstance(r, dict) else "")
+        if not value:
+            dropped.append("(empty): no value, nothing ruled out")
+        elif side in ("attacker", "subject"):
+            dropped.append(f"{value}: side {side} is evidence, nothing ruled out: record it in a finding")
+        elif side not in _RULE_OUT_SIDES:
+            dropped.append(f"{value}: side {side or '(none)'} rules nothing out; victim (the owner's own) or "
+                           "third_party (another party's, as a source shows); a value no source shows the "
+                           "owner of is undetermined and goes in a finding")
+        else:
+            rows.append({"value": value, "side": side})
+    return rows, dropped
+
+
 @mcp.tool()
 @output_safe
 def record_agent_message(
@@ -4820,6 +6324,7 @@ def record_agent_message(
     input_call_ids: list[int] | None = None,
     findings: list[dict] | None = None,
     disposition: bool = False,
+    rules_out: list[dict] | None = None,
 ) -> dict:
     """
     Log the orchestrator's analysis or interpretation to the execution trace,
@@ -4845,24 +6350,49 @@ def record_agent_message(
 
     disposition: True when the message records work done and what it did not
               find: an indicator searched in named sources with no match, a
-              sweep completed empty, a series read to its end. A disposition
-              is bookkeeping, not a case conclusion. It stays out of the
-              finding ledger and the report, its text opens no new IOC
-              pivots, and it satisfies "indicators seen but not recorded"
-              for the values it names. Name the indicator and the sources
-              searched in `content`. A negative result that IS a conclusion
+              sweep completed empty, a series read to its end; or values
+              ruled out as no indicator (rules_out). A disposition is
+              bookkeeping, not a case conclusion. It stays out of the
+              finding ledger and the report, and its text opens no new IOC
+              pivots. Name the indicator and the sources searched in
+              `content`, and cite in `input_call_ids` the calls that showed
+              or searched it. One later shown wrong is
+              withdrawn with claim.supersede(old_id="call <its call_id>",
+              reason=...). A negative result that IS a conclusion
               about the case ("no exfiltration from this host, having
               searched X, Y and Z") is a finding, recorded with confidence
               and evidence like any other.
+    rules_out: the values this disposition rules out as no indicator, each
+              {"value", "side"}, side whose the value is as a source shows
+              it: victim for the owner's own systems, accounts and services,
+              third_party for another party's (a vendor's server, a public
+              resolver). Only a listed value satisfies "indicators seen but
+              not recorded", and only where a call in `input_call_ids`
+              showed or searched it; a value `content` only mentions is not
+              ruled out. Say in `content` why each is no indicator. A value
+              no source shows the owner of is undetermined, and one that is
+              the attacker's or the subject's is evidence: either goes in a
+              finding. A kept rules_out entry makes the message a
+              disposition.
     """
     from core.execution_log import log
     from tools._gates import lineage_required
     refusal = lineage_required.check_ids(log, input_call_ids)
     if refusal is not None:
         return refusal
+    rows, dropped = _rules_out_rows(rules_out)
+    # Only a kept entry makes a disposition: a message whose entries were
+    # all dropped was told nothing is ruled out, so it stays narration.
+    disposition = bool(disposition or rows)
+    if disposition:
+        refusal = _disposition_void_refusal(log, content, input_call_ids)
+        if refusal is not None:
+            return refusal
     cid = log.record_agent_message(
-        content, input_call_ids, kind="disposition" if disposition else "")
+        content, input_call_ids, kind="disposition" if disposition else "", rules_out=rows)
     result: dict = {"success": True, "call_id": cid}
+    if dropped:
+        result["rules_out_dropped"] = dropped
     if not findings:
         return result
 
@@ -4993,17 +6523,30 @@ def clear_case_run(case_dir: str, clear_memory: bool = True) -> dict:
         _refuse = None
     if _refuse:
         return {"success": False, "error": _refuse, "gate": "handling_stop"}
-    # A run of this case in another process holds the run lock: clearing
-    # now would wipe the live run's trace and outputs under it.
+    # A run in another process holds a run lock that covers this folder:
+    # its own, for an --output-dir mirror the real case's (a run of the real
+    # case writes into the mirror), or that of a case folder directly below
+    # (the unmount reaches it). Clearing now would wipe that run's trace and
+    # outputs or unmount its evidence under it. A probe, not a held lock.
     try:
         from core import run_lock
-        _live_elsewhere = run_lock.held_elsewhere(case_dir)
+        from core.handling_stop import clear_targets
+        _targets = clear_targets(case_dir)
+        _live = (next((t for t in _targets if run_lock.held_elsewhere(t)), None)
+                 or run_lock.held_below(case_dir))
     except Exception:  # noqa: BLE001
-        _live_elsewhere = False
-    if _live_elsewhere:
-        return {"success": False, "gate": "run_lock",
-                "error": ("a run is in progress for this case (another process "
-                          "holds .atlas/run.lock); clearing it would wipe that run")}
+        _live = None
+    if _live is not None:
+        if _live == _targets[0]:
+            _error = ("a run is in progress for this case (another process "
+                      "holds .atlas/run.lock); clearing it would wipe that run")
+        else:
+            _whose = ("the case this output folder mirrors" if _live in _targets
+                      else "a case folder under this one")
+            _error = (f"a run is in progress for {_live}, {_whose} (another process holds "
+                      f"{run_lock.lock_file(_live)}); clearing this folder would wipe that run's "
+                      "outputs or unmount its evidence")
+        return {"success": False, "gate": "run_lock", "error": _error}
     import shutil
     import glob
     from core import mounts
@@ -5129,6 +6672,16 @@ def clear_case_run(case_dir: str, clear_memory: bool = True) -> dict:
                 cleared.append(target)
         except OSError as e:
             errors.append(str(e))
+
+    # The evidence frame marker outlives a run only while a belief it lists
+    # still establishes the incident (the claim graph is kept); else the
+    # frame of the fresh run is the brief's again (core.indicators).
+    try:
+        from core.indicators import FRAME_FILE, drop_lapsed_evidence_frame
+        if drop_lapsed_evidence_frame(case_dir):
+            cleared.append(os.path.join(case_dir, FRAME_FILE))
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"evidence frame marker: {e}")
 
     # Coverage floor is run-scoped: probed/answered statuses belong to the
     # trace that recorded them, which this clear just deleted. Reset unit
@@ -5643,6 +7196,12 @@ def _chainsaw_mapping_for(sigma_dir: str) -> Optional[str]:
 
 # ── Capability analysis (FLARE capa) ────────────────────────────────────────
 
+# capa's own log line when it finds no rule set (a pip install ships the
+# engine without rules; a standalone build embeds them), in its logger's
+# form and from the line's start, read only for a run that failed and
+# printed no result.
+_CAPA_NO_RULES_LINE = re.compile(r"^ERROR\s+capa: default embedded rules not found!", re.MULTILINE)
+
 @mcp.tool(meta={"reads": [*MT.PE, *MT.ELF]})      # capa: PE, ELF (and .NET, a PE)
 @output_safe
 def capa_analyze(file_path: str, output_path: Optional[str] = None) -> dict:
@@ -5665,6 +7224,15 @@ def capa_analyze(file_path: str, output_path: Optional[str] = None) -> dict:
         cmd += ["-j"]  # JSON output to stdout, we redirect via run() if needed
     cmd.append(file_path)
     result = run(cmd, timeout=600)
+    if not result.get("success") and not str(result.get("stdout") or "").strip() \
+            and _CAPA_NO_RULES_LINE.search(str(result.get("stderr") or "")):
+        # A capa installed as a library ships no rule set and analyses
+        # nothing, whatever the sample: the host's fact, not the file's.
+        from tools.tool_capabilities import cannot_run_result
+        return cannot_run_result(
+            result, "capa", "its rule set is not installed (default embedded rules not found)",
+            "Do not call misc.capa_analyze again in this run: it fails the same way on every sample. "
+            "An install with the capa rules (or a standalone capa build) makes it run.")
     if output_path and result.get("success") and result.get("stdout"):
         try:
             with open(output_path, "w") as f:
@@ -5966,9 +7534,12 @@ def _normalize_raw_cmd(cmd) -> str:
     rather than a name (`skip=63`, `bs=512`), which no target survives as.
     """
     from core.entities import _is_file_name
+    from core.executor import command_words
 
+    # The trace side reads the recorded line back to the argv the live side
+    # holds (a quoted path with a space is one target, never two).
     toks = [str(a) for a in cmd] if isinstance(cmd, (list, tuple)) \
-        else str(cmd).split()
+        else command_words(cmd)
     if not toks:
         return ""
     parts = [os.path.basename(toks[0])]

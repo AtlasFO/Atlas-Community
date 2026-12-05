@@ -145,3 +145,31 @@ def test_output_csv_keeps_long_cells_whole_and_sources_take_no_window(tmp_path):
         assert next(csv.DictReader(fh))["cmd"] == long_cmd
     r = grep(str(p), "powershell", sources=[str(p)], time_start="2031-01-02")
     assert r["success"] is False and "takes no time window" in r["error"]
+
+
+# A time column of Unix time counts: 1931000000 is 2031-03-11 12:53:20 UTC,
+# 1931040000 the next midnight and 1931126399 that day's last second.
+@pytest.fixture
+def epoch(tmp_path):
+    p = tmp_path / "e.csv"
+    p.write_text("timestamp,user\n1931090000,jane.doe\n1931000000,jane.doe\n1931086400,john.roe\n"
+                 "1931172800,jane.doe\n", encoding="utf-8")
+    return p
+
+
+def test_an_epoch_column_is_windowed_sorted_and_spanned_by_its_moments(epoch):
+    r = query(str(epoch), sort_by="timestamp", limit=4)
+    assert [row["timestamp"] for row in r["rows"]] == ["1931000000", "1931086400", "1931090000", "1931172800"]
+    iso = query(str(epoch), time_start="2031-03-12", time_end="2031-03-12")
+    counts = query(str(epoch), time_start="1931040000", time_end="1931126399")
+    assert iso["matched_rows"] == counts["matched_rows"] == 2 and iso["matched_rows_all"] == 4
+    assert {row["timestamp"] for row in counts["rows"]} == {"1931086400", "1931090000"}
+    sheet = next(iter(schema(str(epoch))["sheets"].values()))
+    assert sheet["time_span"] == {"first": "2031-03-11 12:53:20", "last": "2031-03-13 12:53:20"}
+
+
+def test_a_streamed_grep_over_an_epoch_column_reads_its_moments(epoch, monkeypatch):
+    monkeypatch.setenv("ATLAS_TABLE_FULL_PARSE_LINES", "1")
+    r = grep(str(epoch), r"jane\.doe")
+    assert r["count_path"] == "grep-lines" and r["unparsed_lines"] == 0
+    assert r["match_span"] == {"first": "2031-03-11 12:53:20", "last": "2031-03-13 12:53:20"}

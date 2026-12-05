@@ -199,6 +199,64 @@ def test_call_reads_answers_a_second_time_from_its_memo(case, monkeypatch):
     assert ei.call_reads(root, e) == first and calls == []
 
 
+def test_a_fresh_start_in_the_agent_process_invalidates_a_long_lived_readers_memos(case):
+    """A fresh start empties ``copies`` and its implicit rowid restarts at
+    one, so the copies' count and highest rowid can repeat; a resolver that
+    outlives the run (the dashboard's) keys its memos on the mark the clear
+    raises, never on the counters alone."""
+    from core import evidence_identity as ei
+    ei.reset_cache()
+    root, _ = case
+    sec = "Windows/System32/winevt/Logs/Security.evtx"
+    a, b = _entry(root, 2048, sec), _entry(root, 206848, sec)
+    inbox = _entry(root, 206848, "Users/jane.doe/Root - Mailbox/Inbox.txt")
+    rel = "analysis/extracted/CORP-WS01/Logs/Security.evtx"
+    (root / rel).write_bytes(b"ElfFile\0")
+    e = _call(7, "<py>:strings_read_text", "strings_read_text", {"path": rel})
+    # run one: two copies, the log from the first volume
+    ci.record_copy(root, str(root / rel), a, 8, 8)
+    ci.record_copy(root, "analysis/extracted/CORP-WS01/Inbox.txt", inbox, 9, 1)
+    with ei.Resolver(root) as r:
+        first = r.generation
+        assert ("entry", a) in r.name(rel).ids
+        assert ("entry", a) in ei.call_reads(root, e, resolver=r)["content"]
+        assert "analysis/extracted/corp-ws01/inbox.txt" in r.copies_at()[0]
+    # the agent process starts afresh and registers as many copies again (the
+    # same count, the same highest rowid) under other entries and paths
+    ci.reset_run_scoped(root)
+    ci.record_copy(root, str(root / rel), b, 8, 8)
+    ci.record_copy(root, "analysis/extracted/CORP-WS01/Mail/Inbox.txt", inbox, 9, 1)
+    with ei.Resolver(root) as r:
+        assert r.generation != first
+        assert r.name(rel).ids & {("entry", a), ("entry", b)} == {("entry", b)}
+        counts, current = r.copies_at()
+        assert current and "analysis/extracted/corp-ws01/mail/inbox.txt" in counts
+        assert "analysis/extracted/corp-ws01/inbox.txt" not in counts
+        reads = ei.call_reads(root, e, resolver=r)["content"]
+        assert ("entry", b) in reads and ("entry", a) not in reads
+
+
+def test_a_copy_re_registered_under_another_entry_within_a_run_moves_the_generation(case):
+    """INSERT OR REPLACE hands the replacing row a new rowid, so the copies'
+    (count, highest rowid) moves on every write but the fresh start's
+    delete: that delete alone needs the mark."""
+    from core import evidence_identity as ei
+    ei.reset_cache()
+    root, _ = case
+    sec = "Windows/System32/winevt/Logs/Security.evtx"
+    a, b = _entry(root, 2048, sec), _entry(root, 206848, sec)
+    rel = "analysis/extracted/CORP-WS01/Logs/Security.evtx"
+    (root / rel).write_bytes(b"ElfFile\0")
+    ci.record_copy(root, str(root / rel), a, 8, 8)
+    with ei.Resolver(root) as r:
+        first = r.generation
+        assert ("entry", a) in r.name(rel).ids
+    ci.record_copy(root, str(root / rel), b, 8, 8)
+    with ei.Resolver(root) as r:
+        assert r.generation != first and r.generation[1][0] == first[1][0]      # one copy still, a higher rowid
+        assert r.name(rel).ids & {("entry", a), ("entry", b)} == {("entry", b)}
+
+
 # ── an artifact the case can name is read by its identity ───
 
 def test_an_entry_read_only_through_icat_is_read_and_its_twin_on_another_volume_is_not(case):
@@ -564,3 +622,576 @@ def test_a_copy_above_the_per_file_bound_is_registered_by_its_size_alone(usb, mo
     assert P._registered_copy(str(root), "analysis/usb/jane.doe.txt")["entry_id"] == ids[0]
     (root / "analysis/usb/jane.doe.txt").write_text("x", encoding="utf-8")
     assert P._registered_copy(str(root), "analysis/usb/jane.doe.txt") is None
+
+
+def test_icat_flags_after_the_offset_name_the_entry_and_another_programs_object_does_not(usb):
+    """icat takes its flags in any order before the image; the object form
+    without a program head still names the entry (istat); a flag is never
+    the image."""
+    from core import evidence_identity as ei
+    ei.reset_cache()
+    root, ids = usb
+    for cmd in (f"icat -o 2048 -f fat {USB} 4", f"icat -o 2048 -r {USB} 4", f"istat -o 2048 {USB} 4"):
+        assert identify(root, cmd) == {("entry", ids[2048])}, cmd
+    assert not {k for k, _i in identify(root, f"blkcat -o 2048 -h {USB} 4")} & {"entry"}
+    # an offset that is no sector count names no volume (sector 0 only without -o)
+    for cmd in (f"icat -o $OFF {USB} 4", f"icat -o 63@512 {USB} 4", f"icat -r -o x {USB} 4"):
+        assert not {k for k, _i in identify(root, cmd)} & {"entry"}, cmd
+
+
+DOCS = "Docs"
+DOC_NOTE = "notes 2031\n"
+
+
+@pytest.fixture
+def usb_docs(usb):
+    """The usb image's filesystem at sector 0 with a directory (inode 7)
+    and a file under it, keyed by path."""
+    root, ids = usb
+    con = ci._connect(root)
+    ci._insert_entries(con, "CORP-USB01", USB, [
+        {"path": DOCS, "name": DOCS, "inode": "7", "volume": 0, "is_dir": 1},
+        {"path": f"{DOCS}/notes-2031.txt", "name": "notes-2031.txt", "inode": "8", "volume": 0,
+         "size": len(DOC_NOTE)}], "image")
+    con.commit()
+    by_path = {r[1]: r[0] for r in con.execute("SELECT id, path FROM entries WHERE image = ? AND inode IN ('7', '8')",
+                                               (USB,))}
+    con.close()
+    return root, ids, by_path
+
+
+def test_a_recover_line_names_its_directory_entry_and_without_d_nothing(usb_docs):
+    from core import evidence_identity as ei
+    ei.reset_cache()
+    root, _ids, docs = usb_docs
+    for cmd in (f"tsk_recover -a -o 0 -d 7 {USB} analysis/usb/Docs", f"tsk_recover -e -o 0 -d 7 {USB} analysis/usb/Docs",
+                f"tsk_recover -a -d 7 {USB} analysis/usb/Docs"):
+        assert identify(root, cmd) == {("entry", docs[DOCS])}, cmd
+    for cmd in (f"tsk_recover -a -o 0 {USB} analysis/usb/Docs", f"tsk_recover -a -o x -d 7 {USB} analysis/usb/Docs"):
+        assert not {k for k, _i in identify(root, cmd)} & {"entry"}, cmd
+    assert identify(root, f"tsk_recover -a -o 0 -d 7 {USB} 5") == {("entry", docs[DOCS])}
+
+
+def _recover_live(root, out, *, cmd=None, success=True, dir_inode=7, write=True):
+    from core import evidence_identity as ei
+    from core.coverage_ledger import observe_tool_paths
+    ei.reset_cache()
+    if write:
+        (root / out).mkdir(parents=True, exist_ok=True)
+        (root / out / "notes-2031.txt").write_text(DOC_NOTE, encoding="utf-8")
+    args = {"image": f"{root}/{USB}", "dir_inode": dir_inode, "output_dir": out}
+    cmd = cmd or f"tsk_recover -a -o 0 -d {dir_inode} {USB} {out}"
+    cid = elog.log.record_tool_call(cmd=cmd, success=success, truncated=False, retries=0, exit_code=0 if success else 1)
+    elog.log.annotate_tool_call(cid, mcp_tool="tsk_recover", args=json.dumps(args))
+    observe_tool_paths(root, tool_name="tsk_recover", success=success, cmd_or_args=json.dumps(args),
+                       result_text=json.dumps({"_atlas_call_id": str(cid), "success": success}))
+    return cid
+
+
+def test_a_recover_ties_its_files_and_not_the_folder_and_a_later_read_reads_the_file(usb_docs):
+    from core import evidence_identity as ei
+    from core.coverage_ledger import build_coverage_ledger
+    root, _ids, docs = usb_docs
+    build_coverage_ledger(root)
+    cid = _recover_live(root, "analysis/usb/Docs")
+    assert ci.copy_source(root, "analysis/usb/Docs") is None
+    assert ci.reusable_copy(root, docs[DOCS], None) is None
+    note = ci.copy_source(root, "analysis/usb/Docs/notes-2031.txt")
+    assert note["entry_id"] == docs[f"{DOCS}/notes-2031.txt"] and note["call_id"] == cid
+    assert ("entry", docs[DOCS]) in ei.call_reads(root, elog.log.index().by_call_id[cid])["content"]
+    read = _traced("<py>:strings_read_text", "strings_read_text", {"path": "analysis/usb/Docs/notes-2031.txt"})
+    ei.reset_cache()
+    assert ("entry", docs[f"{DOCS}/notes-2031.txt"]) in ei.call_reads(root, elog.log.index().by_call_id[read])["content"]
+    # the folder names the files tied in it, never the directory entry
+    named = ei.Resolver(root).name("analysis/usb/Docs", "strings_read_text")
+    assert named.folder and named.ids == {("entry", docs[f"{DOCS}/notes-2031.txt"])}
+
+
+def test_a_recover_folder_that_holds_other_files_is_no_copy_of_the_directory(usb_docs):
+    """The output folder is the call's choice: a file it held before stays
+    a case file, the folder serves no later read of the directory, and a
+    later writer into it read nothing of the image."""
+    from core import evidence_identity as ei
+    from core.coverage_ledger import build_coverage_ledger
+    root, _ids, docs = usb_docs
+    build_coverage_ledger(root)
+    out = root / "analysis/recovered"
+    out.mkdir(parents=True)
+    (out / "elsewhere-2031.txt").write_text("other bytes", encoding="utf-8")
+    _recover_live(root, "analysis/recovered")
+    assert ci.copy_source(root, "analysis/recovered") is None
+    assert ci.copy_source(root, "analysis/recovered/elsewhere-2031.txt") is None
+    assert ci.reusable_copy(root, docs[DOCS], None) is None
+    (root / "evidence/other.bin").write_bytes(b"x" * 10)
+    foreign = _traced("<py>:strings_read_text", "strings_read_text",
+                      {"path": "analysis/recovered/elsewhere-2031.txt"})
+    tied = _traced("<py>:strings_read_text", "strings_read_text", {"path": "analysis/recovered/notes-2031.txt"})
+    writer = _traced("<py>:strings_read_text", "strings_read_text",
+                     {"path": "evidence/other.bin", "output_dir": "analysis/recovered"})
+    ei.reset_cache()
+    by_id = elog.log.index().by_call_id
+    image_entries = {docs[DOCS], docs[f"{DOCS}/notes-2031.txt"]}
+
+    def entries(call):
+        return {i for k, i in ei.call_reads(root, by_id[call])["content"] if k == "entry"}
+    assert not entries(foreign) & image_entries
+    assert entries(tied) == {docs[f"{DOCS}/notes-2031.txt"]}
+    assert not entries(writer) & image_entries
+
+
+def test_a_recover_into_a_top_level_folder_or_the_case_directory(usb_docs):
+    """A top-level output folder gets its files tied and names no
+    directory entry; the case directory holds the evidence and the mounts
+    and is no output, however the path spells it."""
+    from core import evidence_identity as ei
+    from core.coverage_ledger import build_coverage_ledger
+    root, _ids, docs = usb_docs
+    build_coverage_ledger(root)
+    (root / "analysis/unrelated.csv").write_text("a,b\n", encoding="utf-8")
+    _recover_live(root, "analysis")
+    assert ci.copy_source(root, "analysis") is None
+    assert ci.copy_source(root, "analysis/unrelated.csv") is None
+    assert ci.copy_source(root, "analysis/notes-2031.txt")["entry_id"] == docs[f"{DOCS}/notes-2031.txt"]
+    assert ("entry", docs[DOCS]) not in ei.Resolver(root).name("analysis", "strings_read_text").ids
+    (root / "analysis/notes-2031.txt").unlink()
+    with ci._connect(root) as con:
+        con.execute("DELETE FROM copies")
+        con.commit()
+    (root / "notes-2031.txt").write_text(DOC_NOTE, encoding="utf-8")
+    (root / "analysis/all").symlink_to(root, target_is_directory=True)
+    for out in (str(root), ".", "analysis/..", "analysis/../..", "analysis/all"):
+        _recover_live(root, out, write=False, cmd=f"tsk_recover -a -o 0 -d 7 {USB} {out}")
+        with ci._connect(root) as con:
+            assert con.execute("SELECT count(*) FROM copies").fetchone()[0] == 0, out
+
+
+def test_a_failed_recover_a_missing_folder_no_d_and_a_cross_of_kinds_register_nothing(usb_docs):
+    from core.coverage_ledger import build_coverage_ledger
+    root, _ids, docs = usb_docs
+    build_coverage_ledger(root)
+    _recover_live(root, "analysis/usb/failed", success=False)
+    _recover_live(root, "analysis/usb/missing", write=False)
+    _recover_live(root, "analysis/usb/nod", cmd=f"tsk_recover -a -o 0 {USB} analysis/usb/nod")
+    # a directory entry whose output is a file, a file entry whose output is a folder
+    (root / "analysis/usb").mkdir(parents=True, exist_ok=True)
+    (root / "analysis/usb/asfile").write_text(DOC_NOTE, encoding="utf-8")
+    _recover_live(root, "analysis/usb/asfile", write=False)
+    _recover_live(root, "analysis/usb/asdir", dir_inode=8)
+    assert ci.copy_source(root, "analysis/usb/asdir/notes-2031.txt") is None
+    for out in ("analysis/usb/failed", "analysis/usb/missing", "analysis/usb/nod", "analysis/usb/asfile",
+                "analysis/usb/asdir"):
+        assert ci.copy_source(root, out) is None, out
+    assert ci.reusable_copy(root, docs[DOCS], None) is None
+
+
+def test_a_recover_that_writes_deleted_files_registers_nothing_and_still_reads_the_directory(usb_docs):
+    """Without -a a recover writes deleted files, at the path a live file
+    of the same name holds in the index: neither the folder nor a file in
+    it is a copy of a live entry, and no later read of the directory is
+    served from it."""
+    from core import evidence_identity as ei
+    from core.coverage_ledger import build_coverage_ledger
+    root, _ids, docs = usb_docs
+    con = ci._connect(root)
+    ci._insert_entries(con, "CORP-USB01", USB, [
+        {"path": f"{DOCS}/notes-2031.txt", "name": "notes-2031.txt", "inode": "9", "volume": 0, "size": 4,
+         "deleted": 1}], "image")
+    con.commit()
+    con.close()
+    build_coverage_ledger(root)
+    for n, flags in enumerate(("-e -o 0 -d 7", "-o 0 -d 7", "-a -e -o 0 -d 7", "-ae -d 7", "-v -i raw -d 7")):
+        out = f"analysis/usb/gone{n}"
+        (root / out).mkdir(parents=True)
+        (root / out / "notes-2031.txt").write_text("gone", encoding="utf-8")       # the deleted file's bytes
+        cid = _recover_live(root, out, cmd=f"tsk_recover {flags} {USB} {out}", write=False)
+        assert ci.copy_source(root, out) is None, flags
+        assert ci.copy_source(root, f"{out}/notes-2031.txt") is None, flags
+        assert ("entry", docs[DOCS]) in ei.call_reads(root, elog.log.index().by_call_id[cid])["content"], flags
+    assert ci.reusable_copy(root, docs[DOCS], None) is None
+    _recover_live(root, "analysis/usb/live", cmd=f"tsk_recover -va -i raw -o 0 -d 7 {USB} analysis/usb/live")
+    assert ci.copy_source(root, "analysis/usb/live/notes-2031.txt")["entry_id"] == docs[f"{DOCS}/notes-2031.txt"]
+    assert ci.copy_source(root, "analysis/usb/live") is None
+    assert ci.reusable_copy(root, docs[DOCS], None) is None
+
+
+def test_a_free_text_argument_that_cannot_be_a_path_names_nothing_and_never_raises(case):
+    """A string argument with a separator is a path token whatever its
+    parameter's name; one with a segment past the file-name limit (a parts
+    object or an evidence quote passed as text) or an absolute path past the
+    path limit is no case path on disk: the probe says so instead of raising
+    (pathlib re-raises ENAMETOOLONG), and the real path beside it still reads."""
+    from core.evidence_identity import Resolver, call_reads
+    root, _ids = case
+    parts = json.dumps({"p1": {"claim_ids": ["C0020"]}, "p2": {"limitation": "x" * 600 + " see C:/Users/jane.doe"}})
+    deep = "/" + "/".join(["d" * 200] * 25)
+    r = Resolver(root)
+    try:
+        for token in (parts, deep):
+            n = r.name(token)
+            assert not n.folder and not any(k == "entry" for k, _i in n.ids)
+    finally:
+        r.close()
+    entry = {"type": "tool_call", "call_id": 7, "cmd": "<py>:strings_read_text", "success": True,
+             "args": json.dumps({"file": f"{IMG}::Users/jane.doe/Root - Mailbox/Inbox.txt", "note": parts})}
+    reads = call_reads(root, entry)
+    assert any(x[0] == "entry" for x in reads["content"])
+
+
+def test_a_path_the_mount_hides_reads_through_its_image_entry(case, monkeypatch):
+    """A named data stream or a metadata file the filesystem driver hides is
+    no path on the mount; the index lists it as an entry of the mounted
+    volume, so the path becomes that entry's handle (one entry or nothing),
+    and the Toolbox notes the rewrite."""
+    root, _ids = case
+    con = ci._connect(root)
+    ci._insert_entries(con, "CORP-WS01", IMG, [{"path": "$Extend/$UsnJrnl:$J", "name": "$UsnJrnl:$J",
+                                                "inode": "90-128-3", "volume": 206848}], "image")
+    con.commit()
+    con.close()
+    fs = root / "mnt" / "CORP-WS01" / "fs"
+    fs.mkdir(parents=True)
+    (fs / "visible.txt").write_text("x", encoding="utf-8")
+    (root / ".atlas" / "mount_plan.json").write_text(json.dumps({"images": [
+        {"path": str(root / IMG), "media_role": "disk", "mount_result": {
+            "success": True, "mount_point": str(fs), "volume_offset_sectors": 206848}}]}), encoding="utf-8")
+    from core.evidence_identity import reset_cache
+    reset_cache()
+    handle, inner = ci.hidden_mount_handle(root, "mnt/CORP-WS01/fs/$Extend/$UsnJrnl:$J")
+    assert handle == f"{IMG}@206848::$Extend/$UsnJrnl:$J" and inner == "$Extend/$UsnJrnl:$J"
+    assert ci.hidden_mount_handle(root, "mnt/CORP-WS01/fs/visible.txt") == ("", "")     # on disk: as written
+    assert ci.hidden_mount_handle(root, "mnt/CORP-WS01/fs/$Extend/$J") == ("", "")      # no entry: as written
+    from agent import toolbox
+    monkeypatch.setattr("core.paths.active_case_dir", lambda: str(root))
+    monkeypatch.setattr(ci, "image_handles_on", lambda: True)
+    args, notes = toolbox._hidden_mount_paths({"j_path": "mnt/CORP-WS01/fs/$Extend/$UsnJrnl:$J", "output_dir": "x"})
+    assert args["j_path"] == handle and args["output_dir"] == "x"
+    assert notes and "the mount does not show $Extend/$UsnJrnl:$J" in notes[0]
+
+
+def test_a_rewritten_copy_names_the_case_file_it_is_now(usb):
+    """The copies table says a call once wrote the entry at the path; the
+    file decides whether it still is that copy. Rewritten (same size, other
+    bytes, or another size) it names the case file alone, and the folder
+    it sits in names its files, not the entry."""
+    from core import evidence_identity as ei
+    from core.coverage_ledger import build_coverage_ledger
+    root, ids = usb
+    build_coverage_ledger(root)
+    _icat_live(root, "analysis/usb/jane.doe.txt", NOTE)
+    rel = "analysis/usb/jane.doe.txt"
+    assert identify(root, rel) == {("entry", ids[0]), ("file", rel)}
+    assert identify(root, "analysis/usb") == {("entry", ids[0])}
+    (root / rel).write_text(NOTE.upper(), encoding="utf-8")          # same size, other bytes
+    ei.reset_cache()
+    assert identify(root, rel) == {("file", rel)}
+    assert identify(root, "analysis/usb") == {("file", rel)}        # a folder of files, no entry
+    (root / rel).write_text("x", encoding="utf-8")                   # another size
+    ei.reset_cache()
+    assert identify(root, rel) == {("file", rel)}
+
+
+def test_a_folder_names_its_standing_copies_and_a_rewritten_one_as_the_file_it_is(usb):
+    """One copy of two rewritten: the folder names the standing copy's
+    entry and the rewritten copy as a case file, nothing dropped; the
+    fully rewritten folder falls through to its files with the cut."""
+    from core import evidence_identity as ei
+    from core.coverage_ledger import build_coverage_ledger
+    root, ids = usb
+    build_coverage_ledger(root)
+    _icat_live(root, "analysis/usb/jane.doe.txt", NOTE)
+    _icat_live(root, "analysis/usb/other.txt", "abc", cmd=f"icat -o 2048 {USB} 4")
+    assert identify(root, "analysis/usb") == {("entry", ids[0]), ("entry", ids[2048])}
+    (root / "analysis/usb/other.txt").write_text("abd", encoding="utf-8")
+    ei.reset_cache()
+    assert identify(root, "analysis/usb") == {("entry", ids[0]), ("file", "analysis/usb/other.txt")}
+    (root / "analysis/usb/jane.doe.txt").write_text(NOTE.upper(), encoding="utf-8")
+    ei.reset_cache()
+    assert ei.Resolver(root).name("analysis/usb").cut is None
+    assert identify(root, "analysis/usb") == {("file", "analysis/usb/jane.doe.txt"), ("file", "analysis/usb/other.txt")}
+    assert ei.Resolver(root).name("analysis/usb").cut is None and ei.Resolver(root).name("analysis/usb").folder
+
+
+def test_a_copy_rewrite_the_output_hook_sees_resolves_the_memoised_names_and_targets_again(usb):
+    """The copies table does not move on a rewrite, so the memos keyed on
+    it (the names, the work-order targets) are told by the output hook
+    when a changed path is a registered copy; a change to an unrelated
+    output file leaves them standing. The reads of a call made before the
+    rewrite stand through it (the call read the copy), so the hook costs
+    the next recount no resolution of the trace again."""
+    from core import evidence_identity as ei
+    from core import provenance as P
+    from core import work_order as W
+    from core.coverage_ledger import build_coverage_ledger
+    root, ids = usb
+    build_coverage_ledger(root)
+    rel = "analysis/usb/jane.doe.txt"
+    _icat_live(root, rel, NOTE)
+    read = _traced("<py>:strings_read_text", "strings_read_text", {"path": rel})
+    entry = elog.log.index().by_call_id[read]
+    item = {"target": {"path": rel}}
+    ei.reset_cache()
+    assert ("entry", ids[0]) in ei.call_reads(root, entry)["content"]
+    assert ("entry", ids[0]) in W._target(item, str(root))["ids"]
+    # Rewritten with no hook seeing it, then an unrelated output changes:
+    # the memos answer as before.
+    (root / rel).write_text(NOTE.upper(), encoding="utf-8")
+    before = P.output_snapshot(root)
+    (root / "analysis/usb/notes.txt").write_text("the analyst's words", encoding="utf-8")
+    writer = _traced("<py>:misc_write_text", "misc_write_text", {"path": "analysis/usb/notes.txt"})
+    P.record_outputs(root, elog.log.index().by_call_id[writer], before, P.output_snapshot(root))
+    assert ("entry", ids[0]) in ei.call_reads(root, entry)["content"]
+    assert ("entry", ids[0]) in W._target(item, str(root))["ids"]
+    # The hook sees the copy's path change: the name and the target are
+    # resolved again, and the copy is the case file it is now. The read made
+    # before it keeps the entry; a read recorded after it reads the file.
+    before = P.output_snapshot(root)
+    (root / rel).write_text("x", encoding="utf-8")
+    writer = _traced("<py>:misc_write_text", "misc_write_text", {"path": rel})
+    P.record_outputs(root, elog.log.index().by_call_id[writer], before, P.output_snapshot(root))
+    assert ("entry", ids[0]) in ei.call_reads(root, entry)["content"]
+    later = _traced("<py>:strings_read_text", "strings_read_text", {"path": rel})
+    reads = ei.call_reads(root, elog.log.index().by_call_id[later])["content"]
+    assert ("entry", ids[0]) not in reads and ("file", rel) in reads
+    assert W._target(item, str(root))["ids"] == {("file", rel)}
+
+
+# A recorded call read what its path held when it began: the record's time
+# (its end, to the second) against the time the disk last moved there.
+T0 = 1930000000.0          # a moment in 2031
+
+
+def _read_at(path, ended, **extra):
+    """A content read of ``path`` whose record says it ended at ``ended``."""
+    from datetime import datetime, timezone
+    cid = _traced("<py>:strings_read_text", "strings_read_text", {"path": path})
+    entry = elog.log.index().by_call_id[cid]
+    entry.update(ts=datetime.fromtimestamp(ended, timezone.utc).isoformat(timespec="seconds"), **extra)
+    return entry
+
+
+def _reads(root, entry):
+    from core import evidence_identity as ei
+    ei.reset_cache()                    # another process, or a recount with no memo
+    return ei.call_reads(root, entry)
+
+
+def test_a_read_made_before_its_copy_was_written_again_keeps_the_entry(usb):
+    """Written again in place after a read, the copy is another file for a
+    call that began after the write and for the name itself; the earlier
+    call read the entry. A write the record's time cannot place after the
+    call's start (the same second, a record without a time) is not taken
+    as later; one inside the call's own duration is."""
+    import os
+    from core.coverage_ledger import build_coverage_ledger
+    root, ids = usb
+    build_coverage_ledger(root)
+    rel = "analysis/usb/jane.doe.txt"
+    _icat_live(root, rel, NOTE)
+    before = _read_at(rel, T0)
+    (root / rel).write_text(NOTE.upper(), encoding="utf-8")          # same size, other bytes
+    os.utime(root / rel, (T0 + 60, T0 + 60))
+    after = _read_at(rel, T0 + 120)
+    assert {("entry", ids[0]), ("file", rel)} <= _reads(root, before)["content"]
+    got = _reads(root, after)["content"]
+    assert ("entry", ids[0]) not in got and ("file", rel) in got
+    assert identify(root, rel) == {("file", rel)}
+    assert ("entry", ids[0]) not in _reads(root, dict(before, ts=""))["content"]
+    os.utime(root / rel, (T0 + 0.5, T0 + 0.5))                       # within the second of the record
+    assert ("entry", ids[0]) not in _reads(root, before)["content"]
+    os.utime(root / rel, (T0 + 5, T0 + 5))                           # inside a call that ran from T0 - 10 to T0 + 20
+    long = _read_at(rel, T0 + 20, elapsed_seconds=30.0)
+    assert ("entry", ids[0]) in _reads(root, long)["content"]
+
+
+def test_a_read_made_before_its_copy_was_removed_keeps_the_entry(usb):
+    """A removed copy (deleted, moved to another folder) is absent, not
+    another file: nothing at its path contradicts the row. A call that
+    began before the removal (the folder's own time) read the entry, one
+    after it did not; with the folder gone as well no disk fact says when,
+    and the row stands, as for a case read without its copies."""
+    import os
+    import shutil
+    from core.coverage_ledger import build_coverage_ledger
+    root, ids = usb
+    build_coverage_ledger(root)
+    rel, other = "analysis/usb/jane.doe.txt", "analysis/usb/other.txt"
+    _icat_live(root, rel, NOTE)
+    _icat_live(root, other, "abc", cmd=f"icat -o 2048 {USB} 4")
+    read, read_other = _read_at(rel, T0), _read_at(other, T0)
+    os.remove(root / rel)
+    (root / "analysis/kept").mkdir()
+    shutil.move(str(root / other), str(root / "analysis/kept/other.txt"))
+    os.utime(root / "analysis/usb", (T0 + 60, T0 + 60))
+    assert ("entry", ids[0]) in _reads(root, read)["content"]
+    assert ("entry", ids[2048]) in _reads(root, read_other)["content"]
+    assert ("entry", ids[0]) not in _reads(root, _read_at(rel, T0 + 120))["content"]
+    assert identify(root, rel) == {("file", rel)}
+    assert identify(root, "analysis/kept/other.txt") == {("file", "analysis/kept/other.txt")}
+    shutil.rmtree(root / "analysis/usb")
+    assert ("entry", ids[0]) in _reads(root, read)["content"]
+    assert identify(root, rel) == {("entry", ids[0]), ("file", rel)}
+
+
+def test_a_folder_read_keeps_the_copies_it_held_when_the_call_began(usb):
+    """A folder names its copies as the disk holds them now: one removed is
+    no file of it, one written again is a case file. A call pointed at the
+    folder reached each copy that was still one when the call began."""
+    import os
+    from core.coverage_ledger import build_coverage_ledger
+    root, ids = usb
+    build_coverage_ledger(root)
+    rel, other = "analysis/usb/jane.doe.txt", "analysis/usb/other.txt"
+    _icat_live(root, rel, NOTE)
+    _icat_live(root, other, "abc", cmd=f"icat -o 2048 {USB} 4")
+    first = _read_at("analysis/usb", T0)
+    os.remove(root / other)
+    os.utime(root / "analysis/usb", (T0 + 60, T0 + 60))
+    assert _reads(root, first)["folder"] >= {("entry", ids[0]), ("entry", ids[2048])}
+    assert identify(root, "analysis/usb") == {("entry", ids[0])}
+    between = _read_at("analysis/usb", T0 + 70)
+    (root / rel).write_text(NOTE.upper(), encoding="utf-8")
+    os.utime(root / rel, (T0 + 90, T0 + 90))
+    last = _read_at("analysis/usb", T0 + 120)
+    both = {("entry", ids[0]), ("entry", ids[2048])}
+    assert _reads(root, first)["folder"] & both == both
+    assert _reads(root, between)["folder"] & both == {("entry", ids[0])}
+    assert _reads(root, last)["folder"] == {("file", rel)}
+
+
+# ── a quoted word of a recorded command line (core.executor.command_line) ──
+
+@pytest.mark.parametrize("present", [True, False])
+def test_a_quoted_spaced_path_in_the_command_line_is_read_whole(case, present):
+    """The line writes the path's boundaries, so the path is one token
+    whether or not it is on this disk at the read: no fragment cut at the
+    space, no token of its tail."""
+    from core import provenance
+    from core.executor import command_line
+    root, _ = case
+    f = root / "mnt/CORP-WS01/C/Users/jane.doe/Root - Mailbox/sub/box.pst"
+    if present:
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"!BDN")
+    toks = provenance.path_tokens({"cmd": command_line(["pffexport", "-m", "all", str(f)])}, root)
+    assert [t for t in toks if "box.pst" in t or t.endswith("/Root")] == [str(f)]
+    rel = provenance.path_tokens({"cmd": command_line(["strings", str(f.relative_to(root))])}, root)
+    assert [t for t in rel if "box.pst" in t or t.endswith("/Root")] == [str(f.relative_to(root))]
+
+
+def test_a_quoted_spaced_word_outside_the_case_tree_is_no_path(case):
+    from core import provenance
+    from core.executor import command_line
+    root, _ = case
+    f = root / "analysis/extracted/CORP-WS01/Logs/Windows PowerShell.evtx"
+    f.write_bytes(b"ElfFile\0")
+    toks = provenance.path_tokens({"cmd": command_line(["grep", "-e", "jane doe", str(f)])}, root)
+    assert str(f) in toks and "jane doe" not in toks
+    assert not any(t.endswith("/Logs/Windows") for t in toks)
+
+
+def _code_lines(root):
+    x = root / "analysis/extracted/CORP-WS01/Logs/x.csv"
+    rel = str(x.relative_to(root))
+    run = root / "analysis/extracted/CORP-WS01/run.sh"
+    return x, rel, {
+        "sh_two_paths": ["sh", "-c", f"{run} {x}"],
+        "command_string": ["watch", "-n", "5", f"{run} {x}"],
+        "sh_relative": ["bash", "-lc", f"{run.relative_to(root)} {rel}"],
+        "sh_one_path_and_flag": ["sh", "-c", f"{x} --all"],
+        "python_slice": ["python3", "-c", f"print([l for l in open('{x}')][::-1])"],
+        "perl_package": ["perl", "-e", f"use File::Spec; open(F, '{x}'); print <F>"],
+        "grep_member": ["grep", "-c", "System.IO::File Read", str(x)],
+        "grep_ipv6": ["grep", "-F", "fe80::1 dev", str(x)],
+    }
+
+
+@pytest.mark.parametrize("arm", ["sh_two_paths", "command_string", "sh_relative", "sh_one_path_and_flag", "python_slice",
+                                 "perl_package", "grep_member", "grep_ipv6"])
+def test_code_a_pattern_or_a_command_string_is_no_path_and_the_path_inside_it_is_read(case, arm):
+    """An interpreter's inline code, a word naming the case root twice and a
+    pattern holding ``::`` stay text: the tokenizer credits the file in them,
+    and no token holds the word whole."""
+    from core import provenance
+    from core.executor import command_line
+    root, _ = case
+    x, rel, lines = _code_lines(root)
+    x.write_text("a\n", encoding="utf-8")
+    toks = provenance.path_tokens({"cmd": command_line(lines[arm])}, root)
+    assert str(x) in toks or rel in toks
+    assert not any(" " in t for t in toks)
+
+
+def test_a_scripts_own_option_value_is_an_argument_not_inline_code(case):
+    """Inline code is the word after the interpreter's own -c/-e flag, only
+    options between the two. Behind the script operand the same flag is the
+    script's, and its spaced value is one path whether or not it exists."""
+    from core import provenance
+    from core.executor import command_line
+    root, _ = case
+    absent = root / "analysis/extracted/CORP-WS01/Old exports/x.csv"
+    for flag in ("-e", "-file"):
+        toks = provenance.path_tokens({"cmd": command_line(["python3", "tool.py", flag, str(absent)])}, root)
+        assert str(absent) in toks
+    assert provenance.inline_code_at(["timeout", "600", "bash", "-l", "-c", "x y"], 5)
+    assert provenance.inline_code_at(["perl", "-ne", "x y"], 2)
+    assert not provenance.inline_code_at(["python3", "tool.py", "-file", "x y"], 3)
+    assert not provenance.inline_code_at(["grep", "-c", "x y"], 2)
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_a_quoted_path_holding_a_quote_is_read_whole(case, present):
+    """A word the tokenizer cuts at a quote, not a space: the whole file, no
+    folder cut at the quote. An older bare line reads it whole only while it
+    exists (its words were never quoted)."""
+    from core import provenance
+    from core.executor import command_line
+    root, _ = case
+    f = root / "mnt/CORP-WS01/C/Users/jane.o'doe/NTUSER.DAT"
+    if present:
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"regf")
+    argv = ["regripper", "-r", str(f), "-p", "userassist"]
+    toks = provenance.path_tokens({"cmd": command_line(argv)}, root)
+    assert str(f) in toks and not any(t.endswith("/jane.o") for t in toks)
+    older = provenance.path_tokens({"cmd": " ".join(argv)}, root)
+    assert (str(f) in older) is present
+
+
+def test_an_older_bare_line_with_a_shell_character_after_a_path_reads_the_path(case):
+    """Only a word the line writes quoted is taken whole without existing:
+    an older line's ``<path>|head`` is the path the tokenizer reads."""
+    from core import provenance
+    root, _ = case
+    x = root / "analysis/extracted/CORP-WS01/Logs/x.csv"
+    x.write_text("a\n", encoding="utf-8")
+    assert str(x) in provenance.path_tokens({"cmd": f"sh -c cat {x}|head"}, root)
+
+
+@pytest.mark.parametrize("name", ["disk(1).E01", "CORP WS01.E01", "jane.o'doe.E01", "Übersicht.E01", "disk.E01"])
+def test_a_quoted_image_operand_is_read_bare(name):
+    """Before and after Resolver.name strips the quotes off the line's ends."""
+    from core.evidence_identity import _tsk_object
+    from core.executor import command_line
+    img = f"/cases/CASE-A/evidence/{name}"
+    for line in (command_line(["icat", "-o", "2048", img, "1234-128-1"]),
+                 command_line(["sudo", "icat", "-f", "ntfs", img, "5"])):
+        for text in (line, line.strip().strip("\"'")):
+            assert _tsk_object(text)[1] == img
+
+
+def test_a_tsk_recover_with_a_quoted_output_folder_keeps_its_object():
+    from core.evidence_identity import _recovers_allocated_only, _tsk_object
+    from core.executor import command_line
+    img = "/cases/CASE-A/evidence/disk(1).E01"
+    line = command_line(["tsk_recover", "-a", "-o", "2048", "-d", "77", img, "/cases/CASE-A/exports/Recovered Files"])
+    for text in (line, line.strip().strip("\"'")):
+        assert _tsk_object(text) == (2048, img, "77") and _recovers_allocated_only(text)
+
+
+def test_an_unquoted_older_sleuth_kit_line_reads_as_written():
+    from core.evidence_identity import _tsk_object
+    assert _tsk_object("icat -o 2048 /cases/CASE-A/evidence/jane.o'doe.E01 1234") == (
+        2048, "/cases/CASE-A/evidence/jane.o'doe.E01", "1234")
+    assert _tsk_object("icat -o 2048 /cases/CASE-A/evidence/disk(1).E01 1234")[1] == "/cases/CASE-A/evidence/disk(1).E01"
+    assert _tsk_object("tsk_recover -e -d 9 C:\\cases\\disk.E01 /cases/CASE-A/exports/r") == (
+        0, "C:\\cases\\disk.E01", "9")

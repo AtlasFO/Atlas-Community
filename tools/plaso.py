@@ -1,12 +1,12 @@
 """Plaso (log2timeline) — super-timeline generation and filtering."""
 import os
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core import run, output_safe, DEFAULT_TIMEOUT, VOL_TIMEOUT, PLASO_TIMEOUT, scale_timeout
 from core.paths import assert_output_safe
 from tools._autodispatch import maybe_defer
 
-mcp = FastMCP("plaso")
+mcp = ToolServer("plaso")
 
 
 # Command builders — shared by the sync tools below and the background job
@@ -26,6 +26,23 @@ def _source(evidence_path: str) -> str:
         return view or evidence_path
     except Exception:  # noqa: BLE001 - plaso gets the path as given
         return evidence_path
+
+
+def _repair_pending(evidence_path: str) -> Optional[dict]:
+    """The refusal of a plaso run on a disk container whose boot-sector
+    repair is on record while running background jobs still read the view
+    without it (core.raw_views.pending_refusal, at any volume: log2timeline
+    reads the whole image), None otherwise. Asked once the view is resolved
+    (the first check of a view records its repair there). Nothing is run
+    and no job is started: the timeline would lack that volume without a
+    word, and a job on this view would hold the repaired one back further."""
+    try:
+        from core.paths import active_case_dir
+        from core.raw_views import pending_refusal
+        _source(evidence_path)
+        return pending_refusal(active_case_dir(), evidence_path)
+    except Exception:  # noqa: BLE001 - plaso then runs on what _source gives
+        return None
 
 
 def _timeline_cmd(evidence_path: str, storage_file: str,
@@ -66,6 +83,9 @@ def plaso_create_timeline(
     auto-dispatched as a background job (returns a job_id immediately —
     poll job.job_status, collect with job.job_collect).
     """
+    pending = _repair_pending(evidence_path)
+    if pending:
+        return pending
     deferred = maybe_defer("plaso_timeline", evidence_path, {
         "evidence_path": evidence_path, "storage_file": storage_file,
         "parsers": parsers, "timezone": timezone})
@@ -92,6 +112,9 @@ def plaso_create_targeted(
         WindowsRegistryCurrentControlSet, WindowsMFT, WindowsRecycleBin,
         WindowsScheduledTasks, WindowsUserShellFolders
     """
+    pending = _repair_pending(evidence_path)
+    if pending:
+        return pending
     deferred = maybe_defer("plaso_targeted", evidence_path, {
         "evidence_path": evidence_path, "storage_file": storage_file,
         "artifact_filters": artifact_filters, "timezone": timezone})

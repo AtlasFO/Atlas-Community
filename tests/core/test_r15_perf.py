@@ -91,6 +91,67 @@ def test_the_no_reader_pass_runs_once_per_key_and_the_key_follows_its_inputs(cas
     assert ED.code_no_reader_key(case, led) == before
 
 
+def test_the_key_follows_the_reader_registry_and_an_unreadable_registry_judges_nothing(case, monkeypatch):
+    """The registry is an input of the verdict: a reader registered by an
+    upgrade (a resume runs under it) changes the key, so the open classes
+    are judged again. Without a readable registry there is no verdict:
+    nothing is left, no key is stamped."""
+    import tools.tool_capabilities as TC
+    led = _case(case, monkeypatch)
+    monkeypatch.setattr(TC, "reader_registry_digest", lambda tools=None: "a")
+    key_a = ED.code_no_reader_key(case, led)
+    monkeypatch.setattr(TC, "reader_registry_digest", lambda tools=None: "b")
+    key_b = ED.code_no_reader_key(case, led)
+    assert key_a and key_b and key_a != key_b
+    monkeypatch.setattr(TC, "reader_registry_digest", lambda tools=None: "")
+    assert ED.code_no_reader_key(case, led) == ""
+    calls: list = []
+    monkeypatch.setattr(L, "check_leave", lambda *a, **k: (calls.append(1), {"ok": True, "note": ""})[1])
+    assert ED._code_no_reader(case, led) == [] and calls == []
+    assert "code_no_reader_key" not in led["meta"]
+    assert all("no_reader_key" not in c for c in led["classes"].values())
+    # The registry readable again: every open class is judged.
+    monkeypatch.setattr(TC, "reader_registry_digest", lambda tools=None: "b")
+    ED._code_no_reader(case, led)
+    assert len(calls) == sum(1 for c in led["classes"].values() if c.get("no_reader_key") == key_b) > 0
+
+
+def test_the_registry_digest_follows_the_tables_and_the_atlas_version(monkeypatch):
+    """The digest names every input of a reader verdict: the registry's
+    tables, and the Atlas version for the code that resolves a name against
+    them. The same registry gives the same digest, no registry none."""
+    import tools.tool_capabilities as TC
+    tools = TC.registered_tool_schemas()
+    assert tools
+    digest = TC.reader_registry_digest(list(tools))
+    assert digest and TC.reader_registry_digest(list(tools)) == digest
+    assert TC.reader_registry_digest(tools[: len(tools) // 2]) != digest
+    assert TC.reader_registry_digest([]) == ""
+    monkeypatch.setattr("core.plugins.ATLAS_VERSION", "0.0.0")
+    assert TC.reader_registry_digest(list(tools)) not in ("", digest)
+
+
+def test_without_a_readable_registry_code_leaves_no_class_unreadable_and_keeps_its_cursor(case, monkeypatch):
+    """The unreadable verdict reads the registry as the no_reader verdict
+    does: while it cannot be read, two failed reads of an image leave none
+    of its classes unreadable under the tables in hand, and the failed
+    calls stay to be judged by the next readable pass."""
+    import tools.tool_capabilities as TC
+    led = _case(case, monkeypatch)
+    path = _item(led, "corp-ws03.raw")
+    for _ in range(2):
+        elog.log.record_tool_call(f"<py>:x_reader {path}", False, False, 0, 1, stderr="failed")
+    kinds: list = []
+    monkeypatch.setattr(L, "check_leave", lambda *a, **k: (kinds.append(a[3]), {"ok": True, "note": ""})[1])
+    monkeypatch.setattr(TC, "reader_registry_digest", lambda tools=None: "")
+    assert ED._code_unreadable(case, led) == [] and kinds == []
+    assert not (led.get("meta") or {}).get("code_leave_cursor")
+    monkeypatch.setattr(TC, "reader_registry_digest", lambda tools=None: "a")
+    left = ED._code_unreadable(case, led)
+    assert left and set(kinds) == {"unreadable"} and led["meta"]["code_leave_cursor"]
+    assert all(led["classes"][cid]["reason_kind"] == "unreadable" for cid in left)
+
+
 def test_the_key_never_skips_the_pass_when_it_cannot_be_computed(case, monkeypatch):
     led = _case(case, monkeypatch)
     monkeypatch.setattr("core.contents_index.listing_generation", lambda c: (_ for _ in ()).throw(RuntimeError("x")))
@@ -117,7 +178,7 @@ def test_the_attacker_set_is_read_once_per_change_of_the_beliefs(case, monkeypat
 
 # ── the sweep: one scan per image and per host ──────────────────────────
 
-def test_the_sweep_counts_a_hosts_exports_once_for_all_its_classes_and_hits_the_same(case, monkeypatch):
+def test_the_sweep_counts_each_export_once_for_all_its_classes_and_hits_the_same(case, monkeypatch):
     led = _case(case, monkeypatch)
     _sources(case, "CORP-WS01", "corp-ws01.raw", ["exports/corp-ws01-security.csv", "exports/corp-ws01-system.csv"])
     (case / "exports" / "corp-ws01-security.csv").write_text(
@@ -126,17 +187,19 @@ def test_the_sweep_counts_a_hosts_exports_once_for_all_its_classes_and_hits_the_
     own = [c for c in led["classes"].values() if c["item"] == ws01["id"]]
     assert len(own) >= 2
     vals = ["svc_kit.exe", "203.0.113.9"]
+    security, system = "exports/corp-ws01-security.csv", "exports/corp-ws01-system.csv"
     import tools.tabular as TB
     real = TB.count_values
     counted: list = []
 
     def counting(case_dir, values, sources, kinds=None):
-        counted.append(tuple(sources))
+        counted.append((tuple(sources), tuple(values)))
         return real(case_dir, values, sources, kinds)
     monkeypatch.setattr(TB, "count_values", counting)
     L._SWEEP_MEMO.clear()
     hits = {c["label"]: L.sweep(case, "class", c, ws01, vals) for c in own}
-    assert len(counted) == 1, counted                          # one count for the host's exports
+    # Each export counted once, on its own, with every value, for all the classes.
+    assert sorted(counted) == [((security,), tuple(vals)), ((system,), tuple(vals))], counted
     # The same hits as the unshared computation (each class its own exports).
     L._SWEEP_MEMO.clear()
     monkeypatch.setattr(TB, "count_values", real)
@@ -145,17 +208,27 @@ def test_the_sweep_counts_a_hosts_exports_once_for_all_its_classes_and_hits_the_
         assert L.sweep(case, "class", c, ws01, vals) == hits[c["label"]], c["label"]
     sec = next(c for c in own if c["label"].startswith("authentication"))
     assert any("svc_kit.exe in exports/corp-ws01-security.csv" == h for h in hits[sec["label"]])
-    # A changed export is read again; an untouched set is not.
+    # A changed export alone is counted again; the untouched one is not.
     monkeypatch.setattr(TB, "count_values", counting)
+    L._SWEEP_MEMO.clear()
     counted.clear()
     L.sweep(case, "class", sec, ws01, vals)
     L.sweep(case, "class", sec, ws01, vals)
-    assert len(counted) == 1
+    assert len(counted) == 2
     p = case / "exports" / "corp-ws01-system.csv"
     p.write_text(p.read_text(encoding="utf-8") + "2031-03-12 09:00:00,C:\\x.exe\n", encoding="utf-8")
     os.utime(p, (time.time() + 5, time.time() + 5))
     L.sweep(case, "class", sec, ws01, vals)
-    assert len(counted) == 2
+    assert len(counted) == 3 and counted[-1] == ((system,), tuple(vals))
+    # A value added to the set is the only one counted, in every export.
+    counted.clear()
+    L.sweep(case, "class", sec, ws01, [*vals, "svc_kit.dll"])
+    assert sorted(counted) == [((security,), ("svc_kit.dll",)), ((system,), ("svc_kit.dll",))], counted
+    # An export registered mid-run is counted alone.
+    counted.clear()
+    _sources(case, "CORP-WS01", "corp-ws01.raw", ["exports/corp-ws01-application.csv"])
+    L.sweep(case, "class", sec, ws01, vals)
+    assert counted == [(("exports/corp-ws01-application.csv",), tuple(vals))], counted
 
 
 def test_the_sweep_scans_an_images_entries_once_per_value_set_for_all_its_classes(case, monkeypatch):

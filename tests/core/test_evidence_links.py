@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from core.evidence_links import (
+    _norm_path,
     parse_evidence_links,
     path_link_boost,
     resolve_host_label,
@@ -45,6 +48,23 @@ def test_parse_table_and_alias():
     kinds = {e["label"]: e["kind"] for e in data["entries"]}
     assert kinds["FILESRV02"] == "disk"
     assert kinds["FILESRV01"] == "alias"
+
+
+@pytest.mark.parametrize("name", [
+    "CORP-WS01.img", "CORP-WS01.bin", "CORP-WS01.vhdx", "CORP-WS01.dmp",
+    "CORP-WS01.E01", "CORP-WS01.IMG", "CORP-WS01.pst",
+])
+def test_a_bare_name_with_an_evidence_suffix_lives_under_evidence(name):
+    assert _norm_path(name) == f"evidence/{name}"
+
+
+def test_a_bare_name_with_another_suffix_stays_an_alias_target():
+    assert _norm_path("ws01.example.com") == "ws01.example.com"
+    md = ("## Evidence Links\n\n| Label | Kind | Path | Notes |\n|---|---|---|---|\n"
+          "| ws01 | alias | ws01.example.com | |\n| CORP-WS01 | disk | CORP-WS01.img | |\n")
+    data = parse_evidence_links(md)
+    assert data["aliases"]["ws01"] == "ws01.example.com"
+    assert "evidence/CORP-WS01.img" in data["paths"]
 
 
 def test_parse_bullets_and_arrow():

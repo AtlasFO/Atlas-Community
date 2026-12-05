@@ -132,6 +132,11 @@ def classify_tool_result(tool_name: str, result: str) -> dict[str, Any] | None:
     text = result or ""
     if text.startswith("TOOL INFO"):
         return None
+    # A handle the image does not hold: the lookup answered "not there", as
+    # the gate path_not_found below (core.contents_index.ABSENT_CLAUSE).
+    from core.contents_index import is_absence_refusal
+    if is_absence_refusal(text):
+        return None
 
     if text.startswith(("TOOL ERROR", "ERROR")):
         return {
@@ -147,6 +152,12 @@ def classify_tool_result(tool_name: str, result: str) -> dict[str, Any] | None:
 
     gate = str(data.get("gate") or "")
     if gate in _WORKFLOW_GATES:
+        return None
+    # A read refused until the background jobs it names have ended is no
+    # failure to diagnose, and nothing to change in the call: its refusal
+    # says to send it again then and allows other evidence first.
+    from core.call_memo import WAITS_FOR_JOBS
+    if gate and data.get(WAITS_FOR_JOBS):
         return None
     # Context-budget / artifact-first / discovery-first are protocol, not
     # investigate debt (do not invent path retries).
@@ -338,15 +349,13 @@ def merge_investigate_debt(
     return out
 
 
-def input_paths(args: dict | None) -> list[str]:
-    """The input files a call names (core.paths.INPUT_PATH_PARAM_NAMES)."""
-    from core.paths import INPUT_PATH_PARAM_NAMES
-    out: list[str] = []
-    for k in INPUT_PATH_PARAM_NAMES:
-        v = (args or {}).get(k)
-        if isinstance(v, str) and v.strip():
-            out.append(v.strip())
-    return out
+def input_paths(tool_name: str, args: dict | None) -> list[str]:
+    """The evidence inputs a call names (core.paths.EVIDENCE_PATH_PARAM_NAMES;
+    none of a live tool). A container is no such input: every plugin of a
+    memory image reads its kind, so one plugin's clean read would settle
+    another's cut scan that never ran."""
+    from core.paths import EVIDENCE_PATH_PARAM_NAMES, path_args
+    return [v for _k, v in path_args(tool_name, args, EVIDENCE_PATH_PARAM_NAMES)]
 
 
 def _same_file(a: str, b: str) -> bool:
@@ -386,6 +395,14 @@ def settle_investigate_debt(
     core.input_kind.reads_kind): the native parser of the same log. A hash
     or a listing of the file reads nothing of its content and settles
     nothing.
+
+    The target rule (settle_read_inputs, every run, no flag) runs after the
+    batch's issues are merged: a failed call is settled once every input it
+    names has been named by a clean call of a content reader
+    (core.coverage_ledger.reads_content: a probe that is not a listing, a
+    stat, a hash or a lookup) after the failure, whichever the tool. The
+    tool rule above runs before the merge, so a tool that failed again
+    after its clean run in one batch keeps its debt.
     """
     done = {name for name in succeeded if name}
     left = [i for i in (issues or []) if i.get("tool") not in done]
@@ -401,6 +418,52 @@ def settle_investigate_debt(
         return any(reads_kind(tool, cut) is True and (_same_file(path, cut) or _holds(path, cut))
                    for cut in issue.get("inputs") or () for tool, paths in reads for path in paths)
     return [i for i in left if not settled(i)]
+
+
+# Cut scans keep the rule above (the input's kind must match the reader).
+_CUT_KINDS = ("incomplete_scan", "truncated_critical")
+
+
+def settle_read_inputs(
+    issues: list[dict[str, Any]] | None,
+    reads: Iterable[tuple[str, list[str]]] = (),
+) -> list[dict[str, Any]]:
+    """Drop the issues of failed calls whose inputs have since been read.
+
+    The latch asks for a corrected call or the structured reader of the
+    same file; a clean call of any content reader
+    (core.coverage_ledger.reads_content) that names the input is either.
+    An issue names its inputs (``inputs``) and keeps those read so far
+    (``inputs_read``), across batches, until every one is; an issue with no
+    input and a cut scan are left as they are. ``reads``: tool name and
+    input paths of each clean call of this batch, in call order (an
+    identical call the call memo answers counts, as its result was clean);
+    an issue raised in this batch carries ``reads_from``, the number of
+    clean calls before it, so a read that came before the failure settles
+    nothing. Runs after the merge (merge_investigate_debt): a failure and a
+    clean read of its input in one batch leave no debt for the next turn.
+    The key is the path as the calls spell it (_same_file), with two
+    limits: a copy or a handle of the same file is not matched, and a
+    clean read of a folder that holds the input (_holds, which the cut-scan
+    rule uses with its kind check) does not settle it.
+    """
+    from core.coverage_ledger import reads_content
+    reads = [(tool, paths) for tool, paths in reads or ()]
+    out: list[dict[str, Any]] = []
+    for issue in issues or []:
+        since = reads[int(issue.pop("reads_from", 0) or 0):]
+        inputs = list(dict.fromkeys(issue.get("inputs") or []))
+        if not inputs or issue.get("kind") in _CUT_KINDS:
+            out.append(issue)
+            continue
+        read = [p for p in inputs if p in (issue.get("inputs_read") or ()) or any(
+            reads_content(tool) and any(_same_file(p, q) for q in paths) for tool, paths in since)]
+        if len(read) == len(inputs):
+            continue
+        if read:
+            issue["inputs_read"] = read
+        out.append(issue)
+    return out
 
 
 def finish_blocking_issues(

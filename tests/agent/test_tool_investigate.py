@@ -264,3 +264,57 @@ class TestHelperUnavailable:
         msg = format_investigate_message([classify_tool_result("reason_synthesize", self._TIMEOUT)])
         assert "narrower call does not help" in msg and "corrected/narrower" not in msg
         assert f"after {IDENTICAL_FAIL_LIMIT}" in msg
+
+
+class TestAbsenceAndTargetRule:
+    """A handle the image does not hold is the lookup's answer, not a failed
+    call; a failed call is settled once its inputs are read by any content
+    reader after it."""
+
+    def test_the_absence_refusal_is_no_debt_and_other_errors_stay(self):
+        from core.contents_index import absence_refusal
+        absent = "ERROR: " + absence_refusal("C/Windows/x.evtx", "evidence/disk/corp-ws01.raw") + ". Near: y.evtx"
+        assert classify_tool_result("ez_evtxecmd", absent) is None
+        quoted = ("ERROR: extracting corp-ws01.raw::C/x.evtx failed (call 7): 'C/x.evtx' "
+                  "is not in the contents of evidence/disk/corp-ws01.raw")
+        issue = classify_tool_result("ez_evtxecmd", quoted)
+        assert issue["kind"] == "tool_error" and issue["blocking_finish"] is True
+        assert classify_tool_result("ez_evtxecmd", "ERROR: x\n'a' is not in the contents of b ")["kind"] == "tool_error"
+
+    @staticmethod
+    def _failed(*inputs, reads_from=None):
+        issue = {"tool": "ez_evtxecmd", "kind": "tool_error", "summary": "ERROR: parse failed",
+                 "inputs": list(inputs)}
+        if reads_from is not None:
+            issue["reads_from"] = reads_from
+        return merge_investigate_debt([], [issue])
+
+    def test_a_content_reader_of_the_same_input_settles_and_a_listing_does_not(self, monkeypatch):
+        from agent.tool_investigate import settle_read_inputs
+        monkeypatch.setenv("ATLAS_INPROCESS_DEADLINE", "0")         # the rule needs no flag
+        x, y = "evidence/logs/Security.evtx", "evidence/logs/System.evtx"
+        assert settle_read_inputs(self._failed(x), [("evtx_parse", [x])]) == []
+        assert len(settle_read_inputs(self._failed(x), [("misc_list_files", [x]), ("hash_file", [x])])) == 1
+        assert len(settle_read_inputs(self._failed(x), [("evtx_parse", [y])])) == 1
+
+    def test_two_inputs_need_both_across_batches(self):
+        from agent.tool_investigate import settle_read_inputs
+        x, y = "evidence/logs/a.evtx", "evidence/logs/b.evtx"
+        debt = settle_read_inputs(self._failed(x, y), [("evtx_parse", [x])])
+        assert len(debt) == 1 and debt[0]["inputs_read"] == [x]
+        assert settle_read_inputs(debt, [("ez_evtxecmd", [y])]) == []
+
+    def test_a_read_before_the_failure_in_its_batch_settles_nothing(self):
+        from agent.tool_investigate import settle_read_inputs
+        x = "evidence/logs/a.evtx"
+        assert len(settle_read_inputs(self._failed(x, reads_from=1), [("evtx_parse", [x])])) == 1
+        assert settle_read_inputs(self._failed(x, reads_from=0), [("evtx_parse", [x])]) == []
+
+    def test_issues_without_inputs_and_cut_scans_are_left_alone(self):
+        from agent.tool_investigate import settle_read_inputs
+        x = "evidence/logs/a.evtx"
+        bare = merge_investigate_debt([], [{"tool": "t", "kind": "tool_error", "summary": "s"}])
+        assert settle_read_inputs(bare, [("evtx_parse", [x])]) == bare
+        for kind in ("incomplete_scan", "truncated_critical"):
+            cut = merge_investigate_debt([], [{"tool": "t", "kind": kind, "summary": "s", "inputs": [x]}])
+            assert settle_read_inputs(cut, [("evtx_parse", [x])]) == cut

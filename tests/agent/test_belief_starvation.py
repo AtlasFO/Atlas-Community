@@ -341,3 +341,107 @@ def test_a_listing_and_extractions_to_files_are_no_contact():
     ]
     assert substantive_contact_count(entries) == 0
     assert not starvation_latched(entries)
+
+
+# -- a re-read of rows a standing finding binds (record_finding's row_ids) ----
+
+import json  # noqa: E402
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture
+def system_csv(tmp_path, monkeypatch):
+    from tools._gates import citation_support as cs
+    monkeypatch.setattr(cs, "_ROW_CACHE", {})
+    p = tmp_path / "system.csv"
+    p.write_text("TimeCreated,Computer,EventId,Channel,UserName,Payload\n"
+                 "2031-03-04 10:00:01,CORP-WS01,7045,System,jane.doe,Service installed svc_a\n"
+                 "2031-03-04 10:05:00,CORP-WS01,7036,System,SYSTEM,Service entered running state\n"
+                 "2031-03-04 10:07:00,CORP-WS01,7045,System,jane.doe,Service installed svc_b\n")
+    return str(p)
+
+
+def _grep_read(path: str, call_id: int, pattern: str = "7045", view: bool = True) -> dict:
+    """A real table_grep read whose rows the view showed whole."""
+    from tools.tabular import table_grep
+    result = table_grep(path, pattern)
+    e = {"type": "tool_call", "call_id": call_id, "mcp_tool": "table_table_grep", "cmd": "<py>:table_table_grep",
+         "success": True, "stdout_excerpt": json.dumps(result), "evidence_ref": path,
+         "args": json.dumps({"path": path, "pattern": pattern}),
+         "view_rows_shown": len(result["hits"]), "view_rows_returned": len(result["hits"])}
+    if view:
+        e["view_row_ids"] = [r["_row"] for r in result["hits"]]
+    return e
+
+
+def _bound(call_id: int, read: dict, cites: tuple = ()) -> dict:
+    """A finding whose own call bound every row of ``read``."""
+    from tools._gates.citation_support import record_ids
+    f = _finding(call_id, cites)
+    f["row_ids"] = sorted(record_ids(read, range(len(json.loads(read["stdout_excerpt"])["hits"]))))
+    assert f["row_ids"]
+    return f
+
+
+def test_a_reread_of_rows_a_finding_binds_is_neither_named_nor_counted(system_csv):
+    first = _grep_read(system_csv, 1)
+    said = _turns(RecordPace(), [[first, _bound(2, first, cites=(1,)), _grep_read(system_csv, 3), _read(4)],
+                                 [_read(5)]])
+    assert said == [None, None]                      # reads 4 and 5 only: under the count
+    # One more row (7036): the re-read shows what no finding binds, named and counted.
+    said = _turns(RecordPace(), [[first, _bound(2, first, cites=(1,)), _grep_read(system_csv, 3, "70"), _read(4)],
+                                 [_read(5)]])
+    assert said[1] and "- call 3 " in said[1]
+
+
+def test_a_read_made_before_its_covering_finding_leaves_the_list(system_csv):
+    pace = RecordPace()
+    entries = [_grep_read(system_csv, 1), _read(2), _read(3), _read(4)]
+    _turns(pace, [entries[:2], entries[2:]])
+    assert pace.named == (1, 2, 3, 4)
+    # A finding citing another read of the same rows: read 1 showed nothing it does not hold.
+    entries.append(_bound(5, _grep_read(system_csv, 99), cites=(99,)))
+    text = pace.check(entries)
+    assert pace.named == (2, 3, 4) and "- call 1 " not in text and "- call 2 " in text
+    for _ in range(4):                                # read 1 leaves the conversation: its ids go too
+        pace.check(entries)
+    assert 1 not in pace._entry and 1 not in pace._ids
+
+
+def test_a_finding_from_before_this_conversation_binds_too(system_csv):
+    first = _grep_read(system_csv, 1)
+    for earlier, placed in (([first, _bound(2, first, cites=(1,))], False), ([first], True)):
+        pace = RecordPace()
+        assert pace.check(earlier) is None            # the first check: only later calls count
+        entries = earlier + [_grep_read(system_csv, 3), _read(4)]
+        pace.check(entries)
+        assert bool(pace.check(entries + [_read(5)])) is placed
+
+
+def test_a_withdrawn_findings_rows_do_not_count(tmp_path, system_csv):
+    from core.claim_graph import empty_graph, save_graph
+    case = tmp_path / "case"
+    (case / ".atlas").mkdir(parents=True)
+    graph = empty_graph()
+    graph["nodes"]["C0001"] = {"id": "C0001", "kind": "claim", "status": "new", "confidence": "LIKELY",
+                               "host": "CORP-WS01", "statement": "jane.doe installed svc_a on CORP-WS01",
+                               "source_finding_call_id": 2}
+    save_graph(case, graph)
+    first = _grep_read(system_csv, 1)
+    entries = [first, _bound(2, first, cites=(1,)), _grep_read(system_csv, 3), _read(4)]
+    pace = RecordPace()
+    pace.check([])
+    assert pace.check(entries, case_dir=str(case)) is None
+    assert pace.check(entries + [_read(5)], case_dir=str(case)) is None
+    graph["nodes"]["C0001"]["status"] = "withdrawn"
+    save_graph(case, graph)
+    text = pace.check(entries + [_read(5)], case_dir=str(case))
+    assert text and "- call 3 " in text
+
+
+def test_a_read_without_a_row_selection_keeps_the_call_id_rule(system_csv):
+    first = _grep_read(system_csv, 1)
+    said = _turns(RecordPace(), [[first, _bound(2, first, cites=(1,)), _grep_read(system_csv, 3, view=False),
+                                  _read(4)], [_read(5)]])
+    assert said[1] and "- call 3 " in said[1]

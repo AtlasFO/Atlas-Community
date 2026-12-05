@@ -140,11 +140,121 @@ class TestActivityProjection:
         result = read_models.activity_projection(str(tmp_path))
         assert result["last_stop"] is None
 
+    def test_a_clean_end_whose_label_is_its_own_word_draws_no_stop(self, tmp_path):
+        # A finish_status outside the completion labels is not by itself an
+        # undecided end: only the undecided label is.
+        _write_run_status(tmp_path, stopped_reason="closed_out", pid=_DEAD_PID, finish_status="closed_out")
+        assert read_models.activity_projection(str(tmp_path))["last_stop"] is None
+
+    @pytest.mark.parametrize("reason", ["gate_deadlock", "llm_deadline", "llm_transport", "turn_cap",
+                                        "wall_clock", "model_refusal"])
+    def test_a_cut_off_keeps_its_word_and_states_no_class_count_it_has_not(self, tmp_path, reason):
+        # A cut-off's finish_status is its own reason. With no count in the
+        # record there is no class sentence; a reason entry that is no
+        # count (the bare flag of a check that gave no detail) is skipped.
+        _write_run_status(tmp_path, stopped_reason=reason, finish_status=reason, pid=_DEAD_PID,
+                          finish_reasons={"run_stopped": reason, "evidence_disposition": True},
+                          updated_at="2031-02-04T12:00:00Z")
+        assert read_models.activity_projection(str(tmp_path))["last_stop"] == {
+            "reason": reason, "finish_status": reason, "error": "", "updated_at": "2031-02-04T12:00:00Z"}
+        # The same cut-off over a disclosure that counts classes says them,
+        # under its own word.
+        _write_run_status(tmp_path, stopped_reason=reason, finish_status=reason, pid=_DEAD_PID,
+                          finish_reasons={"run_stopped": reason, "evidence_disposition": True},
+                          coverage_disclosure={"evidence_disposition": {
+                              "undecided_classes": 3, "undecided_by_host": {"CORP-WS01": 2, "": 1}}})
+        stop = read_models.activity_projection(str(tmp_path))["last_stop"]
+        assert stop["reason"] == reason
+        assert stop["error"].startswith(
+            "3 content class(es) with neither a read nor a reason: CORP-WS01 2, no host 1.")
+
+    # The step as the dialog has it (the start mode sits under the mode
+    # "Start over"), and the page's own Continue ruled out only as far as
+    # it is true: a rerun has work for an item no call has read, never for
+    # a class of an item a call has read.
+    _RESUME_TAIL = ("The Coverage tab lists them; a resume continues on them "
+                    "(Options, mode Start over with start mode resume, or atlas run --resume). "
+                    "Continue does not start the investigator for classes of an item a call "
+                    "has already read.")
+
+    @pytest.mark.parametrize("ending", ["finished", "report_stall"])
+    def test_the_undecided_stop_offers_the_list_and_a_resume_never_a_decision(self, tmp_path, ending):
+        # No surface records a person's decision on a class: the sentence
+        # names what exists, the Coverage tab's list and a resume. The
+        # undecided label makes the reason, whatever loop ending wrote it.
+        _write_run_status(tmp_path, stopped_reason=ending, finish_status="stopped_undecided", pid=_DEAD_PID,
+                          coverage_disclosure={"evidence_disposition": {
+                              "undecided_classes": 3, "undecided_by_host": {"CORP-WS01": 2, "": 1}}})
+        stop = read_models.activity_projection(str(tmp_path))["last_stop"]
+        assert stop["reason"] == "undecided_evidence"
+        assert stop["error"] == ("3 content class(es) with neither a read nor a reason: "
+                                 "CORP-WS01 2, no host 1. " + self._RESUME_TAIL)
+        assert "decide" not in stop["error"].lower()
+
+    def test_a_cut_off_over_undecided_classes_keeps_its_word_and_the_resume_tail(self, tmp_path):
+        # Per-host counts alone give the count; the cut-off's word stays
+        # the reason and the sentence still ends on the resume.
+        _write_run_status(tmp_path, stopped_reason="turn_cap", finish_status="turn_cap", pid=_DEAD_PID,
+                          finish_reasons={"run_stopped": "turn_cap", "evidence_disposition": {
+                              "undecided_by_host": {"CORP-WS01": 2}}})
+        stop = read_models.activity_projection(str(tmp_path))["last_stop"]
+        assert stop["reason"] == "turn_cap"
+        assert stop["error"] == ("2 content class(es) with neither a read nor a reason: CORP-WS01 2. "
+                                 + self._RESUME_TAIL)
+
+    def test_hosts_past_the_eighth_are_counted_never_dropped(self, tmp_path):
+        # Eight hosts are named; the sentence counts the others and their
+        # classes, so the named counts and the rest add up to the total.
+        by_host = {f"CORP-WS{n:02d}": 1 for n in range(1, 9)} | {"CORP-WS09": 3, "": 2}
+        _write_run_status(tmp_path, stopped_reason="finished", finish_status="stopped_undecided", pid=_DEAD_PID,
+                          coverage_disclosure={"evidence_disposition": {
+                              "undecided_classes": 13, "undecided_by_host": by_host}})
+        error = read_models.activity_projection(str(tmp_path))["last_stop"]["error"]
+        assert error == ("13 content class(es) with neither a read nor a reason: "
+                         + ", ".join(f"CORP-WS{n:02d} 1" for n in range(1, 9))
+                         + ", 5 more on 2 other host(s). " + self._RESUME_TAIL)
+        # Exactly eight: nothing is left over and nothing is said.
+        del by_host["CORP-WS09"], by_host[""]
+        _write_run_status(tmp_path, stopped_reason="finished", finish_status="stopped_undecided", pid=_DEAD_PID,
+                          coverage_disclosure={"evidence_disposition": {
+                              "undecided_classes": 8, "undecided_by_host": by_host}})
+        error = read_models.activity_projection(str(tmp_path))["last_stop"]["error"]
+        assert "more on" not in error and error.endswith("CORP-WS08 1. " + self._RESUME_TAIL)
+
+    def test_a_refused_loop_mode_reaches_the_panel_with_the_refusal(self, tmp_path):
+        _write_run_status(tmp_path, stopped_reason="loop_mode_refused", finish_status="loop_mode_refused",
+                          pid=None, error="ATLAS_LOOP=frontier needs the incident map's change feed")
+        stop = read_models.activity_projection(str(tmp_path))["last_stop"]
+        assert stop["reason"] == "loop_mode_refused"
+        assert stop["error"] == "ATLAS_LOOP=frontier needs the incident map's change feed"
+
     def test_last_stop_absent_while_still_running(self, tmp_path):
         _write_run_status(tmp_path, stopped_reason="running", pid=os.getpid())
         result = read_models.activity_projection(str(tmp_path))
         assert result["busy"] is True
         assert result["last_stop"] is None
+
+    def test_a_pid_held_by_another_process_is_a_run_that_died(self, tmp_path):
+        # The record names its process by pid and kernel start time: a
+        # "running" record whose pid a later process was given is a run
+        # that ended without recording an exit, not a run in progress.
+        import subprocess
+        from core.run_state import proc_state
+        other = subprocess.Popen(["sleep", "60"])
+        try:
+            start = proc_state(other.pid)[0]
+            _write_run_status(tmp_path, stopped_reason="running", pid=other.pid,
+                              pid_start=str(int(start) + 1), turns=4)
+            result = read_models.activity_projection(str(tmp_path))
+            assert result["busy"] is False
+            assert result["last_stop"]["reason"] == "died"
+            _write_run_status(tmp_path, stopped_reason="running", pid=other.pid,
+                              pid_start=start, turns=4)
+            result = read_models.activity_projection(str(tmp_path))
+            assert result["busy"] is True and result["last_stop"] is None
+        finally:
+            other.kill()
+            other.wait()
 
 
 class TestFindingStats:

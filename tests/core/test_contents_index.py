@@ -97,6 +97,15 @@ def _build(root, monkeypatch, listings, mmls=None, calls=None):
     return ci.build(root)
 
 
+def _looked(root, *names):
+    """The analyst's listing of each image of evidence/disk (tsk_fls over
+    its root), as the toolbox records the call in the live trace."""
+    for name in names:
+        rel = f"evidence/disk/{name}"
+        elog.log.record_tool_call("<py>:tsk_tsk_fls", True, False, 0, 0, evidence_ref=rel)
+        elog.log._entries[-1]["args"] = json.dumps({"image": rel, "offset_sectors": 2048})
+
+
 # ── 1, 2, 12, 13a-c: the builder ──────────────────────────────────────────
 
 def test_each_failure_is_recorded_per_image_and_the_others_are_built(case, monkeypatch):
@@ -235,6 +244,42 @@ def test_an_l2tcsv_timeline_joins_its_sources_by_path_suffix(case, monkeypatch):
     assert sysmon["state"] == "skipped"
 
 
+def test_an_export_whose_host_cell_is_an_alias_is_indexed_under_the_label(case, monkeypatch):
+    (case / ".atlas" / "evidence_links.json").write_text(json.dumps({"entries": [
+        {"label": "CORP-WS01", "path": "evidence/disk/corp-ws01.raw"},
+        {"label": "WKS-A", "kind": "alias", "path": "", "alias_of": "CORP-WS01"}],
+        "aliases": {"WKS-A": "CORP-WS01"}}), encoding="utf-8")
+    _plan(case, [_image(case, "corp-ws01.raw")])
+    tl = case / "evidence" / "timeline.csv"
+    tl.write_text(
+        "date,time,timezone,MACB,source,sourcetype,type,user,host,short,desc,version,filename,inode,notes,format,extra\n"
+        "01/02/2031,08:00:00,UTC,M...,EVT,WinEVTX,t,-,WKS-A,s,[4624 / 0x1210] logon,2,"
+        "OS:/mnt/x/Windows/System32/winevt/Logs/Security.evtx,-,-,winevtx,-\n", encoding="utf-8")
+    _build(case, monkeypatch, {"corp-ws01.raw": WS01})
+    with closing(ci._connect(case)) as con:
+        hosts = [h for (h,) in con.execute("SELECT DISTINCT host FROM sources WHERE export = 'evidence/timeline.csv'")]
+    assert hosts == ["CORP-WS01"]
+    row = ci.find(case, pattern="Security.evtx")["rows"][0]
+    assert row["export"]["rows"] == 1 and row["host"] == "CORP-WS01"
+
+
+def test_an_export_whose_file_name_spells_an_alias_is_indexed_under_the_label(case, monkeypatch):
+    (case / ".atlas" / "evidence_links.json").write_text(json.dumps({"entries": [
+        {"label": "CORP-WS01", "path": "evidence/disk/corp-ws01.raw"},
+        {"label": "WKS-A", "kind": "alias", "path": "", "alias_of": "CORP-WS01"}],
+        "aliases": {"WKS-A": "CORP-WS01"}}), encoding="utf-8")
+    _plan(case, [_image(case, "corp-ws01.raw")])
+    tl = case / "evidence" / "wks-a-timeline.csv"
+    tl.write_text(
+        "date,time,timezone,MACB,source,sourcetype,type,user,host,short,desc,version,filename,inode,notes,format,extra\n"
+        "01/02/2031,08:00:00,UTC,M...,EVT,WinEVTX,t,-,,s,[4624 / 0x1210] logon,2,"
+        "OS:/mnt/x/Windows/System32/winevt/Logs/Security.evtx,-,-,winevtx,-\n", encoding="utf-8")
+    _build(case, monkeypatch, {"corp-ws01.raw": WS01})
+    with closing(ci._connect(case)) as con:
+        hosts = [h for (h,) in con.execute("SELECT DISTINCT host FROM sources WHERE export = 'evidence/wks-a-timeline.csv'")]
+    assert hosts == ["CORP-WS01"]
+
+
 # ── 3: the intake's listings are no analyst's enumeration ─────────────────
 
 def test_pre_run_listings_do_not_count_as_enumeration(case):
@@ -306,6 +351,10 @@ def _limit(case, reason, **part):
 
 def test_a_source_absent_limitation_is_judged_on_its_host(case, monkeypatch):
     _two_hosts(case, monkeypatch)
+    # The intake's listing is no look of the analyst's: the absence waits for one.
+    unlooked = _limit(case, "the u_ex310101.log web log is not on this host", host="CORP-WS01")
+    assert unlooked and unlooked.startswith("'evidence/disk/corp-ws01.raw' (CORP-WS01's evidence) is in this case")
+    _looked(case, "corp-ws01.raw")   # the analyst's listing
     # Only CORP-SRV02's image lists the IIS log.
     assert _limit(case, "the u_ex310101.log web log is not on this host", host="CORP-WS01") is None
     assert _limit(case, "the u_ex310101.log web log is not on this host", host="CORP-SRV02")
@@ -411,6 +460,22 @@ def test_clear_empties_copies_and_partial_views(case, monkeypatch):
     assert ci.reset_run_scoped(case) == 2
     assert ci.find(case)["total"] == len(WS01)
     assert ci.copy_paths(case) == set() and not ci.scored_rows(case, 0)[0]["partial"]
+
+
+def test_a_fresh_start_raises_the_copies_mark_once_per_call_also_on_an_empty_table(case, monkeypatch):
+    # The delete restarts the copies' implicit rowid at one, so (count, max
+    # rowid) can repeat across a fresh start; the mark it raises cannot.
+    _plan(case, [_image(case, "corp-ws01.raw")])
+    _build(case, monkeypatch, {"corp-ws01.raw": WS01})
+
+    def mark():
+        with closing(ci._connect(case)) as con:
+            return int(ci._meta_get(con, "copies_generation").get("n") or 0)
+    assert mark() == 0
+    assert ci.reset_run_scoped(case) == 0 and mark() == 1
+    entry = ci.find(case, name="SYSTEM")["rows"][0]
+    ci.record_copy(case, "analysis/extracted/SYSTEM", entry["id"], 3, 10)
+    assert ci.reset_run_scoped(case) == 1 and mark() == 2
 
 
 # ── 8: the host-first view ────────────────────────────────────────────────
@@ -571,7 +636,28 @@ def test_the_tool_answers_the_host_and_pattern_call(case, monkeypatch):
     assert row["handle"] == ("evidence/disk/corp-ws01.raw::Windows/System32/winevt/Logs/"
                              "Microsoft-Windows-Sysmon%4Operational.evtx")
     assert row["inode"] == "201-128-1" and row["modified"] == "2031-01-01T00:00:00Z" and row["state"] == "skipped"
-    assert none["total"] == 0 and none["listed_images"] == 1
+    # A host the case does not know is refused with the known ones, never a silent "0 files".
+    assert not none["success"] and none["gate"] == "unknown_host"
+    assert "'CORP-SRV02' names no host or image" in none["error"] and "CORP-WS01" in none["error"]
+
+
+def test_a_host_named_by_its_image_or_mount_folder_finds_the_images_files(case, monkeypatch):
+    """The names a model writes for a machine (the image's file name or
+    stem, its mount folder, a computer name) find that machine's files, on
+    a case whose links name no host as on one whose do; ci.find and the
+    summary path read one rule."""
+    img = _image(case, "jane laptop.raw")
+    _plan(case, [img])
+    _build(case, monkeypatch, {"jane laptop.raw": WS01})
+    from tools.sleuthkit import tsk_index_find
+    fn = getattr(tsk_index_find, "fn", tsk_index_find)
+    with patch("core.paths.active_case_dir", return_value=str(case)):
+        for name in ("jane laptop", "jane laptop.raw", "Jane_Laptop", "evidence/disk/jane laptop.raw"):
+            out = fn(host=name, pattern="sysmon")
+            assert out["success"] and out["total"] == 1, name
+        assert not fn(host="CORP-WS09")["success"]
+    assert ci.find_summary(case, pattern="evtx", host="jane laptop")["total_files"] == 2
+    assert ci.find_summary(case, pattern="evtx", host="CORP-WS09").get("unknown")
 
 
 def test_under_the_work_order_the_view_is_the_map_in_proposed(case, monkeypatch):
@@ -766,6 +852,30 @@ def test_the_count_of_vm_steps_does_not_grow_with_unrelated_rows(tmp_path):
     assert large / max(small, 1) < 2, (small, large)
 
 
+def test_a_volume_listings_rows_are_looked_up_without_a_pass_over_the_image(tmp_path):
+    """_store_volume_rows with its volume known (a listing registered at
+    result time): one indexed probe per scored row, so SQLite's VM steps
+    stay within a factor of 2 when the image holds 10 N unrelated files
+    instead of N. Keyed by the image alone each row's lookup visits every
+    row of the image (about 10 times the steps)."""
+    def steps(n: int) -> int:
+        root = tmp_path / str(n)
+        prefetch = [(f"Windows/Prefetch/TOOL{i:03d}.EXE-0A1B2C3D.pf", 0, 0) for i in range(200)]
+        filler = [(f"Program Files/App/lib{i:05d}.dll", 0, 0) for i in range(n)]
+        _index(root, {("CORP-WS01", WS01_RAW): {2048: filler + prefetch}})      # listed after the filler
+        rows = [{"host": "CORP-WS01", "path": p, "size": "1200", "is_dir": False} for p, _d, _x in prefetch]
+        count = [0]
+        with closing(ci._connect(root)) as con:
+            con.set_progress_handler(lambda: count.__setitem__(0, count[0] + 1), 100)
+            ci._store_volume_rows(con, "analysis/exports/mft.csv", rows, ci._SuffixJoin(con), (WS01_RAW, 2048))
+            con.set_progress_handler(None, 100)
+            assert con.execute("SELECT COUNT(*) FROM entries WHERE origin = 'volume'").fetchone()[0] == 0
+        return count[0]
+
+    small, large = steps(2_000), steps(20_000)
+    assert large / max(small, 1) < 2, (small, large)
+
+
 _MMLS_ONE = "     002:  000:000   0000002048   0001026047   0001024000   NTFS / exFAT (0x07)"
 _MMLS_TWO = _MMLS_ONE + "\n     003:  000:001   0001026048   0002050047   0001024000   NTFS / exFAT (0x07)"
 
@@ -869,3 +979,545 @@ def test_a_parsers_csv_is_joined_to_the_index_at_result_time(case, monkeypatch):
         assert con.execute("SELECT COUNT(*) FROM sources WHERE export = ?",
                            ("analysis/evtx_csv/CORP-WS01.csv",)).fetchone()[0] == 1
     assert ci.register_exports(case, [str(out / "CORP-WS01.csv")]) == []      # unchanged: not scanned again
+
+
+# ── the parsers' own tables: each format's source and time column ──────────
+
+# Public header rows of the parsers' CSVs, written from their documentation.
+_HEADERS = {
+    "l2tcsv": "date,time,timezone,MACB,source,sourcetype,type,user,host,short,desc,version,filename,inode,notes,"
+              "format,extra",
+    "dynamic": "datetime,timestamp_desc,source,source_long,message,parser,display_name,tag",
+    "evtxecmd": "RecordNumber,EventRecordId,TimeCreated,EventId,Level,Provider,Channel,ProcessId,ThreadId,Computer,"
+                "UserId,MapDescription,ChunkNumber,UserName,RemoteHost,PayloadData1,PayloadData2,PayloadData3,"
+                "PayloadData4,PayloadData5,PayloadData6,ExecutableInfo,HiddenRecord,SourceFile,Keywords,"
+                "ExtraDataOffset,Payload",
+    "mftecmd": "EntryNumber,SequenceNumber,InUse,ParentEntryNumber,ParentSequenceNumber,ParentPath,FileName,"
+               "Extension,FileSize,ReferenceCount,ReparseTarget,IsDirectory,HasAds,IsAds,SI<FN,uSecZeros,Copied,"
+               "SiFlags,NameType,Created0x10,Created0x30,LastModified0x10,LastModified0x30,LastRecordChange0x10,"
+               "LastRecordChange0x30,LastAccess0x10,LastAccess0x30,UpdateSequenceNumber,LogfileSequenceNumber,"
+               "SecurityId,ObjectIdFileDroid,LoggedUtilStream,ZoneIdContents",
+    "mactime": "Date,Size,Type,Mode,UID,GID,Meta,File Name",
+    "pecmd": "Note,SourceFilename,SourceCreated,SourceModified,SourceAccessed,ExecutableName,Hash,Size,Version,"
+             "RunCount,LastRun,PreviousRun0,PreviousRun1,PreviousRun2,PreviousRun3,PreviousRun4,PreviousRun5,"
+             "PreviousRun6,Volume0Name,Volume0Serial,Volume0Created,Volume1Name,Volume1Serial,Volume1Created,"
+             "Directories,FilesLoaded,ParsingError",
+    "lnk": "SourceFile,SourceCreated,SourceModified,SourceAccessed,TargetCreated,TargetModified,TargetAccessed,"
+           "FileSize,RelativePath,WorkingDirectory,FileAttributes,HeaderFlags,DriveType,VolumeSerialNumber,"
+           "VolumeLabel,LocalPath,NetworkPath,CommonPath,Arguments,TargetIDAbsolutePath,TargetMFTEntryNumber,"
+           "TargetMFTSequenceNumber,MachineID,MachineMACAddress,MACVendor,TrackerCreatedOn,ExtraBlocksPresent",
+    "jl_auto": "SourceFile,SourceCreated,SourceModified,SourceAccessed,AppId,AppIdDescription,DestListVersion,"
+               "LastUsedEntryNumber,MRU,EntryNumber,CreationTime,LastModified,Hostname,MacAddress,Path,"
+               "InteractionCount,PinStatus,FileBirthDroid,FileDroid,VolumeBirthDroid,VolumeDroid,TargetCreated,"
+               "TargetModified,TargetAccessed,FileSize,RelativePath,WorkingDirectory,FileAttributes,HeaderFlags,"
+               "DriveType,VolumeSerialNumber,VolumeLabel,LocalPath,CommonPath,TargetIDAbsolutePath,"
+               "TargetMFTEntryNumber,TargetMFTSequenceNumber,MachineID,MachineMACAddress,TrackerCreatedOn,"
+               "ExtraBlocksPresent,Arguments,Notes",
+    "jl_custom": "SourceFile,SourceCreated,SourceModified,SourceAccessed,AppId,AppIdDescription,EntryName,"
+                 "TargetCreated,TargetModified,TargetAccessed,FileSize,RelativePath,WorkingDirectory,FileAttributes,"
+                 "HeaderFlags,DriveType,VolumeSerialNumber,VolumeLabel,LocalPath,CommonPath,TargetIDAbsolutePath,"
+                 "TargetMFTEntryNumber,TargetMFTSequenceNumber,MachineID,MachineMACAddress,TrackerCreatedOn,"
+                 "ExtraBlocksPresent,Arguments",
+    "rbcmd": "SourceName,FileType,FileName,FileSize,DeletedOn",
+    "recmd": "HivePath,HiveType,Description,Category,KeyPath,ValueName,ValueType,ValueData,ValueData2,ValueData3,"
+             "Comment,Recursive,Deleted,LastWriteTimestamp,PluginDetailFile",
+}
+_SNIFFED = {"jl_auto": "lnk", "jl_custom": "lnk"}
+
+
+@pytest.mark.parametrize("name", sorted(_HEADERS))
+def test_each_parsers_header_is_sniffed_as_its_format(tmp_path, name):
+    p = tmp_path / f"{name}.csv"
+    p.write_text(_HEADERS[name] + "\n", encoding="utf-8")
+    assert ci._sniff(p)[0] == _SNIFFED.get(name, name)
+
+
+ARTEFACTS = [
+    _body("Windows/Prefetch/TOOLX.EXE-1A2B3C4D.pf", "400-128-1", 20_000),
+    _body("Users/jane.doe/AppData/Roaming/Microsoft/Windows/Recent/notes.txt.lnk", "401-128-1", 1_200),
+    _body("$Recycle.Bin/S-1-5-21-1-2-3-1001/$IABCDEF.txt", "402-128-1", 544),
+    _body("Windows/System32/config/SYSTEM", "403-128-1", 12_582_912),
+]
+_RB_RECORD = "C:\\$Recycle.Bin\\S-1-5-21-1-2-3-1001\\$IABCDEF.txt"
+_DELETED = "C:\\Users\\jane.doe\\Documents\\notes.txt"
+
+
+def _ez_table(case, name: str, fmt: str, *rows: dict) -> str:
+    import csv as _csv
+    out = case / "analysis" / "exports" / "CORP-WS01"
+    out.mkdir(parents=True, exist_ok=True)
+    header = _HEADERS[fmt].split(",")
+    with (out / name).open("w", newline="", encoding="utf-8") as fh:
+        w = _csv.DictWriter(fh, fieldnames=header)
+        w.writeheader()
+        for row in rows:
+            w.writerow({**{c: "" for c in header}, **row})
+    return f"analysis/exports/CORP-WS01/{name}"
+
+
+def _ez_tables(case) -> dict[str, str]:
+    return {
+        "pecmd": _ez_table(case, "prefetch.csv", "pecmd", {
+            "SourceFilename": "C:\\Windows\\Prefetch\\TOOLX.EXE-1A2B3C4D.pf", "ExecutableName": "TOOLX.EXE",
+            "RunCount": "3", "LastRun": "2031-02-04 12:00:00"}),
+        "lnk": _ez_table(case, "lnk.csv", "lnk", {
+            "SourceFile": "C:\\Users\\jane.doe\\AppData\\Roaming\\Microsoft\\Windows\\Recent\\notes.txt.lnk",
+            "SourceModified": "2031-02-04 12:05:00", "TargetCreated": "2029-05-01 09:00:00",
+            "TargetModified": "2029-05-01 09:00:00", "LocalPath": _DELETED}),
+        "rbcmd": _ez_table(case, "recyclebin.csv", "rbcmd", {
+            "SourceName": _RB_RECORD, "FileType": "File", "FileName": _DELETED, "FileSize": "120",
+            "DeletedOn": "2031-02-04 12:10:00"}),
+        "recmd": _ez_table(case, "registry.csv", "recmd", {
+            "HivePath": "C:\\Windows\\System32\\config\\SYSTEM", "KeyPath": "ControlSet001\\Services\\svc",
+            "ValueName": "ImagePath", "LastWriteTimestamp": "2031-02-04 12:15:00"}),
+    }
+
+
+def _export_of(case, name: str) -> dict:
+    return ci.find(case, pattern=name)["rows"][0]["export"]
+
+
+def test_the_parsers_tables_join_their_sources_with_the_formats_time_column(case, monkeypatch):
+    """PECmd, LECmd, RBCmd and RECmd tables register sources joined to
+    the image entries, each dated by its format's own time column; a
+    shortcut table is undated: its Source* times are the shortcut's
+    filesystem times as the parser saw the file (on a copy, the moment of
+    the copy) and its Target* times the target's, so its span never shows a
+    time the evidence does not hold, nor "ends before" a stated start."""
+    _links(case, [("CORP-WS01", "evidence/disk/corp-ws01.raw")])
+    _plan(case, [_image(case, "corp-ws01.raw")])
+    _build(case, monkeypatch, {"corp-ws01.raw": ARTEFACTS})
+    rels = _ez_tables(case)
+    assert sorted(ci.register_exports(case, [str(case / r) for r in rels.values()])) == sorted(rels.values())
+    assert _export_of(case, "TOOLX.EXE-1A2B3C4D.pf") == {"in": rels["pecmd"], "rows": 1,
+                                                          "first": "2031-02-04T12:00:00Z",
+                                                          "last": "2031-02-04T12:00:00Z"}
+    lnk = _export_of(case, "notes.txt.lnk")
+    assert lnk["in"] == rels["lnk"] and lnk["rows"] == 1 and not lnk.get("first") and not lnk.get("last")
+    assert _export_of(case, "IABCDEF")["in"] == rels["rbcmd"]
+    assert _export_of(case, "SYSTEM") == {"in": rels["recmd"], "rows": 1, "first": "2031-02-04T12:15:00Z",
+                                          "last": "2031-02-04T12:15:00Z"}
+    with closing(ci._connect(case)) as con:
+        kinds = {r["path"]: json.loads(r["kinds"]) for r in con.execute("SELECT path, kinds FROM exports")}
+    assert kinds[rels["lnk"]] == {"lnk": 1} and kinds[rels["rbcmd"]] == {"rbcmd": 1}
+    from core.question_plan import _fact
+    facts = ci.export_facts(case)
+    line = _fact(str(case), rels["lnk"], {"form": "table", **facts[rels["lnk"]]}, "2031-02-01")
+    assert "2031-02-04" not in line and "2029" not in line and "ends before" not in line
+
+
+def test_a_jump_lists_destlist_hostname_is_not_the_rows_host(case, monkeypatch):
+    """A table of the lnk format is about the host of its file:
+    JLECmd's Hostname, the machine a target was on, neither splits one jump
+    list into a source per target machine nor adds a host to the table."""
+    jl = ("Users/jane.doe/AppData/Roaming/Microsoft/Windows/Recent/AutomaticDestinations/"
+          "a1b2c3d4e5f60718.automaticDestinations-ms")
+    _links(case, [("CORP-WS01", "evidence/disk/corp-ws01.raw")])
+    _plan(case, [_image(case, "corp-ws01.raw")])
+    _build(case, monkeypatch, {"corp-ws01.raw": ARTEFACTS + [_body(jl, "405-128-1", 9_000)]})
+    row = {"SourceFile": "C:\\" + jl.replace("/", "\\"), "LocalPath": "C:\\Users\\jane.doe\\notes.txt"}
+    rel = _ez_table(case, "jl_AutomaticDestinations.csv", "jl_auto",
+                    {**row, "Hostname": "CORP-WS01"}, {**row, "Hostname": "FILESRV01"})
+    assert ci.register_exports(case, [str(case / rel)]) == [rel]
+    with closing(ci._connect(case)) as con:
+        srcs = [tuple(r) for r in con.execute("SELECT host, entry_id IS NOT NULL, rows FROM sources WHERE export = ?",
+                                              (rel,))]
+        hosts = json.loads(con.execute("SELECT hosts FROM exports WHERE path = ?", (rel,)).fetchone()[0])
+        orphans = con.execute("SELECT COUNT(*) FROM entries WHERE image = ? AND origin = 'export'", (rel,)).fetchone()[0]
+    assert srcs == [("CORP-WS01", 1, 2)] and hosts == ["CORP-WS01"] and orphans == 0
+
+
+def test_a_table_view_credits_the_formats_source_column_not_a_same_named_other(case, monkeypatch):
+    """RBCmd's FileName is the deleted file; the record read is
+    SourceName. A view that left the source column out is credited through
+    the table's own column at the row's ordinal."""
+    _links(case, [("CORP-WS01", "evidence/disk/corp-ws01.raw")])
+    _plan(case, [_image(case, "corp-ws01.raw")])
+    _build(case, monkeypatch, {"corp-ws01.raw": ARTEFACTS})
+    rels = _ez_tables(case)
+    ci.register_exports(case, [str(case / rels["rbcmd"])])
+    shown = {"path": str(case / rels["rbcmd"]), "rows": [{"_row": 1, "SourceName": _RB_RECORD, "FileName": _DELETED}]}
+    assert ci.observe_result(case, "table_table_query", shown, None, 31) == 1
+    assert ci.find(case, pattern="IABCDEF")["rows"][0]["state"] == "partial"
+    narrow = {"path": str(case / rels["rbcmd"]), "rows": [{"_row": 1, "FileSize": "120"}]}
+    assert ci.observe_result(case, "table_table_query", narrow, None, 32) == 1
+
+
+def test_a_reusable_copy_is_one_still_the_copy_by_its_stored_hash(case):
+    """The extract tool serves a second request from a copy already made
+    only while the file is that copy: a same-size rewrite of a copy with a
+    stored sha256 is another file; a copy registered by its size alone is
+    judged by its size."""
+    import hashlib
+    copy = case / "analysis" / "extracted" / "corp-ws01" / "notes.txt"
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(b"abc")
+    ci.record_copy(case, str(copy), 41, 1, 3, hashlib.sha256(b"abc").hexdigest())
+    assert ci.reusable_copy(case, 41, 3)["copy_path"] == "analysis/extracted/corp-ws01/notes.txt"
+    copy.write_bytes(b"abd")
+    assert ci.reusable_copy(case, 41, 3) is None
+    ci.record_copy(case, str(copy), 41, 1, 3, ci.SIZE_ONLY)
+    assert ci.reusable_copy(case, 41, 3)["copy_path"] == "analysis/extracted/corp-ws01/notes.txt"
+    copy.write_bytes(b"ab")
+    assert ci.reusable_copy(case, 41, 3) is None
+
+
+def test_a_copy_above_the_per_file_bound_is_judged_by_its_size_whatever_hash_it_stores(case, monkeypatch):
+    """A job stores a sha256 for a copy of any size; a reader asking whether
+    the copy stands must not hash a multi-gigabyte file: above the per-file
+    input bound the size decides."""
+    import hashlib
+    from core import input_scale
+    copy = case / "analysis" / "extracted" / "corp-ws01" / "big.bin"
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(b"abcdef")
+    record = {"size": 6, "sha256": hashlib.sha256(b"abcdef").hexdigest()}
+    copy.write_bytes(b"abcdeg")
+    assert ci.copy_unchanged(case, record, str(copy)) is False
+    monkeypatch.setattr(input_scale, "MAX_FILE_BYTES", 4)
+    assert ci.copy_unchanged(case, record, str(copy)) is True
+    assert ci.copy_unchanged(case, {"size": 5, "sha256": record["sha256"]}, str(copy)) is False
+
+
+def test_a_removed_copy_is_absent_and_a_rewritten_one_changed(case):
+    copy = case / "analysis" / "extracted" / "corp-ws01" / "notes.txt"
+    copy.parent.mkdir(parents=True)
+    record = {"size": 3, "sha256": ""}
+    assert ci.copy_state(case, record, str(copy)) == "absent"
+    assert ci.copy_state(case, record, str(copy / "below")) == "absent"
+    assert ci.copy_unchanged(case, record, str(copy)) is False
+    copy.write_bytes(b"abc")
+    assert ci.copy_state(case, record, str(copy)) == "same"
+    assert ci.copy_state(case, record, str(copy / "below")) == "absent"          # under a file: no such path
+    copy.write_bytes(b"abcd")
+    assert ci.copy_state(case, record, str(copy)) == "changed"
+
+
+def test_a_copy_still_at_its_registered_time_is_not_read_again(case, monkeypatch):
+    """A file copy that comes without a sha256 is hashed where it is
+    registered (one rule for every registrar). A reader that registered
+    none of a case's copies pays one stat a copy: a file at the size and
+    mtime its row was registered at is the copy unread; one written since
+    is read once, and is the copy when its bytes are (a touch) and another
+    file when they are not. A file written within a file-clock tick of its
+    registration can be written again in that tick with its mtime
+    unmoved: it gets no stamp and is read."""
+    import hashlib
+    import os
+    import time
+    from core import input_scale
+    copy = case / "analysis" / "extracted" / "corp-ws01" / "notes.txt"
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(b"abc")
+    old = time.time() - 60
+    os.utime(copy, (old, old))
+    read: list[str] = []
+    real = ci.file_sha256
+    monkeypatch.setattr(ci, "file_sha256", lambda p: read.append(str(p)) or real(p))
+
+    def stored():
+        with ci._connect(case) as con:
+            return tuple(con.execute("SELECT c.sha256, s.mtime_ns FROM copies c JOIN copy_stamps s "
+                                     "ON s.copy_path = c.copy_path").fetchone())
+    ci.record_copy(case, str(copy), 41, 1, 3)
+    assert stored() == (hashlib.sha256(b"abc").hexdigest(), copy.stat().st_mtime_ns) and read == [str(copy)]
+    read.clear()
+    ci._COPY_SHA.clear()                                    # a process that registered nothing
+    assert ci.reusable_copy(case, 41, 3) and read == []
+    os.utime(copy, (old + 5, old + 5))                      # touched: read once, the same bytes
+    assert ci.reusable_copy(case, 41, 3) and read == [str(copy)]
+    copy.write_bytes(b"abd")
+    os.utime(copy, (old + 9, old + 9))
+    assert ci.reusable_copy(case, 41, 3) is None
+    # Written at the moment of its registration (here: after it, by the file's own time): no stamp.
+    soon = time.time() + 60
+    os.utime(copy, (soon, soon))
+    ci.record_copy(case, str(copy), 41, 1, 3)
+    assert stored() == (hashlib.sha256(b"abd").hexdigest(), None)
+    read.clear()
+    ci._COPY_SHA.clear()
+    assert ci.reusable_copy(case, 41, 3) and read == [str(copy)]
+    # Above the per-file bound, and for a size that is not the file's: no hash.
+    monkeypatch.setattr(input_scale, "MAX_FILE_BYTES", 2)
+    ci.record_copy(case, str(copy), 41, 1, 3)
+    assert stored() == (ci.SIZE_ONLY, None)
+    ci.record_copy(case, str(copy), 41, 1, 7)
+    assert stored() == ("", None)
+    # A fresh start empties the stamps with the copies.
+    ci.reset_run_scoped(case)
+    with ci._connect(case) as con:
+        assert con.execute("SELECT COUNT(*) FROM copy_stamps").fetchone()[0] == 0
+
+
+def test_the_hash_memo_holds_one_row_per_path_and_follows_the_files_version(case):
+    import hashlib
+    p = case / "analysis" / "h.bin"
+    p.write_bytes(b"one")
+    ci._COPY_SHA.clear()
+    assert ci.file_sha256(p) == hashlib.sha256(b"one").hexdigest()
+    p.write_bytes(b"two!")
+    assert ci.file_sha256(p) == hashlib.sha256(b"two!").hexdigest()
+    assert list(ci._COPY_SHA) == [str(p)]
+
+
+# ── optical media: a UDF volume is listed by 7-Zip ────────────────────────
+# The technical listing below is written from scratch in the layout 7-Zip
+# 23.01 prints for a UDF volume: the archive's own block (its "Path" is the
+# image, its "Comment" a multi-line dump in braces) above the first dashed
+# line, then one block per item with Packed Size, Metadata Changed and
+# Links, six-digit fractions, and an empty Created where the volume's file
+# entry holds no creation time. ``{errors}`` is where 7-Zip names an error
+# of the volume as a whole.
+
+SLT = """
+7-Zip 23.01 (x64) : Copyright (c) 1999-2023 Igor Pavlov : 2023-06-20
+ 64-bit locale=C.utf8 Threads:2 OPEN_MAX:1024
+
+Scanning the drive for archives:
+1 file, 81920 bytes (80 KiB)
+
+Listing archive: {image}
+
+--
+Path = {image}
+Type = Udf
+{errors}Physical Size = 81920
+Version = 2.01
+Cluster Size = 2048
+Sector Size = 2048
+Created = 2031-01-02 03:04:05.000000
+Modified = 2031-01-02 03:04:05.000000
+Comment = 
+{{
+Primary Volumes:
+  VolumeId: CORP_DISC_A
+  ImplementationId: *Invented Writer
+Logical Volumes:
+  Id: CORP_DISC_A
+  BlockSize: 2048
+  File Sets:
+    FileSetNumber: 0
+    Id: CORP_FILESET
+
+}}
+
+----------
+Path = Reports
+Folder = +
+Size = 
+Packed Size = 
+Modified = 2031-01-02 03:04:05.123456
+Accessed = 2031-01-02 03:04:05.123456
+Created = 
+Metadata Changed = 2031-01-02 03:04:06.000000
+Links = 2
+
+Path = Reports/Q1 summary = draft.docx
+Folder = -
+Size = 12345
+Packed Size = 0
+Modified = 2031-01-03 10:20:30.500000
+Accessed = 2031-01-04 11:00:00.000000
+Created = 2031-01-02 09:00:00.000000
+Metadata Changed = 2031-01-05 12:00:00.250000
+Links = 1
+
+Path = autorun.inf
+Folder = -
+Size = 40
+Packed Size = 0
+Links = 1
+"""
+# A volume without its end anchor: 7-Zip names the error in the archive's
+# block, lists every item and ends with exit code 2.
+NO_END = "ERRORS:\nHeaders Error\n"
+# No UDF volume 7-Zip opens: what it prints on the error stream, exit code 2.
+NOT_UDF = "ERROR: {image} : {image}\nOpen ERROR: Cannot open the file as [Udf] archive\n\n\nERRORS:\nIs not archive\n"
+
+
+def _optical_run(calls: list, slt: str = "", seven_zip: dict | None = None,
+                 fls: dict[str, list[str]] | None = None):
+    """The executor for an optical image: mmls finds no partition table,
+    7-Zip answers ``slt`` (or ``seven_zip``), fls lists ``fls`` by image name."""
+    def run(cmd, timeout, **kw):
+        calls.append((list(cmd), kw))
+        if cmd[0] == "mmls":
+            res = {"success": False, "stdout": "", "stderr": "", "exit_code": 1}
+        elif cmd[0] == "7z":
+            res = dict(seven_zip) if seven_zip else {"success": True, "exit_code": 0,
+                                                     "stdout": slt.format(image=cmd[-1], errors="")}
+        else:
+            lines = (fls or {}).get(Path(cmd[-1]).name)
+            res = ({"success": True, "stdout": "\n".join(lines), "exit_code": 0} if lines else
+                   {"success": False, "stdout": "", "stderr": "Cannot determine file system type", "exit_code": 1})
+        res["_atlas_call_id"] = elog.log.record_tool_call(
+            cmd=" ".join(cmd), success=bool(res.get("success")), truncated=False, retries=0,
+            exit_code=0 if res.get("success") else 1)
+        return res
+    return run
+
+
+def _entries(case, image: str) -> dict[str, dict]:
+    with closing(sqlite3.connect(ci.db_path(case))) as con:
+        con.row_factory = sqlite3.Row
+        return {r["path"]: dict(r) for r in con.execute("SELECT * FROM entries WHERE image = ?", (image,))}
+
+
+def _meta(case, image: str) -> dict:
+    with closing(sqlite3.connect(ci.db_path(case))) as con:
+        return json.loads(con.execute("SELECT value FROM meta WHERE key = ?", (f"image:{image}",)).fetchone()[0])
+
+
+def test_a_udf_volume_is_listed_by_7zip_not_by_fls(case, monkeypatch):
+    import os
+    from core.evidence_access import is_tsk_open_tool
+    from core.mount_plan import load_mount_plan
+    from tests.core.test_artifact_kind_and_obligations import optical_volume
+    img = _image(case, "corp-disc01.iso", optical_volume((b"BEA01", b"NSR03", b"TEA01")))
+    _plan(case, [img])
+    calls: list = []
+    monkeypatch.setattr(ci, "_run", _optical_run(calls, SLT))
+    out = ci.build(case)
+    rel = "evidence/disk/corp-disc01.iso"
+    assert out["listed"] == [rel]
+    assert [c[0][0] for c in calls] == ["mmls", "7z"]
+    cmd, kw = calls[1]
+    assert cmd == ["7z", "l", "-slt", "-bd", "-tUdf", "--", img]
+    assert kw["env"]["TZ"] == "UTC" and kw["env"].get("PATH") == os.environ.get("PATH")
+    rows = _entries(case, rel)
+    assert sorted(rows) == ["Reports", "Reports/Q1 summary = draft.docx", "autorun.inf"]     # not the image
+    doc = rows["Reports/Q1 summary = draft.docx"]
+    assert (doc["inode"], doc["size"], doc["is_dir"], doc["volume"]) == ("", 12345, 0, 0)
+    assert (doc["mtime"], doc["atime"], doc["crtime"]) == ("2031-01-03T10:20:30Z", "2031-01-04T11:00:00Z",
+                                                           "2031-01-02T09:00:00Z")
+    assert doc["ctime"] == "2031-01-05T12:00:00Z"                  # Metadata Changed
+    assert rows["Reports"]["is_dir"] == 1 and rows["Reports"]["size"] is None
+    assert (rows["Reports"]["crtime"], rows["Reports"]["ctime"]) == ("", "2031-01-02T03:04:06Z")
+    assert rows["autorun.inf"]["mtime"] == "" and rows["autorun.inf"]["size"] == 40
+    meta = _meta(case, rel)
+    assert meta["listed"] == 1 and meta["complete"] == 1 and meta["readable"] == rel
+    entry = load_mount_plan(case)["images"][0]
+    assert entry["status"] == "opened" and is_tsk_open_tool(entry["opened_tool"])   # a plan rebuild keeps it
+    r = ci.resolve(case, "corp-disc01::Reports/Q1 summary = draft.docx")
+    assert not r.get("error") and r["inode"] == "" and r["entry_id"]
+
+
+def test_a_failed_7zip_listing_falls_back_to_fls_and_is_listed_again(case, monkeypatch):
+    """A bridge disc keeps the ISO 9660 side fls lists; a pure UDF volume
+    keeps both reasons. Neither is settled: the next intake lists again."""
+    from tests.core.test_artifact_kind_and_obligations import optical_volume
+    bridge = _image(case, "corp-disc02.iso", optical_volume((b"CD001", b"BEA01", b"NSR02", b"TEA01")))
+    udf = _image(case, "corp-disc03.iso", optical_volume((b"BEA01", b"NSR03", b"TEA01")))
+    _plan(case, [bridge, udf])
+    calls: list = []
+    failed = {"success": False, "stdout": "\nListing archive: /dev/corp\n\n\nErrors: 1\n", "exit_code": 2,
+              "stderr": NOT_UDF.format(image="/dev/corp")}
+    monkeypatch.setattr(ci, "_run", _optical_run(calls, seven_zip=failed,
+                                                 fls={"corp-disc02.iso": [_body("README.TXT", "5", 10)]}))
+    ci.build(case)
+    b, u = _meta(case, "evidence/disk/corp-disc02.iso"), _meta(case, "evidence/disk/corp-disc03.iso")
+    assert b["listed"] == 1 and b["complete"] == 0 and b["settled"] == 0
+    assert b["reason"] == "7-Zip found no UDF file system it reads"
+    assert sorted(_entries(case, "evidence/disk/corp-disc02.iso")) == ["README.TXT"]
+    assert u["listed"] == 0 and u["settled"] == 0
+    assert "7-Zip" in u["reason"] and "no filesystem The Sleuth Kit can open" in u["reason"]
+    assert [c[0][0] for c in calls].count("7z") == 2 and [c[0][0] for c in calls].count("fls") == 2
+    ci.build(case)
+    assert [c[0][0] for c in calls].count("7z") == 4
+
+
+def test_a_volume_7zip_names_an_error_of_keeps_its_listing_and_the_error_as_the_reason(case, monkeypatch):
+    """A UDF volume without its end anchor is listed with exit code 2: the
+    rows stand, the listing is not complete and not settled, and its reason
+    is the error 7-Zip named, not the end of its output."""
+    from tests.core.test_artifact_kind_and_obligations import optical_volume
+    img = _image(case, "corp-disc04.iso", optical_volume((b"BEA01", b"NSR02", b"TEA01")))
+    _plan(case, [img])
+    out = SLT.format(image=img, errors=NO_END) + "\nErrors: 1\n"
+    calls: list = []
+    monkeypatch.setattr(ci, "_run", _optical_run(calls, seven_zip={"success": False, "stdout": out, "stderr": "",
+                                                                   "exit_code": 2}))
+    ci.build(case)
+    meta = _meta(case, "evidence/disk/corp-disc04.iso")
+    assert (meta["listed"], meta["complete"], meta["settled"]) == (1, 0, 0)
+    assert meta["reason"] == "7-Zip reported: Headers Error"
+    assert sorted(_entries(case, "evidence/disk/corp-disc04.iso")) == ["Reports", "Reports/Q1 summary = draft.docx",
+                                                                       "autorun.inf"]
+    assert [c[0][0] for c in calls] == ["mmls", "7z"]                  # no fls beside a listing that has rows
+
+
+def test_7zips_own_words_are_read_apart_as_volume_and_item():
+    said = ci._7z_said
+    assert said({"stdout": SLT.format(image="/dev/corp", errors=NO_END)}) == (["Headers Error"], [], [])
+    assert said({"stdout": SLT.format(image="/dev/corp", errors="")}) == ([], [], [])
+    assert said({"stderr": NOT_UDF.format(image="/dev/corp")}) == (
+        ["Is not archive"], [], ["ERROR: /dev/corp : /dev/corp", "Open ERROR: Cannot open the file as [Udf] archive"])
+    # An item's error on the error stream, the count on the output; a bare header takes its next line.
+    assert said({"stderr": "ERROR: Data Error : Logs/App.evtx\n\nERRORS:\nHeaders Error\n",
+                 "stdout": "Sub items Errors: 1\n"}) == (
+        ["Headers Error"], [], ["ERROR: Data Error : Logs/App.evtx", "Sub items Errors: 1"])
+    assert said({"stderr": "\nSystem ERROR:\nNo space left on device\n",
+                 "stdout": "--\nPath = /dev/corp\nType = Udf\nWARNINGS:\nThere are data after the end of archive\n"
+                           "Physical Size = 81920\n"}) == (
+        [], ["There are data after the end of archive"], ["System ERROR: No space left on device"])
+    # An item named like an error line is below the dashed line: never read as 7-Zip's word.
+    assert said({"stdout": "----------\nPath = x\nERRORS:\nERROR: none\n"}) == ([], [], [])
+    assert ci._7z_failure_reason({"exit_code": 2, "stdout": "a long tail of item blocks"}) == "7-Zip failed (exit 2)"
+
+
+def test_a_name_with_a_parent_part_stays_listed_and_gets_no_copy_target(case):
+    """7-Zip prints a UDF name as the volume wrote it. A name with a ".."
+    part is an entry like any other in the listing; no copy target is built
+    of it (joined to the extraction folder it names a place outside)."""
+    listing = ["----------", "Path = a/../../../../CASE.md", "Folder = -", "Size = 9", "",
+               "Path = ..", "Folder = +", "", "Path = Logs/..evtx", "Folder = -", "Size = 3"]
+    rows = ci.parse_7z_listing(listing)
+    assert [r["path"] for r in rows] == ["a/../../../../CASE.md", "..", "Logs/..evtx"]
+    assert [ci.has_parent_part(r["path"]) for r in rows] == [True, True, False]
+    assert ci.has_parent_part("a\\..\\b") and not ci.has_parent_part("a/b...c/.d")
+    with pytest.raises(ValueError):
+        ci.copy_target(case, {"image": "evidence/disk/corp-disc01.iso", "path": "a/../../../../CASE.md"})
+    assert ci.copy_target(case, {"image": "evidence/disk/corp-disc01.iso", "path": "Logs/..evtx"}).endswith(
+        "analysis/extracted/corp-disc01/Logs/..evtx")
+
+
+def test_the_7zip_listing_parser_reads_each_item_after_the_archive_block():
+    for errors in ("", NO_END):
+        rows = ci.parse_7z_listing(SLT.format(image="/case/evidence/disk/corp-disc01.iso", errors=errors).splitlines())
+        assert [r["path"] for r in rows] == ["Reports", "Reports/Q1 summary = draft.docx", "autorun.inf"]
+    assert rows[0]["name"] == "Reports" and rows[1]["name"] == "Q1 summary = draft.docx"
+    assert rows[1]["deleted"] == 0 and rows[2]["ctime"] == "" and rows[2]["mtime"] == ""
+    # Attributes alone mark a folder; a listing without the dashed line holds no item.
+    assert ci.parse_7z_listing(["----------", "Path = Tools", "Attributes = D", "Size = 0"])[0]["is_dir"] == 1
+    assert ci.parse_7z_listing(["Path = /case/evidence/disk/corp-disc01.iso", "Type = Udf"]) == []
+
+
+def test_a_volume_encrypted_by_its_signature_is_settled_and_keeps_the_programs_words(case, monkeypatch):
+    """The scheme's name is the one cue to the route that opens the volume:
+    the reason keeps the program's line, and the listing is not run again."""
+    said = "Encryption detected (BitLocker)"
+    head = "The Sleuth Kit found encryption at the volume"
+    reason = ci._failure_reason({"success": False, "stderr": f"{said}\n", "exit_code": 1})
+    assert reason == f"{head} ({said})" and ci._settled(reason)
+    long = ci._failure_reason({"stderr": "Encryption detected (" + "x" * 300})
+    assert len(long) == len(f"{head} ()") + 160 and ci._settled(long)
+    # the other classes, as they were
+    no_fs = "no filesystem The Sleuth Kit can open"
+    assert ci._SETTLED_REASONS == (no_fs,) and ci._settled(no_fs) and not ci._settled(head)
+    for res in ({"stderr": "Cannot determine file system type"}, {"error": "Unsupported image type"},
+                {"stderr": "Possible encryption detected (High entropy (7.98))"}):
+        assert ci._failure_reason(res) == no_fs
+    assert ci._failure_reason({"stderr": "Encryption detected (LUKS)", "timed_out": True}) == "listing timed out"
+    several = ci._failure_reason({"stderr": "Multiple file system types detected (NTFS or FAT)", "exit_code": 1})
+    assert several == "fls failed: Multiple file system types detected (NTFS or FAT)" and not ci._settled(several)
+    assert ci._failure_reason({"stderr": "", "exit_code": 2}) == "fls failed (exit 2)"
+    # the image's reason carries the scheme, and a second intake does not list it again
+    img = _image(case, "corp-ws07.raw")
+    _plan(case, [img])
+    calls: list = []
+    listings = {"corp-ws07.raw": {"success": False, "stdout": "", "stderr": said, "exit_code": 1}}
+    _build(case, monkeypatch, listings, calls=calls)
+    assert dict(ci.failed_images(case))["evidence/disk/corp-ws07.raw"].endswith(f"{head} ({said})")
+    ran = len(calls)
+    _build(case, monkeypatch, listings, calls=calls)
+    assert ran and len(calls) == ran

@@ -156,9 +156,11 @@ class TestToolBodyExceptionCapture:
         assert baselines[0]["success"] is True
 
     def test_self_logging_tool_is_not_double_logged(self, tmp_path):
-        """Tools that already write their own record_* entry (subprocess
-        tools via _log_tool, reason_* via record_reason_call) must NOT
-        get a duplicate baseline from the middleware."""
+        """A tool whose dict is its own words (reason_*, dair_*, claim and
+        finding tools: run state no finding cites) gets no baseline and no
+        result record from the middleware beside the entry it wrote itself.
+        A subprocess wrapper's own dict does get a result record (its
+        executor entries are its input calls); that is not tested here."""
         from core.middleware import NarrationMiddleware
 
         l = _configured_log(tmp_path)
@@ -407,8 +409,11 @@ class TestConfigureDoesNotPolluteSession:
         import json
         assert json.loads(beacon.read_text())["case_id"] == "REAL-CASE"
 
-    def test_cross_case_overwrite_emits_warn(self, tmp_path, monkeypatch,
-                                             capsys):
+    def test_a_new_run_replaces_another_cases_beacon_silently(self, tmp_path, monkeypatch,
+                                                              capsys):
+        # The beacon names the run started last; a run that replaces another
+        # case's entry is the beacon doing its job, and a run's stderr never
+        # names another case.
         import core.execution_log as elog
         # Prior session: a real-looking case dir
         case_dir = tmp_path / "prior-case"
@@ -422,9 +427,9 @@ class TestConfigureDoesNotPolluteSession:
         l = elog.ExecutionLog()
         l.configure("HIJACKER", str(tmp_path / "hijack.json"), save_session=True)
         err = capsys.readouterr().err
-        assert "session.json overwrite" in err
-        assert "PRIOR" in err
-        assert "HIJACKER" in err
+        assert "PRIOR" not in err and "session.json" not in err
+        import json
+        assert json.loads(beacon.read_text())["case_id"] == "HIJACKER"
 
 
 # ── 7. Dashboard discovery exception → system_error, non-fatal ──────────────

@@ -33,10 +33,11 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import output_safe, VOL_TIMEOUT, PLASO_TIMEOUT, scale_timeout
-from core.executor import _apply_line_cap
+from core.executor import _apply_line_cap, command_line
+from core.run_state import pid_alive as _pid_alive   # the one liveness test for a recorded pid
 from core.paths import (OUTPUT_CAP, MAX_TOOL_OUTPUT_LINES, MIN_THROUGHPUT_MB_S, assert_output_safe,
                         unique_output_stem)
 from tools import carving as _carving
@@ -45,7 +46,7 @@ from tools import hayabusa as _hayabusa
 from tools import volatility as _volatility
 from core import memory_batch as _memory_batch
 
-mcp = FastMCP("jobs")
+mcp = ToolServer("jobs")
 
 _JOB_SEQ = itertools.count()
 
@@ -86,18 +87,6 @@ _JOB_BUILDERS: dict[str, tuple[Callable[..., list], bool, int | Callable[[dict],
     "memory_info":            (_volatility._info_cmd, False, VOL_TIMEOUT),
     "memory_batch":           (_memory_batch.runner_cmd, False, VOL_TIMEOUT * 12),
 }
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # exists but owned by root (sudo child)
 
 
 def _jobs_root() -> Optional[Path]:
@@ -187,6 +176,13 @@ def _start_job(kind: str, params: dict) -> dict:
         }
 
     builder, needs_sudo, base_timeout = _JOB_BUILDERS[kind]
+    # plaso reads the whole image: no job is started on a view whose
+    # repaired form is still to start (tools.plaso._repair_pending). The
+    # job would hold that view back further and leave a volume out.
+    if builder in (_plaso._timeline_cmd, _plaso._targeted_cmd):
+        pending = _plaso._repair_pending(str(params.get("evidence_path") or ""))
+        if pending:
+            return pending
     argv = builder(**params)
 
     # Solution-material gate: jobs_runner Popens the stored argv OUTSIDE
@@ -278,7 +274,7 @@ def _start_job(kind: str, params: dict) -> dict:
     meta = {
         "job_id": job_id,
         "kind": kind,
-        "cmd": " ".join(argv),
+        "cmd": command_line(argv),
         "argv": argv,
         "needs_sudo": needs_sudo,
         "params": params,
@@ -545,6 +541,9 @@ def job_start_image_extract(images: list[str] | str, paths: list[str] | str, des
                 if r["entry_id"] in seen:
                     continue
                 seen.add(r["entry_id"])
+                if ci.has_parent_part(r["path"]):
+                    unmatched.append(f"{img['rel']}: {r['path']}: not copied, {ci.PARENT_PART}")
+                    continue
                 # A file already copied out of the image (a handle read, an
                 # earlier job) is copied from that copy, not read again.
                 reuse = None if r["is_dir"] else ci.reusable_copy(case, r["entry_id"], r["size"])
@@ -562,7 +561,12 @@ def job_start_image_extract(images: list[str] | str, paths: list[str] | str, des
     out_dir = Path(dest) if dest and os.path.isabs(dest) else croot / (dest or f"{ci.EXTRACT_ROOT}/batch-{key}")
     assert_output_safe(str(out_dir))
     for i in items:
-        i["dest"] = str(out_dir / i.pop("sub") / i["path"])
+        base = out_dir / i.pop("sub")
+        i["dest"] = str(base / i["path"])
+        # The image's folder: the worker copies nothing to a dest outside
+        # it, and 7-Zip extracts an entry it listed (no metadata address)
+        # by its path below it, which puts it at dest.
+        i["base"] = str(base)
     total = sum(int(i["size"] or 0) for i in items)
     mdir = jobs_root / "manifests"
     mdir.mkdir(parents=True, exist_ok=True)
@@ -610,11 +614,15 @@ def _image_extract_summary(meta: dict, record: bool) -> dict:
     rel = (lambda p: ci._rel(Path(case), p)) if case else (lambda p: p)
     subs = sorted({rel(os.path.join(folder, Path(r["dest"]).relative_to(folder).parts[0])) for r in ok
                    if folder and Path(r["dest"]).is_relative_to(folder)})
-    failures = [f"{(asked.get(r['entry_id']) or {}).get('image', '?')}::"
-                f"{(asked.get(r['entry_id']) or {}).get('path', '?')}: {r.get('error')}"
-                for r in done if not r.get("ok")]
+    def named(r: dict, key: str) -> str:
+        return (f"{(asked.get(r['entry_id']) or {}).get('image', '?')}::"
+                f"{(asked.get(r['entry_id']) or {}).get('path', '?')}: {r.get(key)}")
+    failures = [named(r, "error") for r in done if not r.get("ok")]
+    # A copy that stands although 7-Zip named an error of the volume as a whole.
+    notes = [named(r, "note") for r in ok if r.get("note")]
     return {"folder": rel(folder) if folder else "", "image_folders": subs, "copied": len(ok),
-            "bytes": sum(int(r.get("size") or 0) for r in ok), "failures": failures}
+            "bytes": sum(int(r.get("size") or 0) for r in ok), "failures": failures,
+            **({"copied_with": notes} if notes else {})}
 
 
 def _job_state(job_dir: Path, meta: dict) -> str:
@@ -626,8 +634,11 @@ def _job_state(job_dir: Path, meta: dict) -> str:
         except ValueError:
             return "failed"
         return "finished" if rc == 0 else "failed"
+    # The supervisor is named by pid and start time: a pid the kernel gave
+    # to another process since, or a supervisor that exited unreaped, is no
+    # running job.
     pid = meta.get("supervisor_pid", 0)
-    if pid and _pid_alive(pid):
+    if pid and _pid_alive(pid, meta.get("supervisor_start")):
         return "running"
     return "aborted"  # supervisor gone without writing an exit code
 

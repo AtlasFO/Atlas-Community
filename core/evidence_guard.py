@@ -283,16 +283,34 @@ def _referenced_paths(cmd: list[str]) -> list[str]:
     return out
 
 
+# A live raw view's snapshot value: which daemon served it and which files
+# it read, so the second snapshot can tell the view stopping, restarting or
+# coming up from files appearing and disappearing. A stat tuple starts with
+# st_size, never with this word.
+_VIEW_MARK = "raw view"
+VIEW_CHANGED = "raw view changed"
+
+
+def _is_view(value: tuple | None) -> bool:
+    return isinstance(value, tuple) and value[:1] == (_VIEW_MARK,)
+
+
 def _add_stat(snap: dict[str, tuple | None], path: str) -> None:
     """The path's stat, or for a live read-only raw view of a disk container
-    (core.raw_views) the stats of the files its daemon reads: the view's own
-    stat carries the daemon's clock, its sources are the evidence."""
+    (core.raw_views) a marker of its daemon beside the stats of the files
+    that daemon reads: the view's own stat carries the daemon's clock, its
+    sources are the evidence."""
     try:
         from core.raw_views import view_sources
-        sources = view_sources(path)
+        served = view_sources(path)
     except Exception:  # noqa: BLE001 - when in doubt the path is compared
-        sources = None
-    for p in [path] if sources is None else sources:
+        served = None
+    if served is None:
+        snap[path] = _stat_key(path)
+        return
+    pid, files = served
+    snap[path] = (_VIEW_MARK, pid, tuple(files))
+    for p in files:
         snap[p] = _stat_key(p)
 
 
@@ -318,15 +336,31 @@ def snapshot_evidence_refs(cmd: list[str]) -> dict[str, tuple | None]:
 
 def evidence_changes(before: dict[str, tuple | None],
                      cmd: list[str]) -> list[dict[str, str]]:
-    """What changed among the snapshotted paths, as ``[{path, change}]``."""
+    """What changed among the snapshotted paths, as ``[{path, change}]``:
+    created, removed, modified, or VIEW_CHANGED for a raw view whose daemon
+    stopped, restarted or came up between the snapshots (its marker differs;
+    the files it brought into the second snapshot are not "created")."""
     after = snapshot_evidence_refs(cmd)
+    view_files = {f for v in after.values() if _is_view(v) for f in v[2]}
     changes: list[dict[str, str]] = []
     for path in sorted(set(before) | set(after)):
-        # A path the second snapshot did not reach (a view that stopped
-        # mid-command, a directory listed in another order) is read again.
-        b, a = before.get(path), after[path] if path in after else _stat_key(path)
+        b = before.get(path)
+        if path in after:
+            a = after[path]
+        else:
+            # A path the second snapshot did not reach (a view that stopped
+            # mid-command, a directory listed in another order) is read
+            # again the way it was read: a view as a view.
+            scratch: dict[str, tuple | None] = {}
+            _add_stat(scratch, path)
+            a = scratch.get(path)
         if b == a:
             continue
+        if _is_view(b) or _is_view(a):
+            changes.append({"path": path, "change": VIEW_CHANGED})
+            continue
+        if path not in before and path in view_files:
+            continue      # held open by the daemon that came up: it was there
         change = ("created" if b is None else
                   "removed" if a is None else "modified")
         changes.append({"path": path, "change": change})

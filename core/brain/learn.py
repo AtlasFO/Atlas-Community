@@ -562,10 +562,8 @@ def main(argv: list[str] | None = None) -> int:
     if usage_ledger.current().get("case_id"):
         usage_ledger.configure(command="brain_learn")
     else:
-        from core.paths import detect_case_id
-        case_path = Path(args.case).expanduser()
         usage_ledger.configure(
-            case_id=detect_case_id(case_path) or case_path.name,
+            **usage_ledger.case_fields(args.case),
             run_id="learn-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
             command="brain_learn")
 

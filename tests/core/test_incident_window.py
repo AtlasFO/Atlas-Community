@@ -197,6 +197,43 @@ def test_a_start_and_a_lead_written_to_the_minute_count():
     assert leading_time("Logon at 2031-03-10 10:00:00-05:00.") == "2031-03-10 15:00:00"
 
 
+def test_a_date_joined_to_its_time_in_prose_is_read_and_the_joined_forms_are_read_as_before():
+    # Every caller (claim_rows' time, so the spans; moment_inside, so a gap's close; the window, the map,
+    # the frontier, the dashboard) reads moments through these two, so each prose join reaches each of them.
+    from core.incident_window import leading_time, stated_times
+    for said, want in (("On 2031-03-04 at 11:40:00 UTC jane.doe created a task.", "2031-03-04 11:40:00"),
+                       ("on 2031-03-04 at 11:40 UTC", "2031-03-04 11:40:00"),
+                       ("2031-03-04, at 11:40:00Z", "2031-03-04 11:40:00"),
+                       ("2031-03-04 AT 11:40+01:00", "2031-03-04 10:40:00"),
+                       ("on 2031-03-04 at 09:00-10:30", "2031-03-04 09:00:00"),
+                       ("on 2031-03-04, 11:40 jane.doe created a task.", "2031-03-04 11:40:00"),
+                       ("am 2031-03-04 um 11:40 Uhr", "2031-03-04 11:40:00"),
+                       ("2031-03-04 / 11:40:00Z", "2031-03-04 11:40:00"),
+                       # The second time has no date of its own: not a moment.
+                       ("on 2031-03-04 (11:40:00 and 11:42:10)", "2031-03-04 11:40:00")):
+        assert stated_times(said) == [want] and leading_time(said) == want, said
+    assert stated_times("On 2031-03-04 at 11:00:00 and 2031-03-04 12:30:00") == ["2031-03-04 11:00:00",
+                                                                                 "2031-03-04 12:30:00"]
+    # A time with no date before it is not a moment; "at" before a full moment is the joined form; a date
+    # glued to a time with no join is not a moment.
+    assert stated_times("at 11:40 UTC") == [] and leading_time("at 11:40 UTC") == ""
+    assert stated_times("2031-03-04 at 2031-03-05 12:00") == ["2031-03-05 12:00:00"]
+    assert stated_times("2031-03-0411:40") == []
+    # The joined forms give what they gave.
+    for said, want in (("x at 2031-03-10T14:02Z.", ["2031-03-10 14:02:00"]),
+                       ("between 2031-03-10 09:00-10:30 and 2031-03-10 11:00:00.123Z",
+                        ["2031-03-10 09:00:00", "2031-03-10 11:00:00"]),
+                       ("2031-03-10 10:00+01:00 then 2031-03-10 10:00:00-05:00", ["2031-03-10 09:00:00",
+                                                                                 "2031-03-10 15:00:00"]),
+                       ("2031-03-10 only a date", [])):
+        assert stated_times(said) == want, said
+    # A claim dated only by the "at" join now has a time, so it bounds spans like any dated claim.
+    from core.review_rulings import claim_rows
+    node = {"id": "C1", "kind": "claim", "status": "new", "confidence": "LIKELY", "host": "CORP-FS01",
+            "statement": "On 2031-03-04 at 11:40:00 UTC jane.doe created a task on CORP-FS01."}
+    assert [r["time"] for r in claim_rows({"nodes": {"C1": node}, "edges": []})] == ["2031-03-04 11:40:00"]
+
+
 def _held_case(tmp_path, monkeypatch, evaluate_first):
     from core.claim_graph import mark_window_noted
     from core.execution_log import ExecutionLog
@@ -231,3 +268,42 @@ def test_an_evaluation_after_the_note_lets_the_start_count(tmp_path, monkeypatch
     evaluate()
     assert incident_window(load_graph(case))["hosts"]["CORP-WS01"][0][1] == cid
     assert incident_window(load_graph(case), case_dir=case)["hosts"]["CORP-WS01"][0][1] == cid
+
+
+def _node(statement, kind="claim", host="", status="new", rows=(), **extra):
+    return {"kind": kind, "status": status, "host": host, "statement": statement, "indicators": list(rows), **extra}
+
+
+def test_the_findings_moments_are_their_stated_and_typed_times_per_host():
+    from core.incident_window import finding_moments, finding_starts
+    graph = {"nodes": {
+        "C0001": _node("jane.doe logged on to CORP-WS01 at 2031-03-08 14:18:00, then again at 2031-03-08T16:00Z.",
+                       host="CORP-WS01", rows=[{"type": "account", "value": "jane.doe",
+                                                "first_seen": "2031-03-08 14:10:00", "seen_basis": "stated"},
+                                               {"type": "host", "value": "CORP-WS01",
+                                                "attacker_from": "2031-03-08 14:00:00"}]),
+        # The pattern reads no time here; the row's typed time anchors it.
+        "C0002": _node("On 2031-03-09 svc_backup copied the share.", host="CORP-FS01",
+                       rows=[{"type": "account", "value": "svc_backup", "last_seen": "2031-03-09 10:05:00",
+                              "seen_basis": "sightings"}]),
+        # About no one host: its times are every host's.
+        "C0003": _node("Files were encrypted from 2031-03-10 02:00:00 on.", kind="conclusion"),
+        # Its host rows name the hosts it is about.
+        "C0004": _node("Lateral movement at 2031-03-09 09:00:00.", rows=[{"type": "host", "value": "CORP-DC01"}]),
+        "C0005": _node("An older view at 2031-03-01 00:00:00.", host="CORP-WS01", status="superseded"),
+        "O0001": _node("Seen at 2031-03-02 00:00:00.", kind="observation", host="CORP-WS01"),
+    }}
+    assert finding_moments(graph) == {
+        "corp-ws01": ["2031-03-08 14:00:00", "2031-03-08 14:10:00", "2031-03-08 14:18:00", "2031-03-08 16:00:00"],
+        "corp-fs01": ["2031-03-09 10:05:00"], "": ["2031-03-10 02:00:00"], "corp-dc01": ["2031-03-09 09:00:00"]}
+    assert finding_starts(graph) == {"corp-ws01": "2031-03-08 14:18:00", "": "2031-03-10 02:00:00",
+                                     "corp-dc01": "2031-03-09 09:00:00"}
+
+
+def test_a_conclusion_is_about_the_hosts_of_its_bases():
+    from core.incident_window import finding_moments
+    graph = {"nodes": {
+        "C0001": _node("Beacon from CORP-WS01.", host="CORP-WS01"),
+        "N0001": _node("The beacon began at 2031-03-08 03:00:00.", kind="conclusion", basis_ids=["C0001"]),
+    }}
+    assert finding_moments(graph) == {"corp-ws01": ["2031-03-08 03:00:00"]}

@@ -481,15 +481,16 @@ def build_evidence_inventory(case_dir: str | os.PathLike) -> dict[str, Any]:
 
     from core.evidence_profile import (
         classify_path,
-        declared_kinds,
         ensure_evidence_profile,
         high_value_tabular_index,
         inside_text,
+        refuted_text,
+        known_kinds,
         present_class_set,
     )
 
     profile = ensure_evidence_profile(root, refresh=True)
-    declared = declared_kinds(root)
+    declared = known_kinds(root)
     present = sorted(present_class_set(profile))
     absent = list(profile.get("absent_classes") or [])
     samples = profile.get("samples") or {}
@@ -572,6 +573,8 @@ def build_evidence_inventory(case_dir: str | os.PathLike) -> dict[str, Any]:
         "present_classes": present,
         "absent_classes": absent,
         "inside_images": {cls: inside_text(n) for cls, n in sorted((profile.get("inside_images") or {}).items())},
+        **({"named_as_text": {cls: refuted_text(cls, n) for cls, n in sorted(profile["named_as_text"].items())}}
+           if profile.get("named_as_text") else {}),
         "counts": counts,
         "samples_by_class": samples,
         "high_value_parsed": high_value,

@@ -499,6 +499,23 @@ def test_a_bare_question_id_or_an_answered_part_takes_only_a_finding_that_answer
     assert ap.out["findings"] == 2
 
 
+def test_an_answered_part_asking_for_several_takes_a_belief_listing_several_as_support(env):
+    from core import request_parts as rp
+    from core.claim_graph import add_claim
+    case, log, m = env
+    agent = _GraphAgent([])
+    agent.case = case
+    ap = SubmitApplier(agent, case, m, _item(log), "join_hit")
+    text = "C2 — which C2 domains were contacted."
+    task = {"id": "task-0002", "text": text, "parts": rp.split_request(text)}
+    task["parts"][0].update(status="answered", claim_ids=["C0001"])
+    two = add_claim(case, "Beacons went to a.example.com and b.example.net.", host="CORP-WS01",
+                    enforce_validation=False)["node_id"]
+    none = add_claim(case, "The host keeps a backup agent.", host="CORP-WS01", enforce_validation=False)["node_id"]
+    assert ap._answers(two, task, task["parts"][0])
+    assert not ap._answers(none, task, task["parts"][0])
+
+
 def test_the_evidence_fits_the_evaluators_window_with_the_statement_counted(env, monkeypatch):
     from agent import frontier as F
     from core.model_context import derived_context_chars
@@ -1598,3 +1615,158 @@ def test_a_record_that_cannot_be_written_never_touches_the_submit_and_no_hold_ta
     for where in (_map_text(m), json.dumps(agent.records, default=str), json.dumps(ap.out, default=str),
                   json.dumps(args, default=str)):
         assert "_held" not in where and "held_by" not in where
+
+
+def test_an_untimed_attacker_label_on_an_account_the_brief_states_benign_is_sent_back_once(env):
+    """When the attacker took over what the brief states as the user's
+    decides the window: never assumed, sent back once with no time offered
+    (a basis quotes the owner's earlier rows too); the resent submit is
+    taken as it comes, a final submit at once, and a timed label is never
+    held."""
+    case, log, m = env
+    m.label(f"e:{m.upsert_entity('account', 'jane.doe')}", "benign", [], note="stated by the brief",
+            claim_id=IM.BRIEF, _by=IM.BRIEF)
+    assert m.brief_label("account", "jane.doe", "CORP-WS01") == "benign" and m.brief_label("host", "CORP-WS01") == ""
+    untimed = [{"ref": {"kind": "account", "value": "jane.doe", "host": "CORP-WS01"}, "label": "attacker",
+                "why": "from 2031-03-10 13:58:00 on the session came from the attacker's address",
+                "basis": [{"call_id": 12, "quote": "2031-03-10 08:01:55 logon user jane.doe"},
+                          {"call_id": 12, "quote": "2031-03-10 13:58:00 logon from 203.0.113.7 user jane.doe"}]},
+               *[lab for lab in _LABELS if lab["ref"]["kind"] != "account"]]
+    submit = {"findings": [_FINDING], "labels": untimed}
+    agent = _Agent([{"success": True, "claim_id": "C0001"}])
+    ap = SubmitApplier(agent, case, m, _item(log), "join_hit")
+    reply = ap(submit, _run(), False)
+    assert reply.startswith("refused: the brief states account jane.doe as the owner's, and this submit labels it "
+                            "attacker") and "attacker_from on that label" in reply
+    assert not any(s in reply for s in ("08:01:55", "13:58:00", "203.0.113.7", "svc_kit"))
+    assert "nothing tells the owner's activity from the attacker's; a time written in why is not read" in reply
+    assert reply.endswith("Nothing of this submit was recorded.")
+    assert agent.records == [] and ap.out["findings"] == 0
+    assert ap(submit, _run(), False) is None and agent.records[0][0] == "misc.record_finding"
+    assert {"type": "account", "value": "jane.doe", "side": "attacker"} in agent.records[0][1]["indicators"]
+    final = SubmitApplier(_Agent([{"success": True, "claim_id": "C0002"}]), case, m, _item(log), "join_hit")
+    assert final(submit, _run(), True) is None and final.out["findings"] == 1
+    timed = SubmitApplier(_Agent([{"success": True, "claim_id": "C0003"}]), case, m, _item(log), "join_hit")
+    assert timed({"findings": [_FINDING], "labels": _LABELS}, _run(), False) is None and timed.out["findings"] == 1
+
+
+def test_the_takeover_gate_reads_the_brief_by_identity_and_names_each_value_once(env):
+    """A host-local account the brief states is that host's only; a
+    host-less one is the same account on every host. Two values are named
+    in the plural, a value labelled twice once."""
+    from agent.frontier import takeover_reply
+    case, log, m = env
+    for value in ("CORP-WS01\\administrator", "jane.doe", "CORP-WS01"):
+        kind = "host" if value == "CORP-WS01" else "account"
+        m.label(f"e:{m.upsert_entity(kind, value)}", "benign", [], note="stated by the brief",
+                claim_id=IM.BRIEF, _by=IM.BRIEF)
+    assert m.brief_label("account", "CORP-WS01\\administrator") == "benign"
+    assert m.brief_label("account", "CORP-WS02\\administrator") == ""
+    assert m.brief_label("account", "CORP-WS01\\jane.doe") == "benign"
+
+    def lab(kind, value):
+        return {"ref": {"kind": kind, "value": value}, "label": "attacker", "basis": [{"call_id": 12, "quote": "x"}]}
+    assert takeover_reply(m, str(case), [lab("account", "CORP-WS02\\administrator")]) == ""
+    both = takeover_reply(m, str(case), [lab("account", "jane.doe"), lab("host", "CORP-WS01"),
+                                         lab("host", "CORP-WS01")])
+    assert "states account jane.doe; host CORP-WS01 as " in both and both.count("CORP-WS01") == 1
+    assert "this submit labels each attacker" in both and "attacker_from on each of these labels" in both
+
+
+def test_a_host_pass_whose_arrival_anchors_its_host_is_not_sent_back_for_its_untimed_host_label(env):
+    """An untimed attacker label on the pass's own host, which the brief
+    states benign: a strong arrival, in this submit or recorded before,
+    states the host's start, so the gate passes over it; a possible
+    arrival, which anchors nothing, or none does not."""
+    case, log, m = env
+    m.label(f"e:{m.upsert_entity('host', 'CORP-WS02')}", "benign", [], note="stated by the brief",
+            claim_id=IM.BRIEF, _by=IM.BRIEF)
+    host = {"ref": {"kind": "host", "value": "CORP-WS02"}, "label": "attacker",
+            "basis": [{"call_id": 12, "quote": "logon from 203.0.113.7"}]}
+    anchor = {"statement": "The attacker first acted on CORP-WS02 at 2031-03-10 14:00:00.", "confidence": "likely",
+              "attacker_from": "2031-03-10 14:00:00", "basis": [{"call_id": 12, "quote": "logon from 203.0.113.7"}]}
+    sent = "refused: the brief states host CORP-WS02 as "
+
+    def pass_(n):
+        return SubmitApplier(_Agent([{"success": True, "claim_id": f"C00{n}"}] * 2), case, m,
+                             _item(log, "host_pass", "CORP-WS02"), "host_pass")
+    assert not str(pass_(91)({"arrival": {"anchor": anchor}, "labels": [host]}, _run(), False) or "").startswith(sent)
+    weak = {"arrival": {"anchor": {**anchor, "confidence": "possible"}}, "labels": [host]}
+    assert pass_(92)(weak, _run(), False).startswith(sent)
+    assert pass_(93)({"partial": True, "labels": [host]}, _run(), False).startswith(sent)
+    ap = pass_(94)
+    ap({"partial": True, "arrival": {"anchor": anchor}}, _run(), False)
+    assert any(r["arrival"] for r in ap.recorded)
+    assert not str(ap({"partial": True, "labels": [host]}, _run(), False) or "").startswith(sent)
+
+
+def test_a_view_cell_holding_a_quote_maps_copied_as_shown_or_unescaped(env):
+    """The JSON view escapes a cell's double quote; a copy of the row as
+    shown (\\" kept) or unescaped names the saved row, and a cell ending in
+    a backslash, the row's last, maps as well."""
+    case, log, m = env
+    cmd = 'cmd /c "C:\\Tools\\kit.exe" -q'
+    _OUT[24] = json.dumps({"rows": [{"Computer": "CORP-WS01", "CommandLine": cmd},
+                                    {"Computer": "CORP-WS01", "CommandLine": "dir C:\\Users\\Public\\"}]})
+    view = {"tool": "table.table_grep", "same_in_every_returned_row": {"Computer": "CORP-WS01"},
+            "rows": [f"#1 {cmd}", "#2 dir C:\\Users\\Public\\"]}
+    shown = "{\n" + ",\n".join(json.dumps(k) + ": " + json.dumps(v) for k, v in view.items()) + "\n}"
+    ap = SubmitApplier(_Agent([]), case, m, _item(log), "join_hit")
+    run = SimpleNamespace(calls=[24], seen={24: shown})
+    kept, _q = ap._basis([{"call_id": 24, "quote": json.dumps(f"#1 {cmd}")[1:-1]},                   # as shown
+                          {"call_id": 24, "quote": f"#1 {cmd}"},                                      # unescaped
+                          {"call_id": 24, "quote": "\"#2 dir C:\\\\Users\\\\Public\\\\\""}], run)
+    assert [k["row_ref"] for k in kept] == ["24#R1", "24#R1", "24#R2"], ap.out["dropped"]
+    _OUT.pop(24)
+
+
+def test_a_shared_cell_ending_in_a_backslash_maps_from_a_decoded_or_shown_copy(env):
+    """The view's line of cells every row shares holds a folder that ends
+    in a backslash; the model's copy of that line, decoded (one backslash
+    before the cell's closing quote) or as shown, names a saved row."""
+    case, log, m = env
+    folder = "C:\\Users\\Public\\"
+    _OUT[24] = json.dumps({"rows": [{"Dir": folder, "Name": "a.exe"}, {"Dir": folder, "Name": "b.exe"}]})
+    view = {"tool": "table.table_grep", "same_in_every_returned_row": {"Dir": folder},
+            "rows": ["#1 a.exe", "#2 b.exe"]}
+    shown = "{\n" + ",\n".join(json.dumps(k) + ": " + json.dumps(v) for k, v in view.items()) + "\n}"
+    for quote in ('same_in_every_returned_row: {"Dir": "' + folder + '"}',               # decoded
+                  'same_in_every_returned_row: {"Dir": ' + json.dumps(folder) + "}"):    # as shown
+        ap = SubmitApplier(_Agent([]), case, m, _item(log), "join_hit")
+        kept, _q = ap._basis([{"call_id": 24, "quote": quote}], SimpleNamespace(calls=[24], seen={24: shown}))
+        assert [k["row_ref"] for k in kept] == ["24#R1"], (quote, ap.out["dropped"])
+    _OUT.pop(24)
+
+
+def test_a_view_link_that_would_take_a_printed_values_place_is_refused_and_noted_as_returned(env, monkeypatch):
+    """A view's part is named whatever its state. When it prints a value
+    and the recorded finding gives the part none, the task tool refuses the
+    link, the part keeps holder and value, and the item's note and reply
+    carry that refusal as returned, cut only by their own limits."""
+    from core import claim_graph as cg
+    from core.investigation_tasks import load_tasks, update_task
+    case, log, m = env
+
+    def claim(text, tier):
+        return cg.add_claim(case, statement=text, confidence=tier, host="CORP-WS01",
+                            enforce_validation=False)["node_id"]
+    weak = claim("The beacon on CORP-WS01 may have connected to 203.0.113.5.", "SUSPECTED")
+    other = claim("203.0.113.5 is not shown to be a beacon destination; the connection was made by "
+                  "ExampleUpdate.exe.", "LIKELY")
+    (case / ".atlas" / "investigation_tasks.json").write_text(json.dumps({"tasks": [
+        {"id": "task-0001", "text": "Which IP address did the beacon connect to?", "status": "answered",
+         "related_claim_ids": [weak],
+         "parts": [{"id": "p1", "text": "Which IP address did the beacon connect to", "type": "ip", "kind": "value",
+                    "typed_by": "table", "status": "answered", "claim_ids": [weak], "value": "203.0.113.5",
+                    "value_from": weak, "limitation": {}}]}]}), encoding="utf-8")
+    monkeypatch.setattr(m, "views", lambda open_only=False: [
+        {"view_id": 3, "task_id": "task-0001", "part_id": "p1", "spec": {}, "rows": []}])
+    item = log.add_work_item("view_row_opened", ["task-0001"], "", None, "row open",
+                             source_ref={"kind": "view_row", "view_id": 3, "row_key": "CORP-WS01"})
+    ap = SubmitApplier(_Agent([]), case, m, item, "view_row_opened")
+    before = load_tasks(case)["tasks"][0]
+    direct = update_task(case, "task-0001", parts={"p1": {"claim_ids": [other]}})
+    assert direct["gate"] == "task_part_unsupported" and "would leave the part without its value" in direct["error"]
+    assert ap._link(other) == f"it does not answer task-0001: {direct['error'][:400]}"
+    assert ap.out["notes"][-1] == f"link {other} to task-0001: {direct['error']}"[:300]
+    assert load_tasks(case)["tasks"][0] == before

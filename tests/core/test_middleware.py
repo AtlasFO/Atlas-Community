@@ -586,3 +586,141 @@ class TestWatchdogTimeoutIsNoFailedRead:
         assert cut["success"] is False and cut.get("timed_out") is True and not failed_read_attempt(cut)
         plain = self._entry(tmp_path, {"success": False, "error": "cannot parse the header"})
         assert plain.get("timed_out") in (None, False) and failed_read_attempt(plain)
+
+
+# ── the tables a call wrote are joined to the index when its result returns ──
+
+_IMG = "evidence/images/CORP-WS01.raw"
+_EVTX_CSV = ("TimeCreated,EventId,Channel,Computer,SourceFile\n"
+             "2031-01-01 00:00:01,4624,Security,CORP-WS01,C:\\Windows\\System32\\winevt\\Logs\\Security.evtx\n")
+_MFT_CSV = ("EntryNumber,ParentPath,FileName,FileSize,IsDirectory\n"
+            "0,.,$MFT,4096,False\n"
+            "70,.\\Windows,BOOTLOG.TXT,10,False\n"
+            "200,.\\Windows\\Prefetch,TOOLX.EXE-1A2B3C4D.pf,20000,False\n")
+
+
+@pytest.fixture
+def indexed_case(tmp_path, monkeypatch):
+    """A case whose index lists one image, its trace live, the index on and
+    the IOC flags off (both "0": unset, a flag is on), so no attribution
+    ledger is kept."""
+    import json
+    from core import contents_index as ci
+    from core import coverage_ledger as cl
+    from core.execution_log import ExecutionLog
+    monkeypatch.setenv("ATLAS_CONTENTS_INDEX", "1")
+    monkeypatch.setenv("ATLAS_IOC_SIGHTINGS", "0")
+    monkeypatch.setenv("ATLAS_IOC_ECHO_FREE", "0")
+    root = tmp_path / "CASE-A"
+    for sub in ("evidence/images", ".atlas", "analysis/exports"):
+        (root / sub).mkdir(parents=True)
+    (root / _IMG).write_bytes(b"\0" * (2 << 20))
+    (root / ".atlas" / "evidence_inventory.json").write_text(json.dumps({"complete": True, "summary": {}}),
+                                                            encoding="utf-8")
+    cl.build_coverage_ledger(root)
+    log = ExecutionLog()
+    log.configure("CASE-A", str(root / "analysis" / "CASE-A_trace.json"), save_session=False)
+    monkeypatch.setattr("core.execution_log.log", log)
+    con = ci._connect(root, create=True)
+    ci._insert_entries(con, "CORP-WS01", _IMG, [
+        {"path": "Windows/System32/winevt/Logs/Security.evtx", "name": "Security.evtx", "inode": "200-128-1",
+         "volume": 0, "size": 100},
+        {"path": "Windows/Prefetch/TOOLX.EXE-1A2B3C4D.pf", "name": "TOOLX.EXE-1A2B3C4D.pf", "inode": "201-128-1",
+         "volume": 0, "size": 20000}], "image")
+    ci._meta_set(con, f"image:{_IMG}", {"listed": 1, "complete": 1, "host": "CORP-WS01", "volumes": [0]})
+    con.commit()
+    con.close()
+    monkeypatch.chdir(root)
+    return root, log
+
+
+def _call_writing(root, log, text: str, name: str):
+    """One middleware call whose body writes a CSV under the exports and
+    returns it as output_paths, with the executor's entry as the family does."""
+    from core.middleware import NarrationMiddleware
+
+    async def call_next(_ctx):
+        p = root / "analysis" / "exports" / name
+        p.write_text(text, encoding="utf-8")
+        cid = log.record_tool_call(f"fls {root / _IMG}", True, False, 0, 0)
+        return {"success": True, "_atlas_call_id": cid, "output_paths": [str(p)]}
+    msg = MagicMock(arguments={"image": _IMG})
+    msg.name = "tsk_tsk_fls"
+    msg.model_copy = MagicMock(return_value=msg)
+    ctx = MagicMock(message=msg)
+    ctx.copy = MagicMock(return_value=ctx)
+    return asyncio.run(NarrationMiddleware().on_call_tool(ctx, call_next))
+
+
+def test_a_table_a_call_wrote_is_registered_from_its_output_paths_with_the_ioc_flags_off(indexed_case):
+    """(f3) The result's output_paths register the table: its sources exist
+    for the next query, without the attribution ledger."""
+    from contextlib import closing
+    from core import contents_index as ci
+    root, log = indexed_case
+    _call_writing(root, log, _EVTX_CSV, "CORP-WS01.csv")
+    with closing(ci._connect(root)) as con:
+        assert con.execute("SELECT format FROM exports WHERE path = ?",
+                           ("analysis/exports/CORP-WS01.csv",)).fetchone()[0] == "evtxecmd"
+        assert con.execute("SELECT COUNT(*) FROM sources WHERE export = ? AND entry_id IS NOT NULL",
+                           ("analysis/exports/CORP-WS01.csv",)).fetchone()[0] == 1
+
+
+def test_the_ledger_holds_the_producing_call_before_the_registration_runs_off_the_loop(indexed_case, monkeypatch):
+    """(f3, C5) With the IOC flags on, the attribution ledger names the
+    call before register_exports runs (so a volume listing finds its
+    volume), and the registration runs in a worker thread, never on the
+    event loop, yet before the result returns."""
+    import threading
+    from core import contents_index as ci
+    from core import provenance as P
+    root, log = indexed_case
+    monkeypatch.setenv("ATLAS_IOC_SIGHTINGS", "1")
+    P.reset_cache()
+    seen: dict = {}
+
+    def fake_register(case, paths):
+        seen["ledger"] = P.load_ledger(root).get("analysis/exports/CORP-WS01.csv")
+        seen["thread"] = threading.current_thread()
+        seen["paths"] = sorted(paths)
+        return []
+    monkeypatch.setattr(ci, "register_exports", fake_register)
+    _call_writing(root, log, _EVTX_CSV, "CORP-WS01.csv")
+    assert seen["paths"] == [str(root / "analysis" / "exports" / "CORP-WS01.csv")]
+    assert seen["ledger"]["call"] == log._entries[-1]["call_id"] and seen["ledger"]["class"] == "derived"
+    assert seen["thread"] is not threading.main_thread()
+
+
+def test_a_volume_listing_without_its_producing_call_waits_for_the_start_build(indexed_case):
+    """With the IOC flags off no ledger names the call that wrote an
+    MFTECmd table, so it is not registered at result time: no volume rows
+    (a listed image's files would be shown as uncollected), no export, no
+    fingerprint, so the start build scans it as today. (At the default
+    flags: tests/core/test_mount_read_credit.py.)"""
+    from contextlib import closing
+    from core import contents_index as ci
+    from core import provenance as P
+    root, log = indexed_case
+    P.reset_cache()
+    _call_writing(root, log, _MFT_CSV, "mft.csv")
+    assert P.load_ledger(root).get("analysis/exports/mft.csv") is None
+    with closing(ci._connect(root)) as con:
+        assert con.execute("SELECT COUNT(*) FROM entries WHERE origin = 'volume'").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0
+        assert ci._meta_get(con, "export:analysis/exports/mft.csv") == {}
+
+
+def test_a_wrong_input_kind_refusal_names_its_gate_and_the_trace_reads_it_as_one(tmp_path):
+    """Every wrong-kind builder writes the gate key, so the trace class is
+    the gate's from the payload alone (no failure-class special case)."""
+    from core.input_kind import refuse_non_bodyfile, refuse_non_ese, refuse_non_mft
+    from core.middleware import _app_level_failure
+    blob = tmp_path / "notes.txt"
+    blob.write_text("plain words, no record\n" * 50, encoding="utf-8")
+    for r in (refuse_non_mft(str(blob)), refuse_non_bodyfile(str(blob)), refuse_non_ese(str(tmp_path / "absent.dat"))):
+        assert r and r["success"] is False and r["gate"] == "wrong_input_kind"
+        msg, cls = _app_level_failure(r)
+        assert cls == "gate_refusal" and msg.startswith("[wrong_input_kind] ")
+    # A failure class without a gate is that class, never a gate refusal.
+    assert _app_level_failure({"success": False, "error": "e", "failure_class": "wrong_input_kind"})[1] == \
+        "wrong_input_kind"

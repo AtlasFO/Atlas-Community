@@ -962,6 +962,162 @@ class TestTheBeliefThatAnswersThisQuestionLeadsIt:
         assert ans["conclusion_lead"] and ans["lead"].startswith("The attacker accessed CORP-FS01")
 
 
+_D1, _D2 = "2031-03-04", "2031-03-06"
+
+
+def _dated(*statements):
+    return [_belief(i, s) for i, s in enumerate(statements, 1)]
+
+
+class TestTheSpanReadsTheTimeAStatementStates:
+    """One time per belief, in the most precise form it states: a full
+    timestamp, else a clock the sentence joins to a day, else a day
+    standing alone; the first by position within a form."""
+
+    @pytest.mark.parametrize("text, stamp", [
+        (f"jane.doe logged on at 09:30 UTC on {_D1}.", f"{_D1} 09:30:00 UTC"),
+        (f"A task ran at 9:30 on {_D1}", f"{_D1} 09:30:00"),
+        (f"The session ended on {_D1} at 09:30:11 UTC.", f"{_D1} 09:30:11 UTC"),
+        (f"jane.doe hat sich um 09:30 Uhr (UTC) am {_D1} angemeldet.", f"{_D1} 09:30:00 UTC"),
+        (f"Die Sitzung endete am {_D1} um 7:05 Uhr.", f"{_D1} 07:05:00"),
+        (f"The archive was written at 09:30Z on {_D1}.", f"{_D1} 09:30:00 UTC"),
+        # a port or a hardware address before the clock is no clock
+        (f"A session from 10.0.0.5:443 reached CORP-WS01:22 at 09:30 on {_D1}", f"{_D1} 09:30:00"),
+        (f"The adapter 00:11:22:33:44:55 joined at 09:30 on {_D1}", f"{_D1} 09:30:00"),
+        (f"The transfer began on {_D1} at 08:00 and ended at 09:30", f"{_D1} 08:00:00"),
+    ])
+    def test_a_clock_joined_to_a_day_is_read(self, text, stamp):
+        assert syn._stated_time(text) == stamp
+
+    @pytest.mark.parametrize("text", [
+        f"The agent was installed on {_D1}.", f"Installed ({_D1}), then idle", f"Am {_D1}: Dienst angelegt"])
+    def test_a_day_standing_alone_gives_the_day(self, text):
+        assert syn._stated_time(text) == _D1
+
+    @pytest.mark.parametrize("text", [
+        f"The archive backup-{_D1}.zip was read", f"The log {_D1}.log was read",
+        f"Files under logs/{_D1}/ were listed", f"Build {_D1}-1 ran", f"Update KB{_D1} is installed",
+        "The value 2031-13-45 was seen", "d/d 1234-128-1:", "Nothing dated."])
+    def test_a_day_inside_a_name_and_a_date_no_calendar_has_state_no_time(self, text):
+        assert syn._stated_time(text) == ""
+
+    @pytest.mark.parametrize("text", [
+        f"jane.doe logged on at 9:30 PM on {_D1}",                    # a 12-hour clock is not read
+        f"jane.doe logged on on {_D1} at 9:30 PM",
+        f"The transfer ran 09:00-10:30 on {_D1}",                     # the end of a range
+        f"The transfer ran 09:00–10:30 on {_D1}",
+        f"The transfer ran between 08:00 and 09:30 UTC on {_D1}",
+        f"The transfer ran from 08:00 to 09:30 on {_D1}",
+        f"Die Übertragung lief von 08:00 bis 09:30 Uhr am {_D1}",
+        f"jane.doe logged on at 25:99 on {_D1}",                      # no clock a day has
+        f"jane.doe logged on at 08:00 and again at 17:00 on {_D1}",   # not the first clock the text states
+        f"Anmeldungen um 09:00 und um 10:00 am {_D1}",
+        f"Logons at 08:00, 09:00 and 17:00 on {_D1}",
+        f"The service stopped at 08:00. It restarted at 09:15 on {_D1}.",
+        f"Anmeldungen z. B. um 08:00 und ca. 10:00 am {_D1}",
+        f"The service stopped at 08:00; on {_D1} at 09:15 it restarted",
+        f"Der Dienst lief um 14:00 Uhr UTC+02:00 am {_D1}",           # a zone offset is no clock
+        f"The task ran at 09:30 UTC+01:00 on {_D1}",
+        f"The task ran at 09:30 +00:00 on {_D1}",
+        f"The host clock was set to UTC+02:00 on {_D1}",
+        f"The host clock was set to UTC-05:00 on {_D1}",
+        f"The host clock was set to UTC\u221205:00 on {_D1}",
+        f"A session reached CORP-WS01:22 on {_D1}",                    # a port after a host name
+    ])
+    def test_a_clock_that_binds_nothing_keeps_the_day_only(self, text):
+        assert syn._stated_time(text) == _D1
+
+    def test_a_range_gives_the_day_it_is_joined_to(self):
+        assert syn._stated_time(f"The account was created on {_D1}; the transfer ran 09:00-10:30 on {_D2}.") == _D2
+
+    def test_the_first_join_by_position_wins_across_both_shapes(self):
+        text = f"On {_D1} at 09:30 a task was created; at 17:00 on {_D2} it was deleted."
+        assert syn._stated_time(text) == f"{_D1} 09:30:00"
+
+    def test_a_full_timestamp_is_read_as_the_record_validator_reads_it(self):
+        from core.forensic_citation import normalize_timestamp
+        after_a_day = f"Staged on {_D1}; the archive left at {_D2} 02:10:00."
+        for text in (f"A task was created at {_D1} 09:30:00 UTC.", f"Seen {_D1}T09:30Z in the log", after_a_day):
+            assert syn._stated_time(text) == normalize_timestamp(text) != ""
+        assert syn._stated_time(after_a_day) == f"{_D2} 02:10:00"
+
+    def test_each_end_of_the_span_prints_at_its_own_precision(self):
+        assert syn._timespan(_dated(f"Installed on {_D1}.")) == _D1
+        assert syn._timespan(_dated(f"Installed on {_D1}.", f"A task ran at {_D1} 09:30:00")) == _D1
+        assert syn._timespan(_dated(f"A task ran at {_D1} 09:30:00", f"Removed on {_D2}.")) == f"{_D1} 09:30:00 → {_D2}"
+        assert syn._timespan(_dated(f"Installed on {_D1}.", f"Ran at {_D2} 17:00:00", f"Ran at {_D2} 08:00")) \
+            == f"{_D1} → {_D2} 17:00:00"
+        assert syn._timespan(_dated(f"Ran at {_D1} 09:30:00", f"Ran at {_D2} 08:00", f"Removed on {_D2}")) \
+            == f"{_D1} 09:30:00 → {_D2}"
+        assert syn._timespan(_dated(f"Logon at 09:30 UTC on {_D1}.", f"Logoff at 17:05 UTC on {_D1}.")) \
+            == f"{_D1} 09:30:00 UTC → {_D1} 17:05:00 UTC"
+        assert syn._timespan(_dated("Nothing dated.")) == ""
+
+    @pytest.mark.parametrize("language, on", [("en", "on"), ("de", "auf")])
+    def test_an_overview_over_date_only_statements_opens_with_its_days(self, language, on):
+        a = syn.synthesize_answer("What happened on CORP-WS01?", _dated(
+            f"A scheduled task Updater was created on {_D1}.", f"Data was staged in C:\\Temp\\out.7z on {_D2}."),
+            chronological=True, max_points=4, language=language)
+        assert a["timespan"] == f"{_D1} → {_D2}"
+        assert a["text"].startswith(f"{_D1} → {_D2} {on} CORP-WS01: ")
+
+
+class TestTheGapWordsFollowTheAnswersLanguage:
+    """What was not examined is said in the answer's language; the English
+    words are part of the scaffold's fingerprint and stay as they are."""
+
+    def test_the_english_gap_verdict_and_sentence_are_unchanged(self):
+        a = syn.synthesize_answer("Any exfiltration?", [GAP_CLAIM])
+        assert a["verdict"] == "Not established — required evidence was never examined"
+        assert a["lead"] == a["verdict"] + "."
+        assert a["text"] == (a["lead"] + " This answer is limited: 1 area(s) of evidence "
+                             "were not examined (listed below) and could change it.")
+
+    def test_a_german_answer_states_its_gap_in_german(self):
+        a = syn.synthesize_answer("Wurden Daten abgezogen?", [GAP_CLAIM, STAGING_CLAIM], language="de")
+        assert a["text"].endswith("Diese Antwort ist eingeschränkt: 1 Bereich(e) der Beweismittel wurden nicht "
+                                  "untersucht (unten aufgeführt) und könnten die Antwort ändern.")
+        assert "This answer is limited" not in a["text"]
+
+    def test_a_gap_only_german_answer_is_german_and_stays_deterministic(self, tmp_path, monkeypatch):
+        a = syn.synthesize_answer("Wurden Daten abgezogen?", [GAP_CLAIM], language="de")
+        for key in ("verdict", "lead", "text"):
+            assert a[key].startswith("Nicht geklärt — die erforderlichen Beweismittel wurden nie untersucht"), key
+        assert "Not established" not in a["text"] and syn.answer_is_only_gaps(a)
+        monkeypatch.setattr(providers, "resolve", lambda *args, **kw: pytest.fail("no provider is resolved"))
+        assert syn.synthesize_answer_text(tmp_path, "t1", "Wurden Daten abgezogen?", a, "de") == a["text"]
+
+
+def test_a_german_case_reads_the_reports_scaffold_on_the_dashboard(tmp_path):
+    """The dashboard builds the scaffold in the report's language: the same
+    words give the same fingerprint, so the card finds the text the report
+    cached and says what the report says."""
+    from core.case_config import set_report_language
+    from dashboard import read_models as rm
+
+    case = tmp_path / "case"
+    case.mkdir()
+    set_report_language(case, "de")
+    q = "Hat sich jane.doe an CORP-WS01 angemeldet?"
+    graph = {"_case_dir": str(case), "nodes": {
+        "C0001": {"id": "C0001", "kind": "claim", "status": "new", "confidence": "LIKELY", "host": "CORP-WS01",
+                  "statement": f"jane.doe hat sich am {_D1} um 09:30 Uhr an CORP-WS01 angemeldet (Logon Typ 10)."},
+        "C0002": {"id": "C0002", "kind": "claim", "status": "new", "confidence": "LIKELY", "host": "CORP-WS01",
+                  "statement": f"Die Sitzung von jane.doe auf CORP-WS01 endete am {_D1}."},
+        "C0006": dict(GAP_CLAIM, kind="claim"),
+    }}
+    task = {"id": "t1", "text": q, "status": "answered", "related_claim_ids": ["C0001", "C0002"]}
+    report = syn.answer_for_task(task, graph, {}, language="de", questions=[q])
+    assert report["text"].startswith("Ja — ")
+    assert report["text"] != syn.answer_for_task(task, graph, {}, questions=[q])["text"]
+    assert rm.derive_task_answer(task, graph, [q])["summary"] == report["text"]
+    written = report["lead"] + " Die Sitzung endete am selben Tag."
+    syn._save_cache(str(case), {"t1": {"text": written, "fingerprint": syn.scaffold_fingerprint(report)}})
+    assert rm.derive_task_answer(task, graph, [q])["summary"] == written
+    unread = {"id": "t2", "text": "Wurden Daten abgezogen?", "status": "partial", "related_claim_ids": ["C0006"]}
+    assert rm.derive_task_answer(unread, graph, [q, unread["text"]])["verdict"].startswith("Nicht geklärt")
+
+
 def test_the_answer_reads_the_part_bindings_before_the_task_links():
     """A close that bound a part to the answering belief while the task's
     links point at a belief about the excluded thing must still answer with
@@ -1000,3 +1156,476 @@ def test_the_persistence_vocabulary_needs_the_word_service():
     assert speaks_to(question, "A service named SyncHelper was created on CORP-WS03 to start SyncServiceHost.exe at boot.")
     assert speaks_to(question, "The ServiceDll value of the netsvcs group on CORP-WS03 points at a dropped DLL.")
     assert speaks_to(question, "Der Dienst SyncHelper wurde auf CORP-WS03 angelegt.")
+
+
+class TestAYesNoAnswerWritesItsVerdictOnce:
+    """A headline that opens with the renderer's verdict is the lead as
+    written. One that opens with the opposite word, a determiner or a
+    quotation keeps the renderer's word, and the weak lead keeps its
+    prefix."""
+
+    Q = "Was data exfiltrated from CORP-WS01?"
+    Q_DE = "Wurden Daten von CORP-WS01 exfiltriert?"
+    FACT = "data was exfiltrated from CORP-WS01 to 203.0.113.7 over FTP."
+
+    @staticmethod
+    def _lead(question, statement, language="en"):
+        nodes = [_belief(1, statement, confidence="CONFIRMED")]
+        return syn.synthesize_answer(question, nodes, language=language)["lead"]
+
+    @pytest.mark.parametrize("sep", [", ", " - ", " \u2014 ", ": "])
+    def test_a_headline_that_opens_with_yes_is_the_lead_as_written(self, sep):
+        statement = "Yes" + sep + self.FACT
+        lead = self._lead(self.Q, statement)
+        assert lead == statement
+        assert lead.count("Yes") == 1
+
+    @pytest.mark.parametrize("statement", [
+        "Ja, Daten wurden von CORP-WS01 per FTP an 203.0.113.7 exfiltriert.",
+        "Yes, data was exfiltrated from CORP-WS01 to 203.0.113.7 over FTP.",
+    ])
+    def test_a_german_report_reads_the_verdict_in_either_language(self, statement):
+        lead = self._lead(self.Q_DE, statement, "de")
+        assert lead == statement
+        assert "Ja \u2014" not in lead
+
+    @pytest.mark.parametrize("question, statement, language", [
+        (Q, "No, no exfiltration from CORP-WS01 was found in the proxy logs.", "en"),
+        (Q, "No. Exfiltration from CORP-WS01 was not found in the proxy logs.", "en"),
+        (Q_DE, "Nein, es wurde keine Exfiltration von CORP-WS01 gefunden.", "de"),
+    ])
+    def test_an_absence_headline_that_opens_with_no_is_the_lead_as_written(self, question, statement, language):
+        assert self._lead(question, statement, language) == statement
+
+    def test_a_determiner_is_no_verdict(self):
+        assert self._lead(self.Q, "No exfiltration from CORP-WS01 was found in the proxy logs.") == (
+            "No \u2014 no supporting evidence was found; No exfiltration from CORP-WS01 was found in the proxy logs.")
+
+    def test_an_opposite_word_stays_beside_the_renderers(self):
+        """The renderer cannot judge which word holds, so it drops neither."""
+        assert self._lead(
+            self.Q, "No, data was exfiltrated from CORP-WS02, and CORP-WS01 only staged it for exfiltration.") == (
+            "Yes \u2014 No, data was exfiltrated from CORP-WS02, and CORP-WS01 only staged it for exfiltration.")
+        assert self._lead(
+            self.Q, "Yes, the logs are complete: no evidence of exfiltration from CORP-WS01 was found.") == (
+            "No \u2014 no supporting evidence was found; Yes, the logs are complete: no evidence of "
+            "exfiltration from CORP-WS01 was found.")
+
+    def test_the_weak_lead_keeps_its_prefix_and_the_headline(self):
+        assert self._lead(self.Q, "Yes, the archive tool 7z.exe was started on CORP-WS01 by jane.doe.") == (
+            "Indications only \u2014 Yes, the archive tool 7z.exe was started on CORP-WS01 by jane.doe.")
+
+    def test_a_quoted_verdict_is_reported_text(self):
+        statement = '"Yes, exfiltrate it" was typed by jane.doe before data was exfiltrated from CORP-WS01.'
+        assert self._lead(self.Q, statement) == "Yes \u2014 " + statement
+
+    @pytest.mark.parametrize("kind, status, linked, rivals", [
+        ("claim", "answered", ["C0001"], []),       # a closed task with a linked claim
+        ("claim", "open", [], []),                  # an open task answered by relevance
+        ("conclusion", "answered", ["C0001"],       # a conclusion a rival question owns
+         ["Which data was exfiltrated from CORP-WS01 over FTP to 203.0.113.7?"]),
+    ])
+    def test_the_task_answer_opens_with_one_verdict(self, kind, status, linked, rivals):
+        node = dict(_belief(1, "Yes, " + self.FACT, confidence="CONFIRMED"), kind=kind)
+        task = {"id": "task-0001", "text": self.Q, "status": status, "related_claim_ids": linked}
+        ans = syn.answer_for_task(task, {"nodes": {node["id"]: node}}, questions=[self.Q] + rivals)
+        assert not ans["conclusion_lead"]
+        assert ans["text"] == "Yes, " + self.FACT
+
+    def test_the_support_points_hold_only_the_second_finding(self):
+        nodes = [_belief(1, "Yes, " + self.FACT, confidence="CONFIRMED"),
+                 _belief(2, "The archive plans.zip was uploaded to 203.0.113.7 at 2031-03-04 10:00 UTC by jane.doe.",
+                         confidence="CONFIRMED")]
+        task = {"id": "task-0001", "text": self.Q, "status": "answered", "related_claim_ids": ["C0001", "C0002"]}
+        ans = syn.answer_for_task(task, {"nodes": {n["id"]: n for n in nodes}}, questions=[self.Q])
+        assert ans["lead"] == "Yes, " + self.FACT
+        assert syn._support_points(ans) == [
+            "Archive plans.zip was uploaded to 203.0.113.7 at 2031-03-04 10:00 UTC by jane.doe"]
+
+    @pytest.mark.parametrize("sep", [", ", ",", " - ", "- ", " \u2014 ", "\u2014", " \u2013 ", ": ", "; ", ". ", "! "])
+    def test_own_verdict_reads_every_verdict_word_with_every_separator(self, sep):
+        for yes, no in syn._YES_NO_WORDS.values():
+            for word, side in ((yes, "yes"), (no, "no")):
+                for form in (word, word.lower(), word.upper()):
+                    assert syn.own_verdict(form + sep + "x") == side, (form, sep)
+
+    @pytest.mark.parametrize("lead", [
+        "No evidence of exfiltration was found.", "Nobody, it seems, logged on to CORP-WS01.",
+        "Yesterday, data left CORP-WS01.", "Not found.", "Jan. 2031 logs are missing.",
+        "Yes-man is a local account on CORP-WS01.", "Data was exfiltrated.", "",
+    ])
+    def test_own_verdict_reads_no_other_opener(self, lead):
+        assert syn.own_verdict(lead) == ""
+
+
+class TestADescribedActAloneNeverEarnsTheYes:
+    """A question that names an act only inside a definite description ("the
+    deleted file", "the SMB beacon") presupposes that act; what it asks is
+    the rest of the sentence. A finding whose lead shares only the described
+    act is an indication. The Yes needs a lead that is direct for the
+    question as written and for what it asks without its described things.
+    What is asked is shared by its content words and acts: no function word
+    of either report language tells (an auxiliary both sentences use).
+    Order, leads and record-time links keep reading the whole question."""
+
+    WEAK = "Possible indicators, weakly supported"
+    FOUND = "Indicators found"
+    ENC = ("Files under D:\\Finance on CORP-FS01 were encrypted and renamed to .locked.", "CORP-FS01")
+    BACKED_UP = ("The encrypted share \\\\CORP-FS01\\finance was backed up to CORP-BK01 on 2031-03-01.", "CORP-FS01")
+    UPLOAD = ("staging.7z (12 GB) was uploaded to 203.0.113.9 from CORP-FS01 at 2031-03-04 02:00 UTC.", "CORP-FS01")
+    PHISH = ("The attacker compromised CORP-WS01 through a phishing attachment.", "CORP-WS01")
+    RDP_LOGON = ("An RDP logon from 203.0.113.5 to CORP-DC01 succeeded at 2031-03-03 22:10 UTC.", "CORP-DC01")
+    WEVTUTIL = ("wevtutil.exe cl Security was run on CORP-DC01 at 2031-03-04 03:00 UTC.", "CORP-DC01")
+    # Other beliefs of the same case, so the case weights apply: a host most
+    # of them name tells nothing apart.
+    OTHERS = ("The account svc-backup holds a service principal name on CORP-DC01.",
+              "Kerberos tickets for svc-backup were requested from CORP-DC01.",
+              "The time service on CORP-DC01 was resynchronised.",
+              "Group policy was refreshed on CORP-DC01.")
+    # The same in German (case_weights="de"): there an auxiliary is in most
+    # beliefs and weighs nothing, among the English ones it is a rare word.
+    OTHERS_DE = ("Das Konto svc-backup hat einen Dienstprinzipalnamen auf CORP-DC01.",
+                 "Kerberos-Tickets f\u00fcr svc-backup wurden von CORP-DC01 angefordert.",
+                 "Der Zeitdienst auf CORP-DC01 wurde neu synchronisiert.",
+                 "Die Gruppenrichtlinie auf CORP-DC01 wurde aktualisiert.")
+    PHISH_DE = ("CORP-WS01 wurde \u00fcber einen Phishing-Anhang kompromittiert.", "CORP-WS01")
+
+    @classmethod
+    def _answer(cls, question, *findings, language="en", case_weights=False):
+        nodes = [_belief(i, s, host=h, confidence="CONFIRMED") for i, (s, h) in enumerate(findings, 1)]
+        weights = None
+        if case_weights:
+            others = cls.OTHERS_DE if case_weights == "de" else cls.OTHERS
+            weights = syn.belief_weights(
+                nodes + [_belief(50 + i, s, host="CORP-DC01") for i, s in enumerate(others)])
+        return syn.synthesize_answer(question, nodes, language=language, weights=weights)
+
+    @pytest.mark.parametrize("question, finding", [
+        ("Did the SMB beacon reach the domain controller?", ("SMB signing is disabled on CORP-WS01.", "CORP-WS01")),
+        ("Was the compromised account used on the file server?", PHISH),
+        ("Was the encrypted share backed up?", ENC),
+        ("Was the deleted file recovered?", ("The archive staging.7z was wiped from CORP-FS01 with sdelete.", "CORP-FS01")),
+        # two describing words in a row
+        ("Was the compromised RDP session closed?", RDP_LOGON),
+        # the described thing as a label before the request
+        ("The deleted files \u2014 were they recovered?",
+         ("The file budget.xlsx was deleted from CORP-FS01 at 2031-03-04 11:00 UTC.", "CORP-FS01")),
+        # the describing act and the head noun, nothing of what is asked
+        ("Was the compromised account used on the file server?",
+         ("The attacker breached the account svc-backup by Kerberoasting.", "CORP-DC01")),
+        ("Was the installed service signed?", ("A service named UpdSvc was installed on CORP-WS01 by jane.doe.", "CORP-WS01")),
+    ])
+    @pytest.mark.parametrize("case_weights", [False, True])
+    def test_a_lead_that_shares_only_the_described_act_is_an_indication(self, question, finding, case_weights):
+        a = self._answer(question, finding, case_weights=case_weights)
+        assert a["verdict"] == self.WEAK
+        assert a["lead"].startswith("Indications only") and "Yes" not in a["lead"]
+
+    @pytest.mark.parametrize("question, finding", [
+        # a participle, a hyphen compound with a name, a contraction
+        ("Wurde die verschl\u00fcsselte Freigabe gesichert?", ("Die Dateien auf CORP-FS01 wurden verschl\u00fcsselt.", "CORP-FS01")),
+        ("Hat der SMB-Beacon den Dom\u00e4nencontroller erreicht?",
+         ("Der SMB-Dienst auf CORP-WS01 erlaubt unsignierte Sitzungen.", "CORP-WS01")),
+        ("Wurde vom kompromittierten Konto aus auf CORP-FS01 zugegriffen?",
+         ("Das Konto svc-backup ist kompromittiert.", "CORP-DC01")),
+    ])
+    def test_a_german_described_act_is_an_indication(self, question, finding):
+        a = self._answer(question, finding, language="de")
+        assert a["verdict"] == self.WEAK
+        assert a["lead"].startswith("Nur Hinweise") and not a["lead"].startswith("Ja")
+
+    @pytest.mark.parametrize("question, finding", [
+        ("Did the SMB beacon reach the domain controller?",
+         ("The beacon on CORP-WS02 polled 203.0.113.7 every 60 seconds.", "CORP-WS02")),
+        ("Was the compromised account used on the file server?",
+         ("The account svc-backup has a password that never expires.", "CORP-DC01")),
+        ("Was the encrypted share backed up?", ("The share \\\\CORP-FS01\\finance holds 40 GB of spreadsheets.", "CORP-FS01")),
+    ])
+    def test_a_lead_that_shares_only_the_head_noun_stays_an_indication(self, question, finding):
+        a = self._answer(question, finding)
+        assert a["verdict"] == self.WEAK and a["lead"].startswith("Indications only")
+
+    def test_a_described_act_alone_never_earns_the_yes_even_from_a_finding_about_the_same_event(self):
+        """The upload is the event the question describes the data by, and
+        its lead says nothing of what is asked in the question's words: it
+        leads the answer as an indication. Lexically it is the same as a
+        finding about another event that shares the described act, and the
+        answer does not tell the two apart by guessing."""
+        a = self._answer("Did the stolen data leave the network?", self.UPLOAD)
+        assert a["verdict"] == self.WEAK
+        assert a["lead"].startswith("Indications only") and "Staging.7z (12 GB) was uploaded to 203.0.113.9" in a["lead"]
+
+    @pytest.mark.parametrize("question, finding, language", [
+        # the lead restates the described thing and a word of what is asked
+        ("Was the encrypted share backed up?", BACKED_UP, "en"),
+        ("Was the deleted file recovered?",
+         ("The deleted file budget.xlsx was recovered from the recycle bin of jane.doe.", "CORP-FS01"), "en"),
+        ("Did the SMB beacon reach the domain controller?",
+         ("The SMB beacon reached the domain controller CORP-DC01 at 2031-03-04 01:00 UTC.", "CORP-DC01"), "en"),
+        ("Wurde die verschl\u00fcsselte Freigabe gesichert?",
+         ("Die verschl\u00fcsselte Freigabe wurde am 2031-03-01 auf CORP-BK01 gesichert.", "CORP-FS01"), "de"),
+        # the described thing is what a named subject is said to be
+        ("Was CORP-WS01 the compromised host?", PHISH, "en"),
+        # what is asked names its own act, and the lead states it
+        ("Was the encrypted archive deleted from CORP-FS01?",
+         ("The encrypted archive staging.7z was wiped from CORP-FS01 with sdelete.", "CORP-FS01"), "en"),
+    ])
+    def test_a_lead_that_states_what_is_asked_keeps_the_yes(self, question, finding, language):
+        a = self._answer(question, finding, language=language)
+        assert a["verdict"] == self.FOUND
+        assert a["lead"].startswith("Ja" if language == "de" else "Yes")
+
+    @pytest.mark.parametrize("question, finding", [
+        # the same act on another host than the one asked about
+        ("Was CORP-WS01 the compromised host?", ("The attacker compromised CORP-WS02 through a phishing attachment.", "CORP-WS02")),
+        # what is asked names its own act; the lead shares a word of it, not the act
+        ("Was the encrypted archive deleted from CORP-FS01?",
+         ("The encrypted archive staging.7z was found on CORP-FS01 in C:\\Temp.", "CORP-FS01")),
+    ])
+    def test_a_lead_that_misses_what_is_asked_is_an_indication(self, question, finding):
+        a = self._answer(question, finding)
+        assert a["verdict"] == self.WEAK and a["lead"].startswith("Indications only")
+
+    def test_the_yes_is_led_by_the_finding_that_states_what_is_asked(self):
+        """The stronger finding shares only the described act: it neither
+        leads the Yes nor stands among its points."""
+        nodes = [_belief(1, self.ENC[0], host="CORP-FS01", confidence="CONFIRMED"),
+                 _belief(2, self.BACKED_UP[0], host="CORP-FS01", confidence="LIKELY")]
+        a = syn.synthesize_answer("Was the encrypted share backed up?", nodes)
+        assert a["lead"].startswith("Yes") and "was backed up to CORP-BK01" in a["lead"]
+        assert len(a["points"]) == 1 and "renamed to .locked" not in " ".join(a["points"])
+
+    @pytest.mark.parametrize("question, finding", [
+        ("Was the SMB share encrypted?", ENC),
+        ("Was the stolen data uploaded to a cloud service?", UPLOAD),
+    ])
+    def test_an_act_asked_about_a_described_thing_keeps_the_yes(self, question, finding):
+        assert syn._asked(question)[0] != question
+        a = self._answer(question, finding)
+        assert a["verdict"] == self.FOUND and a["lead"].startswith("Yes")
+
+    @pytest.mark.parametrize("question, finding, language", [
+        ("Was the stolen data uploaded to 203.0.113.9?", ("Customer records were stolen from CORP-FS01.", "CORP-FS01"), "en"),
+        ("Wurden die gestohlenen Daten hochgeladen?", ("Kundendaten wurden von CORP-FS01 gestohlen.", "CORP-FS01"), "de"),
+        # the describing act on another host than the one asked about
+        ("Was the downloaded payload staged on CORP-FS01?", ("u.exe was downloaded from 203.0.113.7 to CORP-WS01.", "CORP-WS01"), "en"),
+        # the label names an act of the describing word's kind
+        ("Ransomware \u2014 were the encrypted files recoverable?", ENC, "en"),
+    ])
+    @pytest.mark.parametrize("case_weights", [False, True])
+    def test_a_lead_that_repeats_the_describing_word_states_no_asked_act_of_its_kind(
+            self, question, finding, language, case_weights):
+        """What is asked names an act of the same kind as the describing
+        word (stolen and uploaded, downloaded and staged). The lead's only
+        word of that kind is the describing word itself: it repeats the
+        description and leads as an indication."""
+        a = self._answer(question, finding, language=language, case_weights=case_weights)
+        assert a["verdict"] == self.WEAK
+        assert a["lead"].startswith("Nur Hinweise" if language == "de" else "Indications only")
+        assert finding[0][3:40] in a["lead"]
+
+    @pytest.mark.parametrize("question, finding, language", [
+        # the lead names the asked act in a word of its own
+        ("Was the stolen data uploaded to 203.0.113.9?", UPLOAD, "en"),
+        ("Wurden die gestohlenen Daten hochgeladen?", ("Die Daten wurden auf 203.0.113.9 hochgeladen.", "CORP-FS01"), "de"),
+        # a describing name is the asked act's own word and counts
+        ("Did the attacker clear the Security log with the wevtutil utility?", WEVTUTIL, "en"),
+        ("Did the attacker use the compromised RDP session to move laterally?", RDP_LOGON, "en"),
+    ])
+    def test_a_lead_with_its_own_word_for_the_asked_act_keeps_the_yes(self, question, finding, language):
+        assert syn._asked(question)[0] != question
+        a = self._answer(question, finding, language=language)
+        assert a["verdict"] == self.FOUND
+        assert a["lead"].startswith("Ja" if language == "de" else "Yes")
+
+    @pytest.mark.parametrize("question, finding, language", [
+        # the lead uses the question's own auxiliary, singular as the question
+        ("Wurde der kompromittierte Host isoliert?", PHISH_DE, "de"),
+        ("Wurde das gel\u00f6schte Konto wiederhergestellt?",
+         ("Das Konto svc-backup wurde auf CORP-DC01 gel\u00f6scht.", "CORP-DC01"), "de"),
+        ("Wurde die verschl\u00fcsselte Freigabe gesichert?", ("Die Freigabe auf CORP-FS01 wurde verschl\u00fcsselt.", "CORP-FS01"), "de"),
+        ("Ist der kompromittierte Host noch im Netz?",
+         ("CORP-WS01 ist \u00fcber einen Phishing-Anhang kompromittiert worden.", "CORP-WS01"), "de"),
+        # the auxiliary, and the auxiliary and a preposition
+        ("Wurde vom kompromittierten Konto aus auf CORP-FS01 zugegriffen?",
+         ("Das Konto svc-backup wurde kompromittiert.", "CORP-DC01"), "de"),
+        ("Wurde vom kompromittierten Konto aus auf CORP-FS01 zugegriffen?",
+         ("Das Konto svc-backup wurde auf CORP-DC01 kompromittiert.", "CORP-DC01"), "de"),
+        # an adverb
+        ("Was the compromised host still online?", ("CORP-WS01 was compromised and is still beaconing.", "CORP-WS01"), "en"),
+    ])
+    @pytest.mark.parametrize("case_weights", [False, "en", "de"])
+    def test_a_function_word_shared_with_what_is_asked_tells_nothing(self, question, finding, language, case_weights):
+        """The lead shares the described act and, with what is asked, only
+        function words. Whether the two sentences use the same auxiliary,
+        preposition or adverb decides nothing, with and without the case
+        weights."""
+        a = self._answer(question, finding, language=language, case_weights=case_weights)
+        assert a["verdict"] == self.WEAK
+        assert a["lead"].startswith("Nur Hinweise" if language == "de" else "Indications only")
+        assert finding[0][4:38] in a["lead"]
+
+    @pytest.mark.parametrize("question, finding, language", [
+        # what is asked in plain words, the described thing restated
+        ("Wurde der kompromittierte Host isoliert?",
+         ("Der kompromittierte Host CORP-WS01 wurde am 2031-03-05 vom Netz isoliert.", "CORP-WS01"), "de"),
+        ("Ist der kompromittierte Host noch im Netz?",
+         ("Der kompromittierte Host CORP-WS01 ist weiterhin im Netz erreichbar.", "CORP-WS01"), "de"),
+        ("Wurde vom kompromittierten Konto aus auf CORP-FS01 zugegriffen?",
+         ("Vom kompromittierten Konto svc-backup wurde auf CORP-FS01 zugegriffen.", "CORP-FS01"), "de"),
+        ("Was the compromised host still online?",
+         ("The compromised host CORP-WS01 was still online at 2031-03-06 08:00 UTC.", "CORP-WS01"), "en"),
+        # what is asked names its own act, and the lead states it
+        ("Wurde das kompromittierte Konto gel\u00f6scht?",
+         ("Das Konto svc-backup wurde am 2031-03-05 auf CORP-DC01 gel\u00f6scht.", "CORP-DC01"), "de"),
+    ])
+    @pytest.mark.parametrize("case_weights", [False, "en", "de"])
+    def test_a_content_word_or_an_act_of_what_is_asked_keeps_the_yes(self, question, finding, language, case_weights):
+        assert syn._asked(question)[0] != question
+        a = self._answer(question, finding, language=language, case_weights=case_weights)
+        assert a["verdict"] == self.FOUND
+        assert a["lead"].startswith("Ja" if language == "de" else "Yes")
+
+    @pytest.mark.parametrize("finding", [
+        PHISH_DE, ("CORP-WS01 ist \u00fcber einen Phishing-Anhang kompromittiert worden.", "CORP-WS01")])
+    @pytest.mark.parametrize("case_weights", [False, "en", "de"])
+    def test_a_german_question_that_keeps_only_its_frame_is_read_whole(self, finding, case_weights):
+        """Beside the phrase only an auxiliary and a pronoun are left: the
+        phrase is what is asked, whatever auxiliary the lead uses."""
+        question = "Ist das der kompromittierte Host?"
+        assert syn._asked(question)[0] == question
+        a = self._answer(question, finding, language="de", case_weights=case_weights)
+        assert a["verdict"] == self.FOUND and a["lead"].startswith("Ja")
+
+    @pytest.mark.parametrize("question, finding, language", [
+        ("Is the deleted file still there?",
+         ("The file budget.xlsx was deleted from CORP-FS01 at 2031-03-04 11:00 UTC.", "CORP-FS01"), "en"),
+        ("Is the compromised host back up?", PHISH, "en"),
+        ("Ist der kompromittierte Host noch da?", PHISH_DE, "de"),
+        # the price: the lead repeats the function words, and they tell nothing
+        ("Is the compromised host back up?", ("The compromised host CORP-WS01 is back up since 2031-03-06.", "CORP-WS01"), "en"),
+    ])
+    def test_what_is_asked_in_function_words_alone_is_shared_by_no_lead(self, question, finding, language):
+        """An adverb or a preposition left beside the phrase is something
+        asked, so the question is not read whole; no lead shares it."""
+        assert syn._asked(question)[0] != question
+        a = self._answer(question, finding, language=language)
+        assert a["verdict"] == self.WEAK
+        assert a["lead"].startswith("Nur Hinweise" if language == "de" else "Indications only")
+
+    def test_the_function_words_of_both_languages_are_read_as_the_tokenizer_splits_them(self):
+        frame, function = syn._function_tokens(frame_only=True), syn._function_tokens()
+        assert frame < function
+        assert {"wurde", "ist", "das", "nicht", "could", "these"} <= frame
+        # "ber": "\u00fcber" as link_tokens cuts it
+        assert {"still", "back", "noch", "auf", "aus", "ber"} <= function - frame
+        assert not {"online", "netz", "isoliert", "zugegriffen", "backed", "recovered"} & function
+        assert syn._relevance("Wurde isoliert?", "CORP-WS01 wurde kompromittiert.") == 1
+        assert syn._relevance("Wurde isoliert?", "CORP-WS01 wurde kompromittiert.", skip=function) == 0
+        assert syn._relevance("Wurde isoliert?", "CORP-WS01 wurde isoliert.", skip=function) == 1
+
+    def test_a_question_that_asks_nothing_beside_its_described_thing_is_read_whole(self):
+        """Without the phrase only the frame of a question is left (no other
+        word, no act), so the phrase is what is asked. An act alone is
+        something left."""
+        assert syn._asked("Could this be the compromised host?")[0] == "Could this be the compromised host?"
+        assert syn._asked("Is this the compromised host?")[0] == "Is this the compromised host?"
+        assert self._answer("Is this the compromised host?", self.PHISH)["lead"].startswith("Yes")
+        assert syn._asked("Did the compromised account log in?")[0].split() == ["Did", "log", "in?"]
+        a = self._answer("Did the compromised account log in?",
+                         ("The attacker breached the account svc-backup by Kerberoasting.", "CORP-DC01"))
+        assert a["verdict"] == self.WEAK and a["lead"].startswith("Indications only")
+
+    @pytest.mark.parametrize("question, finding, language, case_weights", [
+        # the asked act is a participle after a plain noun phrase
+        ("Wurde die Freigabe verschl\u00fcsselt?", ("Die Dateien auf CORP-FS01 wurden verschl\u00fcsselt.", "CORP-FS01"), "de", False),
+        # an act named by two words
+        ("Was the scheduled task created by the attacker?",
+         ("A scheduled task Updater was created on CORP-WS01 by jane.doe.", "CORP-WS01"), "en", False),
+        # a name without the definite article
+        ("Was RDP used to reach CORP-DC01?", RDP_LOGON, "en", False),
+        ("Did an RDP session reach CORP-DC01?", RDP_LOGON, "en", False),
+        # a name that is itself what the question asks about
+        ("Was the wevtutil executed?", ("wevtutil.exe was executed on CORP-DC01 at 2031-03-04 03:00 UTC.", "CORP-DC01"), "en", False),
+        ("Was the 1102 logged?", ("Event 1102 was logged on CORP-DC01 at 2031-03-04 03:00 UTC.", "CORP-DC01"), "en", False),
+        ("Was the RDP enabled on CORP-DC01?",
+         ("RDP was enabled on CORP-DC01 through the fDenyTSConnections value.", "CORP-DC01"), "en", True),
+        ("Wurde das RDP aktiviert?", ("RDP wurde auf CORP-DC01 aktiviert.", "CORP-DC01"), "de", False),
+        # after a name: a function word, an irregular participle, an -ly word
+        ("Was the RDP to CORP-DC01 successful?", RDP_LOGON, "en", True),
+        ("Was the RDP ever used?", RDP_LOGON, "en", True),
+        ("Was the wevtutil run on CORP-DC01?", WEVTUTIL, "en", True),
+        ("Was the 1102 seen on CORP-DC01?", ("Event 1102 was logged on CORP-DC01 at 2031-03-04 03:00 UTC.", "CORP-DC01"), "en", True),
+        ("Was the RDP remotely reachable?", ("RDP on CORP-DC01 accepted connections from 203.0.113.5.", "CORP-DC01"), "en", True),
+        # nothing is asked beside the name: the question is read whole
+        ("Did the RDP fail?", ("An RDP logon from 203.0.113.5 to CORP-DC01 failed at 2031-03-03 22:05 UTC.", "CORP-DC01"), "en", True),
+    ])
+    def test_an_act_the_question_asks_about_keeps_the_yes(self, question, finding, language, case_weights):
+        assert syn._asked(question)[0] == question
+        a = self._answer(question, finding, language=language, case_weights=case_weights)
+        assert a["verdict"] == self.FOUND
+        assert a["lead"].startswith("Ja" if language == "de" else "Yes")
+
+    def test_the_analysts_own_conclusion_keeps_the_yes(self):
+        """A conclusion is judged against the whole question; the same
+        sentence as a finding shares only the described act."""
+        statement = "A first full backup of the encrypted share ran on 2031-03-05."
+        for kind, opener in (("conclusion", "Yes"), ("claim", "Indications only")):
+            node = dict(_belief(1, statement, host="CORP-FS01"), kind=kind)
+            assert syn.synthesize_answer("Was the encrypted share backed up?", [node])["lead"].startswith(opener), kind
+
+    @pytest.mark.parametrize("question, finding, other, said", [
+        ("Which IP did the RDP session come from?", RDP_LOGON,
+         ("A VPN session for jane.doe from 203.0.113.20 was opened on CORP-VPN01.", "CORP-VPN01"), "RDP logon from 203.0.113.5"),
+        ("How large was the exfiltrated archive?", UPLOAD,
+         ("The archive tool 7z.exe is installed under C:\\Program Files on CORP-FS01.", "CORP-FS01"), "uploaded to 203.0.113.9"),
+        ("Where was the stolen data sent?", UPLOAD,
+         ("The data share on CORP-FS01 was mapped by jane.doe at 2031-03-03 09:00 UTC.", "CORP-FS01"), "uploaded to 203.0.113.9"),
+    ])
+    def test_the_finding_about_the_described_event_still_leads_a_value_question(self, question, finding, other, said):
+        """The stronger finding shares a word; the one about the described
+        event leads, as before."""
+        nodes = [_belief(1, other[0], host=other[1], confidence="CONFIRMED"),
+                 _belief(2, finding[0], host=finding[1], confidence="LIKELY")]
+        a = syn.synthesize_answer(question, nodes, weights=syn.belief_weights(nodes))
+        assert a["verdict"] == "Lead finding" and said in a["lead"]
+
+    @pytest.mark.parametrize("question, asked", [
+        ("Did the SMB beacon reach the domain controller?", "Did reach the domain controller?"),
+        ("Was the compromised RDP session closed?", "Was closed?"),
+        ("Was the installed service signed?", "Was signed?"),
+        ("Was the 1102 event logged after the RDP logon?", "Was logged after ?"),
+        ("Hat der SMB-Beacon den Dom\u00e4nencontroller erreicht?", "Hat den Dom\u00e4nencontroller erreicht?"),
+        ("Wurde der kompromittierte Dienst entfernt?", "Wurde entfernt?"),
+        ("Wurde vom kompromittierten Konto aus auf CORP-FS01 zugegriffen?", "Wurde aus auf CORP-FS01 zugegriffen?"),
+        # after a participle an -ly word or an irregular participle is a word of the phrase
+        ("Was the compromised supply chain rebuilt?", "Was chain rebuilt?"),
+        ("Were the deleted sent items recovered?", "Were items recovered?"),
+    ])
+    def test_the_predicate_loses_article_describing_words_and_head_noun(self, question, asked):
+        assert syn._asked(question)[0].split() == asked.split()
+
+    @pytest.mark.parametrize("question", [
+        "", "Was data exfiltrated from CORP-WS01?", "Which accounts were created on CORP-WS01?",
+        "Has the attacker deleted the logs?", "Were the files deleted by the attacker?",
+        "Wurden die Dienste auf CORP-DC01 installiert?",
+        # a describing word that is no act word
+        "Was the shared drive encrypted?",
+        # a function word after the describing word: no head noun follows it
+        "Were the created and deleted accounts used?", "Was the SMB on CORP-DC01 disabled?",
+    ])
+    def test_a_question_without_a_described_act_is_its_own_predicate(self, question):
+        assert syn._asked(question)[0] == question
+
+    def test_every_name_that_can_describe_is_an_act_word(self):
+        names = "|".join(syn._ACT_NAMES).split("|")
+        assert len(names) == len(set(names))
+        for name in names:
+            assert sum(bool(rx.search(name)) for rx in syn._ACT_GROUPS) == 1, name
+            assert syn._asked(f"Was the {name} beacon seen?")[0].split() == ["Was", "seen?"], name
+
+    def test_the_shared_act_test_still_reads_a_describing_word(self):
+        """Order and record-time links read relatedness, and a described act
+        is related: only the Yes asks for more."""
+        assert syn._shares_act("Did the SMB beacon reach the domain controller?", "SMB signing is disabled on CORP-WS01.")
+        assert syn._shares_act("Was the deleted file recovered?", "The archive staging.7z was wiped from CORP-FS01.")

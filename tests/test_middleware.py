@@ -82,3 +82,37 @@ async def test_record_agent_message_tool_skipped(mock_context):
         from core.middleware import NarrationMiddleware
         await NarrationMiddleware().on_call_tool(mock_context, call_next)
     mock_log.record_agent_message.assert_not_called()
+
+
+# ── the arguments a call's record keeps (core.execution_log.args_record) ──
+
+def _stamped_args(args, tool="tsk_tsk_fls"):
+    from core.middleware import _stamp_call
+    log = MagicMock()
+    _stamp_call(log, [7], {"success": True}, args, tool)
+    texts = [c.kwargs["args"] for c in log.annotate_tool_call.call_args_list if "args" in c.kwargs]
+    assert len(texts) == 1
+    return texts[0]
+
+
+def test_a_key_sorted_past_a_long_path_survives_the_record():
+    """Keys-sorted JSON puts offset_sectors after image: a path of a few
+    hundred characters pushed it past the old 400-character cut, and every
+    reader of the record lost the offset. The record parses whole."""
+    import json
+    args = {"image": "evidence/CORP-WS01/" + "a" * 420 + ".dd", "offset_sectors": 2048}
+    text = _stamped_args(args)
+    assert len(text) > 400
+    assert json.loads(text) == args
+
+
+def test_a_pathological_argument_is_cut_at_the_trace_bound():
+    from core.execution_log import TRACE_ARGS_CHARS
+    text = _stamped_args({"pattern": "x" * 10_000, "path": "evidence/CORP-WS01/log.txt"})
+    assert len(text) == TRACE_ARGS_CHARS
+
+
+def test_a_short_record_is_the_sorted_dump_unchanged():
+    import json
+    args = {"offset_sectors": 63, "image": "evidence/CORP-WS01/disk.dd"}
+    assert _stamped_args(args) == json.dumps(args, sort_keys=True, default=str)

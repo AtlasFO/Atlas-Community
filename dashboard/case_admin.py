@@ -77,42 +77,69 @@ def _case_dir(cases_root: str, case_id: str) -> Path:
 
 def create_case(cases_root: str, case_id: str,
                 requests: Optional[list[str]] = None,
-                language: str = "") -> Path:
+                language: str = "",
+                environment: Optional[list[dict]] = None,
+                system_owner: str = "",
+                engagement: str = "") -> Path:
     """Copies case-template/ to <cases_root>/<case_id>, substituting the
     <CASE_ID> placeholder in CASE.md. Refuses if the destination exists.
 
     `language` is the report language (en|de), persisted in the case's own
     config so the report and its recommendations are written in it; an
-    empty value keeps the default. Checked before anything is copied, so a
-    bad value refuses without leaving a half-made case behind.
+    empty value keeps the default. `environment` ({kind, value} rows) goes
+    into the brief's Environment table (core.case_autofill.
+    splice_environment). `system_owner` (case_config.SYSTEM_OWNERS) and
+    `engagement` (case_config.ENGAGEMENTS) replace the template's field
+    values, so a case made here can run in any frame; empty keeps the
+    template's. All are checked before anything is copied, so a bad value
+    refuses without leaving a half-made case behind.
     """
-    from core.case_config import SUPPORTED_LANGUAGES, set_report_language
+    from core.case_autofill import splice_environment
+    from core.case_config import (
+        _ENGAGEMENT_LINE_RE,
+        _SYSTEM_OWNER_LINE_RE,
+        ENGAGEMENTS,
+        SUPPORTED_LANGUAGES,
+        SYSTEM_OWNERS,
+        set_report_language,
+    )
     language = (language or "").strip().lower()
     if language and language not in SUPPORTED_LANGUAGES:
         raise CaseAdminError(
             f"unsupported language {language!r} (one of "
             f"{', '.join(sorted(SUPPORTED_LANGUAGES))})")
+    fields = []
+    for name, value, allowed, line_re in (("system owner", system_owner, SYSTEM_OWNERS, _SYSTEM_OWNER_LINE_RE),
+                                          ("engagement", engagement, ENGAGEMENTS, _ENGAGEMENT_LINE_RE)):
+        value = (value or "").strip().lower()
+        if value and value not in allowed:
+            raise CaseAdminError(f"unsupported {name} {value!r} (one of {', '.join(allowed)})")
+        if value:
+            fields.append((line_re, value))
+    environment = [r for r in environment or [] if isinstance(r, dict)]
+    try:
+        splice_environment("", environment)
+    except ValueError as exc:
+        raise CaseAdminError(str(exc)) from None
     dest = _case_dir(cases_root, case_id)
     if dest.exists():
         raise CaseAdminError(f"a case named {case_id!r} already exists")
     if not _CASE_TEMPLATE.is_dir():
         raise CaseAdminError(f"case-template/ not found at {_CASE_TEMPLATE}")
 
-    # The template is a skeleton; state Atlas writes while running (its own
-    # .atlas/ profile, brain injection, bytecode caches) must not seed a case.
-    shutil.copytree(_CASE_TEMPLATE, dest,
-                    ignore=shutil.ignore_patterns(".atlas", "__pycache__", "*.pyc",
-                                                  "brain_injection.json"))
-    # A case always has these folders. The template carries them, but a
-    # copy of Atlas built without empty folders (a container image leaves
-    # out every evidence/ folder) must still give a whole case.
-    for sub in ("evidence", "analysis", "exports", "reports"):
-        (dest / sub).mkdir(exist_ok=True)
-
-    case_md = dest / "CASE.md"
-    if case_md.is_file():
-        text = case_md.read_text(encoding="utf-8")
+    # The brief's text is built from the template's CASE.md before anything
+    # is copied: a refusal of it leaves no half-made case either.
+    template_md = _CASE_TEMPLATE / "CASE.md"
+    text = None
+    if template_md.is_file():
+        text = template_md.read_text(encoding="utf-8")
         text = text.replace("<CASE_ID>", case_id)
+        for line_re, value in fields:
+            # The template's field line comes before any comment, so its
+            # first match is the field the brief's reader takes.
+            m = line_re.search(text)
+            if m:
+                text = text[:m.start("value")] + value + text[m.end("value"):]
         if requests:
             bullets = "\n".join(f"- {r.strip()}" for r in requests if r.strip())
             if bullets:
@@ -126,7 +153,28 @@ def create_case(cases_root: str, case_id: str,
                 text = re.sub(
                     r"(## Investigation Requests\n)",
                     lambda m: m.group(1) + bullets + "\n", text, count=1)
-        case_md.write_text(text, encoding="utf-8")
+        try:
+            text = splice_environment(text, environment)
+        except ValueError:
+            # The rows passed the check above on their own, so the brief
+            # hides them: a block opened and never closed takes every line
+            # after it, the Environment table included.
+            raise CaseAdminError(
+                "the brief would not read its Environment rows: a request (or the case template) "
+                "opens a code block or an HTML comment that is never closed") from None
+
+    # The template is a skeleton; state Atlas writes while running (its own
+    # .atlas/ profile, brain injection, bytecode caches) must not seed a case.
+    shutil.copytree(_CASE_TEMPLATE, dest,
+                    ignore=shutil.ignore_patterns(".atlas", "__pycache__", "*.pyc",
+                                                  "brain_injection.json"))
+    # A case always has these folders. The template carries them, but a
+    # copy of Atlas built without empty folders (a container image leaves
+    # out every evidence/ folder) must still give a whole case.
+    for sub in ("evidence", "analysis", "exports", "reports"):
+        (dest / sub).mkdir(exist_ok=True)
+    if text is not None:
+        (dest / "CASE.md").write_text(text, encoding="utf-8")
     _sync_tasks(dest)
     if language:
         set_report_language(dest, language)

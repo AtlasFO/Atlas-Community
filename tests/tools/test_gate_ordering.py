@@ -20,6 +20,9 @@ EXPECTED_ORDER = [
     # Needs the repaired lineage from the gate above: a universal/negative
     # statement is checked against how much of each cited result was seen.
     "universal_from_truncated",
+    # A sentence that counts machines, on the same repaired lineage: one
+    # sighting per counted host.
+    "host_count_grounding",
     "quoted_text_grounding",
     # Reads the cited entries the lineage gates repaired: advisory unless
     # ATLAS_INSTRUCTION_TEXT_GATE=strict, so its place only matters for the

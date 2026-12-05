@@ -162,6 +162,7 @@ def test_the_plan_keeps_the_mounted_volume_on_a_mount_and_on_a_reuse(tmp_path, m
     monkeypatch.setattr("tools.ewf.mount_full_image",
                         lambda img, ewf_mp, fs_mp: {"success": True, "volume_offset_sectors": 206848})
     monkeypatch.setattr(MP, "_preflight_hash_before_mount", lambda path: {"success": True})
+    monkeypatch.setattr("tools.ewf._existing_mount_of", lambda dev: None)
     with patch("core.mount_plan._path_is_mounted", return_value=False):
         plan = MP.build_mount_plan(root, persist=True, auto_mount=True)
     assert plan["images"][0]["mount_result"]["volume_offset_sectors"] == 206848
@@ -171,6 +172,171 @@ def test_the_plan_keeps_the_mounted_volume_on_a_mount_and_on_a_reuse(tmp_path, m
         plan = MP.build_mount_plan(root, persist=True, auto_mount=True)
     mr = plan["images"][0]["mount_result"]
     assert mr["reused"] and mr["volume_offset_sectors"] == 206848
+
+
+def _legacy_rebuild(root, monkeypatch, loop, *, mount_point=None):
+    """Rebuild the plan over a live mount whose result carries the 1.0.0
+    keys only (no device, no volume), with the kernel's answer for the
+    device's loop mount patched to ``loop`` ((mount point, source, bytes)
+    or None). Returns the rebuilt entry's mount result and the devices
+    asked about."""
+    from unittest.mock import patch
+    from core import mount_plan as MP
+    plan_path = root / ".atlas" / "mount_plan.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    mr = plan["images"][0]["mount_result"]
+    mr.pop("ewf_device", None)
+    mr.pop("volume_offset_sectors", None)
+    if mount_point is not None:
+        mr["mount_point"] = mount_point
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    asked = []
+    monkeypatch.setattr("tools.ewf._existing_mount_of", lambda dev: asked.append(dev) or loop)
+    with patch("core.mount_plan._path_is_mounted", return_value=True):
+        plan = MP.build_mount_plan(root, persist=True, auto_mount=False)
+    reset_cache()
+    return plan["images"][0]["mount_result"], asked
+
+
+def test_a_legacy_mount_recovers_its_volume_from_the_kernel(tmp_path, monkeypatch):
+    from core import mount_plan as MP
+    from core.evidence_identity import call_reads
+    root = _case(tmp_path, None)
+    fs = str(root / MNT / "fs")
+    mr, asked = _legacy_rebuild(root, monkeypatch, (fs, "/dev/loop3", 206848 * 512))
+    assert asked == [str(root / MNT / "ewf" / "ewf1")]
+    assert mr["volume_offset_sectors"] == 206848
+    assert MP.mounted_volume(fs) == 206848
+    assert _entries(identify(root, f"{MNT}/fs/$MFT")) == {("entry", _id(root, 206848, "$MFT"))}
+    entry = {"type": "tool_call", "call_id": 7, "mcp_tool": "ez_mftecmd", "cmd": "<py>:ez_ez_mftecmd",
+             "success": True, "args": json.dumps({"mft_path": f"{MNT}/fs/$MFT"})}
+    reads = call_reads(root, entry)
+    assert _entries(reads["content"]) == {("entry", _id(root, 206848, "$MFT"))}
+    assert not _entries(reads["listed"])
+
+
+def test_a_legacy_mount_the_kernel_does_not_place_stays_without_a_volume(tmp_path, monkeypatch):
+    from core import mount_plan as MP
+    from core.evidence_identity import call_reads
+    root = _case(tmp_path, None)
+    fs = str(root / MNT / "fs")
+    for loop in (None,  # a fuse mount names no loop
+                 (fs, "/dev/loop3", 4096 * 512),  # a sector no listed volume starts at
+                 (str(tmp_path / "elsewhere" / "fs"), "/dev/loop4", 206848 * 512)):  # mounted elsewhere
+        mr, _asked = _legacy_rebuild(root, monkeypatch, loop)
+        assert mr.get("volume_offset_sectors") is None, loop
+        assert MP.mounted_volume(fs) is None, loop
+        assert not list(tmp_path.rglob(MP.MOUNTED_VOLUME_FILE)), loop
+    entry = {"type": "tool_call", "call_id": 7, "mcp_tool": "ez_mftecmd", "cmd": "<py>:ez_ez_mftecmd",
+             "success": True, "args": json.dumps({"mft_path": f"{MNT}/fs/$MFT"})}
+    reads = call_reads(root, entry)
+    assert not _entries(reads["content"]) and len(_entries(reads["listed"])) == 2
+
+
+def test_the_recovered_offset_takes_the_unit_that_names_one_listed_volume(tmp_path, monkeypatch):
+    rows = [{"path": "$MFT", "name": "$MFT", "inode": "0-128-1", "volume": 256},
+            {"path": "$MFT", "name": "$MFT", "inode": "0-128-1", "volume": 25856}]
+    root = _case(tmp_path, None, rows=rows)
+    fs = str(root / MNT / "fs")
+    # 4096-byte sectors: the byte offset divided by 512 (2048) names no volume, by 4096 it names 256
+    mr, _asked = _legacy_rebuild(root, monkeypatch, (fs, "/dev/loop3", 256 * 4096))
+    assert mr["volume_offset_sectors"] == 256
+
+
+def test_a_foreign_mount_point_is_neither_recovered_nor_written_beside(tmp_path, monkeypatch):
+    from core import mount_plan as MP
+    root = _case(tmp_path, None)
+    foreign = tmp_path / "other-case" / "mnt" / "corp-ws01" / "fs"
+    foreign.mkdir(parents=True)
+    mr, asked = _legacy_rebuild(root, monkeypatch, (str(foreign), "/dev/loop3", 206848 * 512),
+                                mount_point=str(foreign))
+    assert asked == [] and mr.get("volume_offset_sectors") is None
+    assert mr["mount_point"] == str(foreign)
+    assert not list(tmp_path.rglob(MP.MOUNTED_VOLUME_FILE))
+
+
+def test_a_record_the_kernel_contradicts_gives_way_to_the_volume_mounted_now(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from core import mount_plan as MP
+    # the plan proved 206848 at mount time; the point holds the other partition now
+    root = _case(tmp_path, 206848)
+    fs = root / MNT / "fs"
+    (fs / "$MFT").write_bytes(b"x")
+    MP._record_mounted_volume(str(fs), 206848)
+    monkeypatch.setattr("tools.ewf._existing_mount_of", lambda dev: (str(fs), "/dev/loop3", 2048 * 512))
+    with patch("core.mount_plan._path_is_mounted", return_value=True):
+        # the handle read asks before any rebuild: the other volume's file is not served
+        assert not ci.resolve(root, "corp-ws01.E01@206848::$MFT").get("mounted_path")
+        assert ci.resolve(root, "corp-ws01.E01@2048::$MFT")["mounted_path"] == str(fs / "$MFT")
+        plan = MP.build_mount_plan(root, persist=True, auto_mount=False)
+    assert plan["images"][0]["mount_result"]["volume_offset_sectors"] == 2048
+    assert MP.mounted_volume(str(fs)) == 2048
+    # an offset that names no listed volume: unknown, and the record beside the mount goes
+    monkeypatch.setattr("tools.ewf._existing_mount_of", lambda dev: (str(fs), "/dev/loop3", 4096 * 512))
+    with patch("core.mount_plan._path_is_mounted", return_value=True):
+        plan = MP.build_mount_plan(root, persist=True, auto_mount=False)
+        assert not ci.resolve(root, "corp-ws01.E01@2048::$MFT").get("mounted_path")
+    assert plan["images"][0]["mount_result"]["volume_offset_sectors"] is None
+    assert MP.mounted_volume(str(fs)) is None
+
+
+@pytest.mark.parametrize("record, loop_bytes", [
+    (206848, 206848 * 512),  # the kernel agrees
+    (4096, 4096 * 512),      # it agrees on a volume the index does not list: the record stands
+    (206848, None),          # a mount the kernel cannot place
+    (206848, "elsewhere"),   # the device mounted at another point
+    (206848, "absent"),      # no mount of the device in the table
+])
+def test_a_record_the_kernel_does_not_contradict_stands(tmp_path, monkeypatch, record, loop_bytes):
+    from unittest.mock import patch
+    from core import mount_plan as MP
+    root = _case(tmp_path, record)
+    fs = str(root / MNT / "fs")
+    MP._record_mounted_volume(fs, record)
+    loop = {"absent": None, "elsewhere": (str(tmp_path / "elsewhere" / "fs"), "/dev/loop4", 2048 * 512)}.get(
+        loop_bytes, (fs, "/dev/loop3", loop_bytes))
+    monkeypatch.setattr("tools.ewf._existing_mount_of", lambda dev: loop)
+    with patch("core.mount_plan._path_is_mounted", return_value=True):
+        plan = MP.build_mount_plan(root, persist=True, auto_mount=False)
+    assert plan["images"][0]["mount_result"]["volume_offset_sectors"] == record
+    assert MP.mounted_volume(fs) == record
+
+
+def test_a_contents_index_that_cannot_be_read_costs_the_build_nothing(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from core import mount_plan as MP
+    root = _case(tmp_path, None)
+    fs = str(root / MNT / "fs")
+    for p in (root / ".atlas").glob(ci.DB_NAME + "*"):
+        p.unlink()
+    (root / ".atlas" / ci.DB_NAME).write_bytes(b"not a database " * 100)
+    monkeypatch.setattr("tools.ewf._existing_mount_of", lambda dev: (fs, "/dev/loop3", 206848 * 512))
+    with patch("core.mount_plan._path_is_mounted", return_value=True):
+        plan = MP.build_mount_plan(root, persist=True, auto_mount=False)
+    # the plan is saved (the build's own fields are on disk), the volume stays unknown
+    saved = json.loads(MP.mount_plan_path(root).read_text(encoding="utf-8"))
+    assert saved.get("updated_at") and saved["images"][0]["status"] == "mounted"
+    assert plan["images"][0]["mount_result"].get("volume_offset_sectors") is None
+    assert MP.mounted_volume(fs) is None
+
+
+def test_a_reuse_whose_record_is_gone_asks_the_kernel(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from core import mount_plan as MP
+    from core.evidence_profile import ensure_evidence_profile
+    monkeypatch.setenv("ATLAS_PLANE_A_AUTO_MOUNT", "force")
+    root = _case(tmp_path, None)
+    fs = str(root / MNT / "fs")
+    MP.mount_plan_path(root).unlink()  # a plan built anew: the reuse branch, no record beside the mount
+    ensure_evidence_profile(root, refresh=True)
+    monkeypatch.setattr("tools.ewf._existing_mount_of", lambda dev: (fs, "/dev/loop3", 206848 * 512))
+    with patch("core.mount_plan._path_is_mounted", return_value=True), \
+         patch("core.mount_plan._auto_mount_e01") as mount:
+        plan = MP.build_mount_plan(root, persist=True, auto_mount=True)
+    mount.assert_not_called()
+    mr = plan["images"][0]["mount_result"]
+    assert mr["reused"] and mr["volume_offset_sectors"] == 206848
+    assert MP.mounted_volume(fs) == 206848
 
 
 def test_a_stale_or_failed_mount_is_no_readable_form(tmp_path):
@@ -368,3 +534,62 @@ def test_a_browser_history_whose_profile_folder_read_failed_stays_open_and_says_
     assert item["state"] == "open" and item["failed_folder_call"]["call_id"] == 31
     line = next(ln for ln in AV.gap_lines(root) if f"{profile}/History" in ln)
     assert "its folder was given to misc_hindsight_chrome, which failed (call 31: Traceback" in line
+
+
+def test_at_the_default_flags_a_volume_listing_is_tied_to_its_volume_at_result_time(tmp_path, monkeypatch):
+    """With the IOC flags at their default (on, unset) the attribution
+    ledger names the MFTECmd call before its table is registered, so the
+    rows are tied to the volume that call read when the result returns: a
+    file the volume lists ($MFT, one component, beyond the suffix join) is
+    no volume row; a file it does not list is."""
+    import asyncio
+    from unittest.mock import MagicMock
+    from core import provenance as P
+    from core.middleware import NarrationMiddleware
+    monkeypatch.delenv("ATLAS_IOC_SIGHTINGS", raising=False)
+    monkeypatch.delenv("ATLAS_IOC_ECHO_FREE", raising=False)
+    root = _case(tmp_path, 206848)
+    (root / ".atlas" / "evidence_inventory.json").write_text(json.dumps({"complete": True, "summary": {}}),
+                                                            encoding="utf-8")
+    out = root / "analysis" / "exports" / "mft.csv"
+    out.parent.mkdir(parents=True)
+    (root / MNT / "fs" / "$MFT").write_bytes(b"FILE0")      # the input the call reads (mft_path is gated)
+    P.reset_cache()
+    monkeypatch.chdir(root)
+
+    async def call_next(_ctx):
+        out.write_text("EntryNumber,ParentPath,FileName,FileSize,IsDirectory\n0,.,$MFT,4096,False\n"
+                       "70,.\\Windows,BOOTLOG.TXT,10,False\n", encoding="utf-8")
+        cid = elog.log.record_tool_call(f"dotnet MFTECmd.dll -f {root / MNT}/fs/$MFT --csv {out.parent}",
+                                        True, False, 0, 0)
+        return {"success": True, "_atlas_call_id": cid, "output_paths": [str(out)]}
+    msg = MagicMock(arguments={"mft_path": f"{MNT}/fs/$MFT"})
+    msg.name = "ez_ez_mftecmd"
+    msg.model_copy = MagicMock(return_value=msg)
+    ctx = MagicMock(message=msg)
+    ctx.copy = MagicMock(return_value=ctx)
+    asyncio.run(NarrationMiddleware().on_call_tool(ctx, call_next))
+    assert P.load_ledger(root)["analysis/exports/mft.csv"]["call"] == elog.log._entries[-1]["call_id"]
+    with ci._connect(root) as con:
+        assert con.execute("SELECT format FROM exports WHERE path = ?", ("analysis/exports/mft.csv",)
+                           ).fetchone()[0] == "mftecmd"
+        kept = _volume_rows(con)
+    assert "$MFT" not in kept and "Windows/BOOTLOG.TXT" in kept
+
+
+def test_a_listing_without_a_producing_call_is_left_for_the_start_build(tmp_path):
+    """At result time a volume listing no ledger ties to a call is not
+    scanned and gets no fingerprint; the start build then treats it as
+    today (the suffix join alone)."""
+    root = _case(tmp_path, 206848)
+    (root / "analysis" / "exports").mkdir(parents=True)
+    (root / "analysis" / "exports" / "mft.csv").write_text(
+        "EntryNumber,ParentPath,FileName,FileSize,IsDirectory\n"
+        "0,.,$MFT,4096,False\n"
+        "70,.\\Windows,BOOTLOG.TXT,10,False\n", encoding="utf-8")
+    with ci._connect(root) as con:
+        ci._build_exports(con, root, False, {"exports": []}, only={"analysis/exports/mft.csv"})
+        assert _volume_rows(con) == set() and ci._meta_get(con, "export:analysis/exports/mft.csv") == {}
+        out = {"exports": []}
+        ci._build_exports(con, root, False, out)
+        assert out["exports"] == ["analysis/exports/mft.csv"] and "Windows/BOOTLOG.TXT" in _volume_rows(con)

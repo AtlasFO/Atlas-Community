@@ -115,13 +115,17 @@ function card(q) {
   const disputed = a.conflicts && a.conflicts.length
     ? '<span class="pill bad">disputed</span>' : '';
 
+  // The answer is written in the report's language (derive_task_answer's
+  // "language"), not the page's.
+  const ansLang = a.language ? ` lang="${esc(a.language)}"` : '';
+
   // Collapsed subtitle: one-line answer teaser when we have one.
   const teaser = a.has_answer
-    ? `<div class="q-sub">${esc(a.summary.length > 180 ? a.summary.slice(0, 177) + '…' : a.summary)}</div>`
+    ? `<div class="q-sub"${ansLang}>${esc(a.summary.length > 180 ? a.summary.slice(0, 177) + '…' : a.summary)}</div>`
     : '';
 
   const answerHtml = a.has_answer
-    ? `<div class="q-answer">${esc(a.summary)}</div>`
+    ? `<div class="q-answer"${ansLang}>${esc(a.summary)}</div>`
     : `<div class="q-answer none">No supporting finding is linked to this question yet.</div>`;
 
   // The findings the answer rests on, by report id — the same ids the

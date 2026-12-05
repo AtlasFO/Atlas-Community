@@ -42,6 +42,36 @@ def test_the_content_route_types_real_headers_within_their_family(tmp_path):
     assert MT.candidates("img::C/Windows/x.bin") == []
 
 
+def test_the_other_containers_type_by_their_headers_and_an_installer_package_by_its_name(tmp_path):
+    """Synthetic headers (the magic bytes of each format, zero-filled): the
+    content route gives a spelling of the family; an msi is an OLE2
+    container by content and has its own type by name alone."""
+    headers = {
+        MT.CAB: b"MSCF" + b"\0" * 4 + struct.pack("<I", 100) + b"\0" * 4 + struct.pack("<I", 44) + b"\0" * 4
+                + b"\x03\x01" + struct.pack("<HH", 1, 1),
+        MT.CHM: b"ITSF\x03\0\0\0\x60\0\0\0\x01\0\0\0" + b"\0" * 32,
+        MT.CPIO: b"070701" + b"0" * 104 + b"file\0",
+        MT.RPM: b"\xed\xab\xee\xdb\x03\0\0\0\0\x01" + b"pkg-1.0-1\0" + b"\0" * 22,
+        MT.DEB: b"!<arch>\ndebian-binary   1924560000  0     0     100644  4         `\n2.0\n",
+        MT.XAR: b"xar!\0\x1c\0\x01",
+        MT.LZH: b"\x18\x30-lh5-",
+        MT.ARJ: b"\x60\xea\x28\0\x1e\x06\x01\0\x10\0\x02",
+        MT.COMPRESS: b"\x1f\x9d\x90",
+        MT.LZMA: b"\x5d\0\0\x80\0" + b"\xff" * 8,
+        MT.WIM: b"MSWIM\0\0\0" + struct.pack("<I", 208) + b"\0" * 192,
+        MT.ISO9660: b"\0" * 32769 + b"CD001\x01\0" + b"\0" * 1984,
+    }
+    for n, (family, head) in enumerate(headers.items()):
+        assert MT.content_type(_file(tmp_path, f"{n:05d}.bin", head + b"\0" * 64)) in family, family
+    msi = _file(tmp_path, "setup.msi", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 512)
+    assert MT.content_type(msi) in MT.OLE_GENERIC and MT.candidates(msi)[-1] == MT.MSI[0]
+    for name, family in (("a.cab", MT.CAB), ("a.CHM", MT.CHM), ("install.esd", MT.WIM), ("part2.swm", MT.WIM),
+                         ("a.udeb", MT.DEB), ("a.lha", MT.LZH), ("syslog.Z", MT.COMPRESS), ("a.lzma", MT.LZMA),
+                         ("disc.iso", MT.ISO9660), ("a.cpio", MT.CPIO), ("a.rpm", MT.RPM), ("a.xar", MT.XAR),
+                         ("a.arj", MT.ARJ)):
+        assert MT.name_type(name) == family[0], name
+
+
 def test_the_matcher_takes_exact_types_and_top_level_wildcards():
     assert MT.matches(["image/jpeg"], ["image/jpeg"]) and not MT.matches(["image/jpeg"], ["image/png"])
     assert MT.matches(["image/*"], ["image/png"]) and not MT.matches(["image/*"], ["application/pdf"])

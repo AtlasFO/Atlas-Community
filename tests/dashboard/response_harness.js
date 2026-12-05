@@ -43,6 +43,12 @@ const toggle = () => els['rs-toggle-done'].listeners.click.at(-1)();
 
 async function main() {
   await firstRound;
+  // The frame note is the payload's (the report's wording, picked by the
+  // read model): shown once as it came, or not at all; the page words none.
+  const hints = (app.innerHTML.match(/<div class="hint">/g) || []).length;
+  assert.strictEqual(hints, catalog.note ? 1 : 0, 'the frame note shows once, or not at all');
+  if (catalog.note) assert.ok(app.innerHTML.includes(`<div class="hint">${catalog.note}</div>`), 'the note is the payload\'s own');
+  assert.ok(!/assume|system_owner/.test(src), 'the page reads no owner and assumes none');
   assert.strictEqual(rows(), catalog.open, 'every open row is on the page, whatever its urgency');
   assert.strictEqual(doneRows(), 0, 'done rows stay hidden until asked for');
   toggle();

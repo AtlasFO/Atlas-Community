@@ -167,13 +167,16 @@ def absence_grounding(description: str, supporting_evidence: str = "",
     ``where`` hint naming those sources, and the ``alt_satisfies`` regex of a
     search that waives them. ``negative_completeness`` asks it of the whole
     trace at record time (was the search complete?); the citation checks ask
-    it of a finding's cited calls (is the citation that search?).
+    it of a finding's cited calls (is the citation that search?). The trace
+    is read as a search scan reads it, each call's argument record to its
+    head (core.execution_log.searched_head).
     """
+    from core.execution_log import searched_head
     category = classify(description)
     if not category:
         return None
     spec = MANIFESTS[category]
-    calls = list(tool_calls or [])
+    calls = [searched_head(e) for e in tool_calls or []]
     blob = f"{description or ''} {supporting_evidence or ''}"
     required = spec["required"]
     if callable(required):
@@ -192,7 +195,10 @@ def searches_of(grounding: dict, calls: list, claim_text: str = "", case_dir=Non
     call was asked to read - its command line, evidence reference and
     arguments - and on the head of what it returned, because a typed tool's
     command line names only the tool and the result echoes the path it read.
+    A match grants the search, so the arguments are read to the head of
+    their record (core.execution_log.searched_head).
     """
+    from core.execution_log import searched_head
     from .lineage_relevance import entry_text
     rows = grounding.get("required") or []
     alt = grounding.get("alt_satisfies")
@@ -200,13 +206,14 @@ def searches_of(grounding: dict, calls: list, claim_text: str = "", case_dir=Non
     for e in calls:
         if not isinstance(e, dict):
             continue
-        text = entry_text(e)
+        head = searched_head(e)
+        text = entry_text(head)
         if not text.strip():
             continue
         matched = [(sid, rx) for sid, rx, _hint in rows if rx.search(text)]
         if not matched and not (alt and alt.search(text)):
             continue
-        if matched and case_dir and _profiled_out(e, matched, claim_text, case_dir):
+        if matched and case_dir and _profiled_out(head, matched, claim_text, case_dir):
             continue
         out.append(e)
     return out

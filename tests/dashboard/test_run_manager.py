@@ -44,6 +44,27 @@ class TestStartBlocksExternalRun:
         # confirmed indirectly: no session got registered.
         assert mgr.get("CASE-B") is None
 
+    def test_a_recorded_pid_another_process_holds_blocks_no_start(self, tmp_path):
+        """The record's process is its pid and start time: a case whose
+        "running" record names a pid the kernel gave to another process
+        since has no live run, and its own process still has one."""
+        import json
+        import subprocess
+        from core.run_state import proc_state
+        case = tmp_path / "CASE-B"
+        (case / ".atlas").mkdir(parents=True)
+        mgr = run_manager.RunManager(repo_root=str(tmp_path))
+        other = subprocess.Popen(["sleep", "60"])
+        try:
+            start = proc_state(other.pid)[0]
+            for recorded, busy in ((str(int(start) + 1), False), (start, True)):
+                (case / ".atlas" / "run_status.json").write_text(json.dumps(
+                    {"stopped_reason": "running", "pid": other.pid, "pid_start": recorded}))
+                assert bool(mgr._busy(str(case), "CASE-B")) is busy
+        finally:
+            other.kill()
+            other.wait()
+
     def test_starts_normally_when_no_external_run(self, tmp_path, monkeypatch):
         (tmp_path / "CASE-B").mkdir()
         monkeypatch.setattr(read_models, "run_process_alive", lambda case_dir: False)

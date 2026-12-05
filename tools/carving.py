@@ -2,12 +2,12 @@
 import os
 from pathlib import Path
 from typing import Optional
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core import run, output_safe, DEFAULT_TIMEOUT, VOL_TIMEOUT, PLASO_TIMEOUT, scale_timeout
 from core.paths import assert_output_safe
 from tools._autodispatch import maybe_defer
 
-mcp = FastMCP("carving")
+mcp = ToolServer("carving")
 
 
 # Pure command builders — shared by the sync tools below and the background

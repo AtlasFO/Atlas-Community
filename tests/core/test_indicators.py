@@ -274,7 +274,8 @@ def test_the_markdown_opens_with_the_frame_and_the_ownership_warning(tmp_path):
     text = render_markdown(cat, case_id="X")
     head = text.splitlines()[:6]
     assert any(l.startswith("Frame: incident") for l in head)
-    assert any(l.startswith("Own-asset basis:") and "P0 baseline pending" in l for l in head)
+    assert any(l.startswith("Own-asset basis:") and "no system baseline: no Windows installation was profiled" in l
+               for l in head)
     assert "Verify ownership before deploying a block item." in head
     assert "## Block at the perimeter" in text and "## Affected assets" in text and "## Review before use" in text
     assert "| 198.51.100.7 | ip | attacker | LIKELY | 2031-02-04 10:41:03 UTC |" in text
@@ -381,8 +382,10 @@ def test_a_url_keeps_an_address_host_or_a_file_looking_host(tmp_path):
     from core.ioc_catalog import _candidates
     cands = _candidates("The payload came from http://203.0.113.7/stage2.ps1 and "
                         "https://release-archive.zip/setup; the intranet http://intranet.corp.local/login was reached.", set())
-    urls = {v for c, v in cands if c == "domain"}
+    urls = {v for c, v in cands if c == "url"}
     assert "http://203.0.113.7/stage2.ps1" in urls and "https://release-archive.zip/setup" in urls
+    # A URL is one value: its host is not typed a second time as a name.
+    assert not {v for c, v in cands if c in ("domain", "file")} & {"release-archive.zip", "intranet.corp.local"}
 
 
 def test_an_intranet_url_is_an_own_asset_not_infrastructure(tmp_path):
@@ -716,10 +719,11 @@ def test_request_echo_is_removed_by_argument_key_and_by_value():
                            "image": "evidence/ws01.E01", "hits": [{"user": "jane.doe", "msg": "logon"}]}),
                args={"filter": "jane.doe", "image": "evidence/ws01.E01"})
     assert I.printed_rows(e) == ['{"user": "jane.doe", "msg": "logon"}']
-    # A flat record loses the request the same way; its other fields stay.
-    flat = _entry(json.dumps({"success": True, "filter": "jane.doe", "pattern": "jane", "note": "nothing else"}),
-                  args={"filter": "jane.doe"})
-    assert I.printed_rows(flat) == ['{"success": true, "note": "nothing else"}']
+    # A flat record loses the request the same way, and a native result its
+    # note (the tool's own words about the result); its other fields stay.
+    flat = _entry(json.dumps({"success": True, "filter": "jane.doe", "pattern": "jane", "sha256": "5f" * 32,
+                              "note": "nothing else"}), args={"filter": "jane.doe"})
+    assert I.printed_rows(flat) == ['{"success": true, "sha256": "' + "5f" * 32 + '"}']
 
 
 def test_a_not_found_record_shows_nothing_it_was_asked_for():
@@ -739,7 +743,7 @@ def test_the_shared_key_list_is_the_fallback_without_args():
     """A baseline entry carries no args: the shared echo keys still go."""
     e = _entry(json.dumps({"pattern": "203.0.113.7", "terms": ["203.0.113.7"], "hits": [{"dst": "203.0.113.7:443"}]}))
     assert I.printed_rows(e) == ['{"dst": "203.0.113.7:443"}']
-    assert I.printed_text(_entry(json.dumps({"pattern": "203.0.113.7", "note": "no row"}))) == '{"note": "no row"}'
+    assert I.printed_text(_entry(json.dumps({"pattern": "203.0.113.7", "note": "no row"}))) == '{}'
 
 
 def test_a_cut_argument_string_still_strips_the_echo():
@@ -1093,7 +1097,7 @@ def test_an_index_hit_takes_its_source_calls_provenance(tmp_path, monkeypatch):
     prog = _call(l, "python3 -c 'print(\"203.0.113.7 is the relay\")'", "203.0.113.7 is the relay")
     ei.index_output(call_id=prog, tool="python3", text="203.0.113.7 is the relay\n" + filler)
     assert I.sightings("ip", "203.0.113.7", [], case_dir=str(case)) == []
-    (case / "evidence" / "c.pcap").write_text("x")
+    (case / "evidence" / "c.pcap").write_bytes(b"\xd4\xc3\xb2\xa1" + b"\0" * 20)      # a capture's header
     seen = _call(l, "tshark -r evidence/c.pcap", "")
     ei.index_output(call_id=seen, tool="tshark", text="2031-03-04 10:16:00 10.0.0.5 -> 203.0.113.7:443 SYN\n" + filler)
     found = I.sightings("ip", "203.0.113.7", [], case_dir=str(case))
@@ -1306,3 +1310,351 @@ def test_with_no_owner_named_an_attacker_row_on_a_listed_asset_takes_no_side(tmp
     kept = I.validate([dict(row)], call_ids=[cid], case_dir=str(case), frame="neutral")["kept"]
     assert kept[0]["side"] == "undetermined" and not kept[0].get("compromised")
     assert "no owner is named" in kept[0]["note"]
+
+
+def test_a_sighting_says_how_its_host_was_found(tmp_path, monkeypatch):
+    """``by``: a showing row's host column ("row", whatever host its text
+    also names), a host named only in a showing row's text ("text"), a call
+    that read one host's evidence ("call"), and "" for a fallback: the
+    first of several hosts the call read, or the finding's own host."""
+    case, l = _case_log(tmp_path, monkeypatch)
+    (case / ".atlas" / "evidence_links.json").write_text(json.dumps({"entries": [
+        {"label": "CORP-WS01", "path": "evidence/ws01", "kind": "folder"},
+        {"label": "CORP-WS02", "path": "evidence/ws02", "kind": "folder"},
+        {"label": "CORP-DC01", "path": "evidence/dc01", "kind": "folder"}],
+        "hosts": ["CORP-WS01", "CORP-WS02", "CORP-DC01"]}))
+    for rel in ("evidence/ws01/a.txt", "evidence/ws02/b.txt", "evidence/misc/notes.txt"):
+        (case / rel).parent.mkdir(parents=True, exist_ok=True)
+        (case / rel).write_text("x")
+
+    def seen(cid):
+        return I._sighting("file", "locker31.exe", cid, l.index().by_call_id[cid], cited=True,
+                           claim_host="CORP-WS02", case_dir=str(case))
+    column = _call(l, "<py>:table_table_query", json.dumps({"hits": [
+        {"Computer": "CORP-WS01", "Image": "C:\\Users\\Public\\locker31.exe",
+         "Detail": "copied from \\\\CORP-DC01\\share"}]}), args={"table_id": "t1", "sql": "select * from t"})
+    s = seen(column)
+    assert (s["host"], s["by"]) == ("CORP-WS01", "row")
+    mention = _call(l, "strings evidence/misc/notes.txt",
+                    "2031-03-04 10:16:00 locker31.exe copied to \\\\CORP-DC01\\c$\n", ref="evidence/misc/notes.txt")
+    s = seen(mention)
+    assert (s["host"], s["by"]) == ("CORP-DC01", "text")
+    one_host = _call(l, "strings evidence/ws02/b.txt", "r/r 5-128-1: locker31.exe\n", ref="evidence/ws02/b.txt")
+    s = seen(one_host)
+    assert (s["host"], s["by"]) == ("CORP-WS02", "call")
+    two_hosts = _call(l, "grep -h locker31 evidence/ws01/a.txt evidence/ws02/b.txt", "r/r 9-128-1: locker31.exe\n")
+    s = seen(two_hosts)
+    assert (s["host"], s["by"]) == ("CORP-WS01", "")
+    no_host = _call(l, "strings evidence/misc/notes.txt", "r/r 7-128-1: locker31.exe\n", ref="evidence/misc/notes.txt")
+    s = seen(no_host)
+    assert (s["host"], s["by"]) == ("CORP-WS02", "") and s["located"] is True
+    # The stored row (what claim.add_indicators returns as kept) carries it.
+    kept = I.validate([{"type": "file", "value": "locker31.exe", "side": "attacker"}],
+                      call_ids=[one_host], case_dir=str(case), host="CORP-WS02")["kept"]
+    first = kept[0]["sightings"][0]
+    assert first["call"] == one_host and first["cited"] is True and first["by"] == "call"
+    assert set(first) == {"call", "tool", "host", "cited", "located", "first", "last", "rows", "by"}
+    # The line record_finding prints for a kept row does not read it.
+    without = {"sightings": [{k: v for k, v in x.items() if k != "by"} for x in kept[0]["sightings"]]}
+    assert I.seen_text(kept[0]) == I.seen_text(without) != ""
+
+
+_ENV_BRIEF = ("# Case: X\n\n**Case ID:** X\n**System owner:** {owner}\n\n## Environment\n\n"
+              "| Kind | Value | Notes |\n|---|---|---|\n| range | 10.0.0.0/24 | office |\n")
+
+
+@pytest.mark.parametrize("owner, frame, side, compromised, note", [
+    ("victim", "incident", "victim", True, "stated attacker, matches own asset network range 10.0.0.0/24 "
+                                           "(the case brief's Environment table)"),
+    ("suspect", "subject", "subject", True, "network range 10.0.0.0/24 (the case brief's Environment table)"),
+    ("unknown", "neutral", "undetermined", None, "network range 10.0.0.0/24 (the case brief's Environment table)"
+                                                 "); no owner is named"),
+])
+def test_an_attacker_row_inside_an_environment_range_follows_the_frame(tmp_path, owner, frame, side,
+                                                                      compromised, note):
+    d = _case(tmp_path, brief=_ENV_BRIEF.format(owner=owner))
+    l, ids = _log(tmp_path, "2031-04-02 08:14:05 logon ok from 10.0.0.23 then 203.0.113.9 served p.bin")
+    rows = [{"type": "ip", "value": "10.0.0.23", "side": "attacker"},
+            {"type": "ip", "value": "203.0.113.9", "side": "attacker"}]
+    with patch("core.execution_log.log", l):
+        out = I.validate([dict(r) for r in rows], call_ids=ids, case_dir=d, frame=frame)
+        kept = {r["value"]: r for r in out["kept"]}
+        assert kept["10.0.0.23"]["side"] == side and kept["10.0.0.23"].get("compromised") is compromised
+        assert note in kept["10.0.0.23"]["note"]
+        assert kept["203.0.113.9"]["side"] == "attacker"
+        # without the row the address stays the attacker's as stated
+        (d / "CASE.md").write_text(f"# Case: X\n\n**System owner:** {owner}\n", encoding="utf-8")
+        bare = {r["value"]: r for r in I.validate([dict(r) for r in rows], call_ids=ids, case_dir=d,
+                                                   frame=frame)["kept"]}
+    assert bare["10.0.0.23"]["side"] == "attacker" and not bare["10.0.0.23"].get("note")
+
+
+def test_a_victim_or_third_party_row_inside_an_environment_range_keeps_its_side_in_the_subject_frame(tmp_path):
+    d = _case(tmp_path, brief=_ENV_BRIEF.format(owner="suspect"))
+    l, ids = _log(tmp_path, "2031-04-02 08:14:05 logon ok from 10.0.0.23 to 10.0.0.50")
+    rows = [{"type": "ip", "value": "10.0.0.23", "side": "victim"},
+            {"type": "ip", "value": "10.0.0.50", "side": "third_party"}]
+    with patch("core.execution_log.log", l):
+        kept = {r["value"]: r for r in I.validate(rows, call_ids=ids, case_dir=d, frame="subject")["kept"]}
+    assert kept["10.0.0.23"]["side"] == "victim" and not kept["10.0.0.23"].get("compromised")
+    assert kept["10.0.0.50"]["side"] == "third_party" and not kept["10.0.0.50"].get("compromised")
+
+
+# ── a native result's own words about its result ────────────────────────
+
+def _flat_native(note, *, after=None, **fields):
+    """A flat hash_file-shaped result (no identical_to): ``fields`` first,
+    the note, then ``after``."""
+    rec = {"success": True, "file": "analysis/export/report.pdf", "size_bytes": 4096, "md5": "0f" * 16,
+           "sha256": _OWN_SHA, **fields, "note": note, **(after or {})}
+    return json.dumps(rec)
+
+
+_HASH_ARGS = {"file": "analysis/export/report.pdf"}
+_PROSE_NOTE = f"identical to a file whose sha256 is {_PROSE_SHA}"
+
+
+def test_a_flat_native_records_note_is_no_field_and_no_sighting(tmp_path, monkeypatch):
+    case, l = _case_log(tmp_path, monkeypatch)
+    _table(case, "analysis/export/report.pdf")
+    raw = _flat_native(_PROSE_NOTE)
+    cid = _call(l, "<py>:hash_hash_file", raw, args=_HASH_ARGS)
+    kept = I.validate([{"type": "hash", "value": _OWN_SHA, "side": "subject"}], call_ids=[cid], case_dir=str(case))["kept"]
+    assert kept and kept[0]["sightings"][0]["call"] == cid
+    out = I.validate([{"type": "hash", "value": _PROSE_SHA, "side": "subject"}], call_ids=[cid], case_dir=str(case))
+    assert out["kept"] == [] and out["dropped"][0]["refusal"] == "presence"
+    rows = I.printed_rows(_entry(raw, args=_HASH_ARGS, cmd="<py>:hash_hash_file"))
+    assert len(rows) == 1 and "sha256 is" not in rows[0] and "4096" in rows[0] and _OWN_SHA in rows[0]
+
+
+def test_a_short_hint_goes_and_a_descriptive_field_stays(tmp_path, monkeypatch):
+    desc = "PE32 executable (GUI) Intel 80386, for MS Windows"
+    hint = "plugin 'x' resolved to 'y'"
+    raw = json.dumps({"success": True, "file": "analysis/export/tool.exe", "description": desc, "sha256": _OWN_SHA,
+                      "hint": hint})
+    e = _entry(raw, args={"file": "analysis/export/tool.exe"}, cmd="<py>:misc_file_type")
+    shown = I.rows_text(e)
+    assert desc in shown and _OWN_SHA in shown and "resolved to" not in shown
+    case, l = _case_log(tmp_path, monkeypatch)
+    _table(case, "analysis/export/tool.exe")
+    cid = _call(l, "<py>:misc_file_type", raw, args={"file": "analysis/export/tool.exe"})
+    assert I.validate([{"type": "hash", "value": _OWN_SHA, "side": "subject"}], call_ids=[cid],
+                      case_dir=str(case))["kept"]
+    # beside a list of related records the hint is no field of the record's own row either
+    beside = _entry(json.dumps({"sha256": _OWN_SHA, "hint": hint, "related": [{"path": "analysis/a.bin"}]}),
+                    cmd="<py>:misc_example_record")
+    assert I.printed_rows(beside) == ['{"path": "analysis/a.bin"}', '{"sha256": "' + _OWN_SHA + '"}']
+
+
+def test_the_guidance_rule_reads_a_native_top_level_key_by_its_shape():
+    note = "compare with the copy under analysis/carved first"
+    other = _entry(json.dumps({"rowid": 1, "note": note}), cmd="sqlite3 -json analysis/x.db 'select * from t'")
+    assert note in I.rows_text(other)
+    shapes = {"Note": "kept-a", "notes_count": 3, "hint_text": "kept-b", "warnings": ["kept-c"],
+              "scope_note": "gone-d", "notes": "gone-e", "next_step": "gone-f", "sha256": _OWN_SHA}
+    shown = I.rows_text(_entry(json.dumps(shapes), cmd="<py>:misc_example_record"))
+    assert all(x in shown for x in ("kept-a", "notes_count", "kept-b", "kept-c", _OWN_SHA))
+    assert not any(x in shown for x in ("gone-d", "gone-e", "gone-f"))
+    # a record that is only its success flag and a note is still one row, not "no rows"
+    assert I.printed_rows(_entry(json.dumps({"success": True, "note": note}), cmd="<py>:misc_example_record")) == [
+        '{"success": true}']
+
+
+def test_a_cut_flat_native_record_loses_its_note_where_it_stands(tmp_path, monkeypatch):
+    head = _flat_native(_PROSE_NOTE, after={"pad": "z" * 5000})
+    after = json.dumps({"success": True, "detail": {"engine": "x"}, "note": _PROSE_NOTE, "sha256": _OWN_SHA,
+                        "pad": "z" * 5000})
+    for raw in (head, after):
+        shown = "\n".join(I.printed_rows(_entry(raw[:4000], args=_HASH_ARGS, cmd="<py>:hash_hash_file")))
+        assert _PROSE_SHA not in shown and "sha256 is" not in shown and _OWN_SHA in shown
+    case, l = _case_log(tmp_path, monkeypatch)
+    _table(case, "analysis/export/report.pdf")
+    cid = _call(l, "<py>:hash_hash_file", after[:4000], args=_HASH_ARGS)
+    entry = l.index().by_call_id[cid]
+
+    def seen(value):
+        return I._sighting("hash", value, cid, entry, cited=True, claim_host="", case_dir=str(case),
+                           text=after[:4096])
+    assert seen(_OWN_SHA) is not None and seen(_PROSE_SHA) is None
+
+
+def test_window_zero_of_a_flat_native_result_loses_the_note_after_a_nested_dict():
+    raw = json.dumps({"success": True, "detail": {"engine": "x"}, "note": _PROSE_NOTE, "sha256": _OWN_SHA,
+                      "pad": "z" * 5000})
+    assert len(raw) > 4096
+    native = _entry(raw[:4000], args=_HASH_ARGS, cmd="<py>:hash_hash_file")
+    shown = I.rows_text(native, text=raw[:4096], windowed=True)
+    assert _PROSE_SHA not in shown and _OWN_SHA in shown
+    other = _entry(raw[:4000], cmd="sqlite3 -json analysis/x.db 'select * from t'")
+    assert _PROSE_SHA in I.rows_text(other, text=raw[:4096], windowed=True)
+
+
+def test_an_entry_with_a_spill_and_no_excerpt_keeps_its_note(tmp_path):
+    spill = tmp_path / "out.json"
+    spill.write_text(_flat_native(_PROSE_NOTE))
+    e = _entry("", args=_HASH_ARGS, cmd="<py>:hash_hash_file")
+    e["stdout_file"] = str(spill)
+    assert _PROSE_SHA in I.rows_text(e)
+
+
+def test_a_native_spill_heads_note_names_no_entity(tmp_path):
+    from core.ioc_pivots import _spilled_entities
+    spill = tmp_path / "out.json"
+    spill.write_text(json.dumps({"success": True, "src": "203.0.113.20",
+                                 "note": "compare with 198.51.100.77 before you close", "pad": "z" * 100}))
+    native = dict(_entry("", cmd="<py>:misc_example_record"), call_id=1)
+    ents = _spilled_entities(str(spill), native)
+    assert "ip:203.0.113.20" in ents and "ip:198.51.100.77" not in ents
+    other = dict(_entry("", cmd="sqlite3 -json analysis/x.db 'select 1'"), call_id=2)
+    assert "ip:198.51.100.77" in _spilled_entities(str(spill), other)
+
+
+def test_a_native_result_sets_header_note_goes_and_its_rows_message_and_notes_columns_stay():
+    note_ip = "198.51.100.250"
+    rows = [{"_sheet": "-", "_row": i, "datetime": f"2031-01-01T00:00:{i % 60:02d}Z",
+             "message": f"Logon from 203.0.113.{i % 250} by jane.doe", "notes": f"seen 198.51.100.{i % 250}"}
+            for i in range(400)]
+    raw = json.dumps({"success": True, "path": "analysis/ws01/logons.jsonl", "note": "rows clipped near " + note_ip,
+                      "rows": rows})
+    e = _entry(raw[:4000], cmd="<py>:table_table_query", args={"path": "analysis/ws01/logons.jsonl"})
+    at = raw.index('{"_sheet": "-", "_row": 200')
+    pieces = {"whole": raw, "cut": raw[:4096], "interior": raw[4096 * 3:4096 * 4], "at_row": raw[at:at + 4096]}
+
+    def ips(text):
+        return set(re.findall(r"203\.0\.113\.\d+|198\.51\.100\.\d+", text))
+    for name, piece in pieces.items():
+        shown = I.rows_text(e, text=piece, windowed=True)
+        assert ips(piece) - {note_ip} <= ips(shown), name
+        assert "logon from 203.0.113.200" in shown.lower() or name in ("cut", "interior"), name
+        if name in ("whole", "cut"):
+            assert note_ip not in shown, name
+
+
+def test_a_cut_flat_native_record_keeps_its_nested_note_and_its_records_under_a_note_key(tmp_path):
+    from pydantic_core import from_json
+    raw = json.dumps({"success": True, "file": "analysis/export/report.pdf", "detail": {"note": "nested-kept", "x": 1},
+                      "note": _PROSE_NOTE, "sha256": _OWN_SHA, "pad": "z" * 5000})
+    e = _entry(raw[:4000], args=_HASH_ARGS, cmd="<py>:hash_hash_file")
+    whole, cut = I.printed_rows(e, text=raw), I.printed_rows(e, text=raw[:4096])
+    assert len(whole) == len(cut) == 1
+    for row in (whole[0], cut[0]):
+        assert "nested-kept" in row and _PROSE_SHA not in row and _OWN_SHA in row
+    # the cut row holds the whole row's fields, its pad cut short
+    as_read = [{k: v for k, v in from_json(r, allow_partial="trailing-strings").items() if k != "pad"}
+               for r in (whole[0], cut[0])]
+    assert as_read[0] == as_read[1]
+    # a list of records under a note key is rows in every read; the hint beside it goes
+    listed = json.dumps({"notes": [{"title": "t", "path": "C:/x/203.0.113.9.txt"}], "count": 1, "hint": "h"})
+    le = _entry(listed, cmd="<py>:misc_example_record")
+    in_list = listed[:listed.index("}]") + 1]
+    assert I.printed_rows(le) == I.printed_rows(le, text=in_list) == [
+        '{"title": "t", "path": "c:/x/203.0.113.9.txt"}']
+    head = I._without_echo_fields(listed, frozenset(), frozenset(), guidance=True)
+    assert json.loads(head) == {"notes": [{"title": "t", "path": "C:/x/203.0.113.9.txt"}], "count": 1}
+    from core.ioc_pivots import _spilled_entities
+    spill = tmp_path / "notes.json"
+    spill.write_text(json.dumps({"notes": [{"title": "t", "src": "203.0.113.9"}], "count": 1,
+                                 "hint": "check 198.51.100.66 first"}))
+    ents = _spilled_entities(str(spill), dict(le, call_id=3))
+    assert "ip:203.0.113.9" in ents and "ip:198.51.100.66" not in ents
+    # a cut that falls in a hints list of strings leaves no hint row
+    hints = '{"sha256": "' + _OWN_SHA + '", "hints": ["check 198.51.100.5 first", "and then 198.51.100.'
+    rows = I.printed_rows(_entry(hints, cmd="<py>:misc_example_record"))
+    assert len(rows) == 1 and _OWN_SHA in rows[0] and "198.51.100" not in rows[0]
+
+
+def test_drop_top_members_takes_the_top_level_only():
+    drop = I.GUIDANCE_KEY_RE.search
+    cases = {
+        '{"note": "x", "a": 1, "b": 2}': {"a": 1, "b": 2},
+        '{"a": 1, "note": "x", "b": 2}': {"a": 1, "b": 2},
+        '{"a": 1, "b": 2, "note": "x"}': {"a": 1, "b": 2},
+        '{"hints": ["p", "q"], "format_notes": {"k": "v"}, "a": 1}': {"a": 1},
+        '{"a": {"note": "kept"}, "b": [1, {"note": "kept"}], "warning": "x"}': {"a": {"note": "kept"},
+                                                                                 "b": [1, {"note": "kept"}]},
+        '{\n  "a": 1,\n  "note": "x",\n  "b": "q\\"note"\n}': {"a": 1, "b": 'q"note'},
+        '{"note": "x"}': {},
+    }
+    for text, want in cases.items():
+        assert json.loads(I._drop_top_members(text, drop)) == want, text
+    assert I._drop_top_members('{\n  "a": 1,\n  "note": "x",\n  "b": 2\n}', drop) == '{\n  "a": 1,\n  "b": 2\n}'
+    # cut inside a value: the member goes to the cut; cut inside a key: the rest stays as it is
+    assert I._drop_top_members('{"a": 1, "note": "cut he', drop) == '{"a": 1'
+    assert I._drop_top_members('{"a": 1, "note": [1, {"x', drop) == '{"a": 1'
+    assert I._drop_top_members('{"a": 1, "hint": "h", "no', drop) == '{"a": 1, "no'
+    # leading white space is kept, never doubled; nothing to drop or no object: the text unchanged
+    assert I._drop_top_members('  {"a": 1, "note": "x"}', drop) == '  {"a": 1}'
+    for same in ('{"a":1,"b":2}', '{1234} log line', '["note", 1]', '{"a": {"note": "k"}}'):
+        assert I._drop_top_members(same, drop) == same
+
+
+def test_a_stand_in_from_index_windows_reads_every_window_and_keeps_its_note(tmp_path, monkeypatch):
+    from core.evidence_index import index_output
+    from core.evidence_resolver import _call_entry
+    case, _l = _case_log(tmp_path, monkeypatch)
+    note_ip = "198.51.100.250"
+    rows = [{"_row": i, "message": f"Logon from 203.0.113.{i} by jane.doe via CORP-WS01"} for i in range(120)]
+    raw = json.dumps({"success": True, "note": "rows clipped near " + note_ip, "rows": rows})
+    assert 8192 < len(raw) <= 3 * 4096
+    index_output(77, "table_table_query", raw)
+    entry = _call_entry(case, 77, {})
+    assert entry["cmd"] == "<py>:table_table_query" and entry["stdout_excerpt"].startswith('{"success": true')
+    assert entry["index_standin"] is True
+    # the windows are joined by a line break inside a string: the stand-in is
+    # no JSON, read by the text branch
+    with pytest.raises(ValueError):
+        json.loads(entry["stdout_excerpt"])
+    shown = I.rows_text(entry)
+    found = set(re.findall(r"203\.0\.113\.\d+", entry["stdout_excerpt"]))
+    assert found and found <= set(re.findall(r"203\.0\.113\.\d+", shown))
+    # the index cannot say its source is a native result, so the stand-in
+    # keeps the envelope's note (the residual _rows_of names)
+    assert note_ip in shown
+
+
+def test_a_stand_in_of_a_shell_program_keeps_its_guidance_named_columns(tmp_path, monkeypatch):
+    from core.evidence_index import index_output
+    from core.evidence_resolver import _call_entry
+    case, _l = _case_log(tmp_path, monkeypatch)
+    raw = json.dumps({"message": "Logon from 203.0.113.5 by CORP\\jane.doe", "host": "CORP-WS01",
+                      "notes": "seen 198.51.100.7", "pad": "z" * 5000})
+    index_output(78, "jq", raw)
+    entry = _call_entry(case, 78, {})
+    assert entry["cmd"] == "<py>:jq" and entry["index_standin"] is True
+    shown = I.rows_text(entry)
+    assert "203.0.113.5" in shown and "198.51.100.7" in shown
+    # the same text as a native trace entry loses both: the marker alone decides
+    native = {k: v for k, v in entry.items() if k != "index_standin"}
+    assert "203.0.113.5" not in I.rows_text(native) and "198.51.100.7" not in I.rows_text(native)
+
+
+@pytest.mark.parametrize("kind, value, given, kept", [
+    ("ip", "10.0.0.23", "source", "source"), ("ip", "10.0.0.23", " SRC ", "source"),
+    ("account", "svc-backup", "actor", "source"), ("host", "CORP-WS01", "destination", "target"),
+    ("url", "http://files.example.com/a.zip", "target", "target"),
+    ("ip", "10.0.0.23", "pivot", None), ("ip", "10.0.0.23", "", None),
+    ("file", "svc-sync.exe", "source", None), ("hash", "0f" * 16, "source", None),
+])
+def test_a_row_keeps_the_end_of_the_activity_its_finding_states(kind, value, given, kept):
+    out, why = I.normalize_row({"type": kind, "value": value, "side": "victim", "role": given})
+    assert why == "" and out.get("role") == kept
+
+
+def test_the_record_time_check_keeps_the_role_and_marks_nothing(tmp_path):
+    d = _case(tmp_path, brief=_ENV_BRIEF.format(owner="victim"))
+    l, ids = _log(tmp_path, "2031-04-02 08:14:05 logon ok from 10.0.0.23 then 203.0.113.9 served p.bin")
+    rows = [{"type": "ip", "value": "10.0.0.23", "side": "victim", "role": "source"},
+            {"type": "ip", "value": "203.0.113.9", "side": "attacker"}]
+    with patch("core.execution_log.log", l):
+        out = I.validate(rows, call_ids=ids, case_dir=d, frame="incident")
+        kept = {r["value"]: r for r in out["kept"]}
+        assert kept["10.0.0.23"]["role"] == "source" and kept["10.0.0.23"]["side"] == "victim"
+        assert not kept["10.0.0.23"].get("compromised") and not out["resided"]
+        # the rule itself, over the checked rows of the finding with their own-asset entries
+        from core.own_assets import lookup, own_assets
+        assets = own_assets(d)
+        sided = [(r, lookup(assets, r["value"], "ip")) for r in out["kept"]]
+        I.mark_acting(sided, "incident")
+    assert kept["10.0.0.23"]["compromised"] is True and kept["10.0.0.23"]["side"] == "victim"
+    assert "network range 10.0.0.0/24" in kept["10.0.0.23"]["note"]
+    assert not kept["203.0.113.9"].get("compromised")

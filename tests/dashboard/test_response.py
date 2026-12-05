@@ -86,6 +86,40 @@ class TestCatalog:
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "response harness: ok" in proc.stdout
 
+    @pytest.mark.parametrize("rows, key", [
+        ("**System owner:** victim\n", ""),
+        ("**Engagement:** examination\n**System owner:** victim\n", "response_examination_note"),
+        ("**Engagement:** examination\n**System owner:** victim\n**Subject:** Jane Doe\n", "response_examination_note"),
+        ("**Engagement:** examination\n**System owner:** suspect\n", "response_suspect_note"),
+        ("**Engagement:** examination\n**Subject:** Jane Doe\n", "response_subject_note"),
+        ("**Subject:** Jane Doe\n", "response_subject_note"),
+        ("**Engagement:** examination\n", "response_neutral_note"),
+        ("", "response_neutral_note"),
+    ])
+    def test_the_tab_note_is_the_reports_own_by_frame(self, tmp_path, rows, key):
+        """The tab's frame note is the report section's (one rule picks the
+        key, core.recommendations.response_note_key): the page words no
+        frame itself, and no frame is told that a victim is assumed."""
+        from core.report_i18n import t
+        d = tmp_path / "CASE-1"
+        (d / ".atlas").mkdir(parents=True)
+        (d / "CASE.md").write_text("**Case ID:** X\n" + rows, encoding="utf-8")
+        cg.add_recommendation(d, action="Preserve the mailbox of jane.doe@example.com", phase="escalate",
+                              urgency="now", source="prior_knowledge")
+        cat = read_models.recommendation_catalog(str(d))
+        assert cat["note"] == (t(key, "en") if key else "")
+        assert "owner is the victim" not in cat["note"] and "assume the owner" not in cat["note"]
+        if shutil.which("node") is None:
+            return
+        payload = tmp_path / "catalog.json"
+        payload.write_text(json.dumps(cat))
+        proc = subprocess.run(
+            ["node", str(ROOT / "tests/dashboard/response_harness.js"),
+             str(ROOT / "dashboard/recommendations.html"), str(payload)],
+            capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "response harness: ok" in proc.stdout
+
 
 class TestRoles:
     def test_reading_is_for_everyone_and_marking_done_is_not(self):

@@ -2,6 +2,8 @@
 how a part is answered, limited or reopened."""
 from __future__ import annotations
 
+from typing import ClassVar
+
 import pytest
 
 from core import answer_values as av
@@ -206,11 +208,24 @@ class TestLimitationsThroughTheTool:
                         confidence="LIKELY", enforce_validation=False)["node_id"]
         r = update_task(case, tid, status="answered", related_claim_ids=[cid])
         assert not r["success"] and r["gate"] == "task_parts_open"
-        assert "p2 accounts (needs a value of kind account)" in r["error"]
-        # Nothing is recorded by a refused call: the parts printed are the
-        # saved ones; what the call would have set is said in the error.
-        assert "p1 would be answered: Pacific Standard Time" in r["error"]
-        assert not any("answered: Pacific Standard Time" in x for x in r["parts"])
+        # The open part is counted in the error and listed first under
+        # parts with its type as the part lines print it; no clause about
+        # the call's belief, which holds p1.
+        assert ("and 1 is open (the first line under parts; when parts is cut, "
+                "parts_not_shown counts the lines left out") in r["error"]
+        assert ". Name in parts the belief that answers each open part" in r["error"]
+        assert "needs a value of kind" not in r["error"] and "answer no part" not in r["error"]
+        # The refused label keeps what held: the part the link answers and
+        # the link are stored, named in the reply once and printed.
+        from core.investigation_tasks import load_tasks
+        assert f"saved by this call: p1 answered: Pacific Standard Time by {cid}, links {cid}. " in r["error"]
+        assert "saved" not in r and "verdicts" not in r
+        stored = load_tasks(case)["tasks"][0]
+        assert stored["status"] == "partial" and stored["related_claim_ids"] == [cid]
+        assert r["parts"] == rp.summary_lines(stored)[::-1] and r["parts"][0] == "p2 accounts (account) open"
+        assert "answered: Pacific Standard Time" in r["parts"][1]
+        # The close sent after it names the same belief: related, as the
+        # stored answer of a part, whatever words the request uses.
         r = update_task(case, tid, status="partial", related_claim_ids=[cid])
         assert r["success"] and r["task"]["status"] == "partial"
 
@@ -261,6 +276,383 @@ class TestLimitationsThroughTheTool:
         r = update_task(case2, tid2, parts={"p2": {"limitation": {
             "basis": "out_of_scope", "reason": "the brief puts the accounts out of scope"}}})
         assert r["success"]
+
+    # A close whose parts are all decided: the parts give the status, so the
+    # open-part refusal has nothing to name and is never the reply.
+    SCOPED = ("**Case ID:** Y\n\nAccounts are out of scope for this engagement.\n\n"
+              "## Investigation Requests\n- Baseline — timezone, accounts.\n")
+    ZONE = "The time zone of the notebook is Pacific Standard Time (SYSTEM TimeZoneInformation)."
+    # Shares the question's words (the relatedness gate passes) and states
+    # no value, so it answers no part.
+    NO_VALUE = "The timezone of the notebook and its accounts were not recoverable."
+    OUT: ClassVar[dict] = {"limitation": {"basis": "out_of_scope", "reason": "the brief puts the accounts out of scope"}}
+    ABSENT: ClassVar[dict] = {"limitation": {"basis": "source_absent", "reason": "no SYSTEM hive was collected for the notebook"}}
+
+    def _belief(self, case, statement):
+        from core.claim_graph import add_claim
+        return add_claim(case, statement, confidence="LIKELY", enforce_validation=False)["node_id"]
+
+    def _hold(self, monkeypatch):
+        monkeypatch.setattr("core.evidence_depth.task_depth", lambda c, task: (False, "CORP-WS01: read 1, open 3"))
+
+    def test_blocked_asked_over_an_answered_part_is_stored_answered_with_a_note(self, tmp_path):
+        from core.investigation_tasks import load_tasks, update_task
+        case, tid = self._case(tmp_path, self.SCOPED)
+        cid = self._belief(case, self.ZONE)
+        r = update_task(case, tid, status="blocked_missing_evidence", parts={"p1": {"claim_ids": [cid]}, "p2": self.OUT})
+        t = load_tasks(case)["tasks"][0]
+        assert r["success"] and r["task"]["status"] == "answered" and t["status"] == "answered"
+        assert [p["status"] for p in t["parts"]] == ["answered", "limited"]
+        assert t["parts"][1]["limitation"]["basis"] == "out_of_scope"
+        note, = r["notes"]
+        assert "the parts give 'answered', not 'blocked_missing_evidence'" in note
+        assert "(1 answered, 1 limited)" in note
+        assert "the limited parts stay in the answer as not determined" in note
+        assert "open:" not in str(r)
+
+    def test_answered_asked_over_limited_parts_alone_is_refused_and_names_them(self, tmp_path):
+        from core.investigation_tasks import load_tasks, update_task
+        case, tid = self._case(tmp_path, self.SCOPED)
+        cid = self._belief(case, self.NO_VALUE)
+        # The limitations sent with the close: the label is refused, the
+        # limitations and the link are kept under the status the parts give.
+        r = update_task(case, tid, status="answered", related_claim_ids=[cid], parts={"p1": self.ABSENT, "p2": self.OUT})
+        assert not r["success"] and r["gate"] == "task_no_part_answered"
+        assert r["error"].startswith("p1 saved; p2 saved; status 'answered' refused, the task is "
+                                     "'blocked_missing_evidence'; saved by this call: p1 limited: source_absent, "
+                                     f"p2 limited: out_of_scope, links {cid}. 'answered' needs a part answered")
+        saved = load_tasks(case)["tasks"][0]
+        assert saved["status"] == "blocked_missing_evidence" and saved["related_claim_ids"] == [cid]
+        assert [p["status"] for p in saved["parts"]] == ["limited", "limited"]
+        # The close alone, over the stored limitations: the same refusal,
+        # nothing new, and they stand.
+        r = update_task(case, tid, status="answered", related_claim_ids=[cid])
+        assert not r["success"] and r["gate"] == "task_no_part_answered" and "saved" not in r
+        assert "saved by this call: nothing new" in r["error"]
+        assert "every part is limited (2 parts, each listed under parts with its basis)" in r["error"]
+        assert [line.split("not determined: ")[1].split(" — ")[0] for line in r["parts"]] == [
+            "source_absent", "out_of_scope"]
+        assert 'parts={"<id>": {"claim_ids": [...]}}' in r["error"]
+        assert "the limitations stand and give the request 'blocked_missing_evidence'" in r["error"]
+        assert "open:" not in r["error"] and "Nothing was recorded" not in r["error"]
+        assert load_tasks(case)["tasks"][0] == saved
+
+    def test_a_belief_in_other_words_reaches_the_limited_part_it_answers(self, tmp_path):
+        from core.investigation_tasks import load_tasks, update_task
+        # The belief states the value and shares no word with the request
+        # ("time zone" beside "timezone"): it is related through the part it
+        # answers, limited or not, so the close reaches the refusal that
+        # names the way out, and the way out holds under the asked label.
+        case, tid = self._case(tmp_path, self.SCOPED)
+        cid = self._belief(case, self.ZONE)
+        assert update_task(case, tid, parts={"p1": self.ABSENT, "p2": self.OUT})["success"]
+        r = update_task(case, tid, status="answered", related_claim_ids=[cid])
+        assert not r["success"] and r["gate"] == "task_no_part_answered"
+        assert any(c.startswith(cid) for c in r["candidates"])
+        r = update_task(case, tid, status="answered", related_claim_ids=[cid], parts={"p1": {"claim_ids": [cid]}})
+        t = load_tasks(case)["tasks"][0]
+        assert r["success"] and t["status"] == "answered" and [p["status"] for p in t["parts"]] == ["answered", "limited"]
+        # The same way out with no link named beside it, in one call.
+        case, tid = self._case(tmp_path / "b", self.SCOPED)
+        cid = self._belief(case, self.ZONE)
+        assert update_task(case, tid, parts={"p1": self.ABSENT, "p2": self.OUT})["success"]
+        r = update_task(case, tid, status="answered", parts={"p1": {"claim_ids": [cid]}})
+        assert r["success"] and load_tasks(case)["tasks"][0]["status"] == "answered"
+        # A belief that answers no part stays unrelated, limited parts or not.
+        case, tid = self._case(tmp_path / "c", self.SCOPED)
+        other = self._belief(case, "The desktop wallpaper of the notebook is a mountain photograph.")
+        assert update_task(case, tid, parts={"p1": self.ABSENT, "p2": self.OUT})["success"]
+        r = update_task(case, tid, status="answered", related_claim_ids=[other])
+        assert not r["success"] and r["gate"] == "task_answer_unrelated"
+
+    def test_a_close_reads_support_as_the_close_out_does(self, tmp_path):
+        from core.claim_graph import supersede
+        from core.investigation_tasks import _support_ids, load_tasks, repair_unsupported_answers, update_task
+
+        def stored(case):
+            t = load_tasks(case)["tasks"][0]
+            return t["status"], t["related_claim_ids"], [p["status"] for p in t["parts"]]
+
+        # A part answered through parts alone (no related id) supports the
+        # close under every label: the right label is never the refused one.
+        for name, label in (("a", "answered"), ("b", "blocked_missing_evidence"), ("c", "partial")):
+            case, tid = self._case(tmp_path / name, self.SCOPED)
+            cid = self._belief(case, self.ZONE)
+            assert update_task(case, tid, parts={"p1": {"claim_ids": [cid]}})["success"]
+            r = update_task(case, tid, status=label, parts={"p2": self.OUT})
+            assert r["success"], (label, r)
+            assert stored(case) == ("answered", [], ["answered", "limited"])
+        # The state the tool stored is one it accepts again, and the
+        # close-out keeps it.
+        for label in ("answered", "partial"):
+            assert update_task(case, tid, status=label)["success"]
+            assert stored(case) == ("answered", [], ["answered", "limited"])
+        assert repair_unsupported_answers(case) == []
+        # A belief that is gone supports nothing, named for a part or not.
+        case, tid = self._case(tmp_path / "d", self.SCOPED)
+        gone = self._belief(case, self.ZONE)
+        assert supersede(case, gone, reason="the hive read was of another machine")["success"]
+        r = update_task(case, tid, status="answered", parts={"p1": {"claim_ids": [gone]}})
+        assert not r["success"] and r["gate"] == "task_answer_unsupported"
+        assert stored(case) == ("open", [], ["open", "open"])
+        # A task without parts reads no parts: naming a belief there is no support.
+        assert _support_ids({"related_claim_ids": []}, None, {"p1": {"claim_ids": ["C0001"]}}) == []
+        assert _support_ids({"related_claim_ids": ["C0001"]}, ["C0002"], None) == ["C0002"]
+
+    def test_a_held_close_is_refused_whatever_label_asks_for_it(self, tmp_path, monkeypatch):
+        from core.investigation_tasks import load_tasks, update_task
+        case, tid = self._case(tmp_path, self.SCOPED)
+        cid = self._belief(case, self.ZONE)
+        self._hold(monkeypatch)
+        r = update_task(case, tid, status="blocked_missing_evidence", parts={"p1": {"claim_ids": [cid]}, "p2": self.OUT})
+        assert not r["success"] and r["gate"] == "task_depth_hold"
+        assert ("The parts give 'answered', not 'blocked_missing_evidence' (no part is open). "
+                "'answered' is held: the question is host-wide") in r["error"]
+        assert "fact = on a checked fact): CORP-WS01: read 1, open 3." in r["error"]
+        assert "Read the cheap and medium content classes of those hosts" in r["error"]
+        # No leave is offered, and 'partial' is the close that stands.
+        assert "status='partial' is its valid close" in r["error"]
+        assert "decided" not in r["error"] and "leave the label" not in r["error"]
+        # The parts are stored and the question stays partial: it closes by
+        # itself at depth, and the text asks for no second close.
+        assert "the question closes by itself, no second close is needed" in r["error"]
+        assert "then close;" not in r["error"]
+        after = load_tasks(case)["tasks"][0]
+        assert after["status"] == "partial" and [p["status"] for p in after["parts"]] == ["answered", "limited"]
+        assert r["parts"] == rp.summary_lines(after)
+        monkeypatch.setattr("core.evidence_depth.task_depth", lambda c, task: (True, "CORP-WS01: read 4"))
+        assert load_tasks(case)["tasks"][0]["status"] == "answered"
+
+    @pytest.mark.parametrize("structural, label", [("1", "(account)"), ("0", "(needs a value of kind account)")])
+    def test_the_open_part_refusal_is_reached_only_with_an_open_part_to_name(self, tmp_path, monkeypatch,
+                                                                             structural, label):
+        from core.investigation_tasks import update_task
+        monkeypatch.setenv("ATLAS_PART_GATE_STRUCTURAL", structural)
+
+        def call(name, statement, **kw):
+            case, tid = self._case(tmp_path / name, self.SCOPED)
+            cid = self._belief(case, statement)
+            if kw.pop("link", True):
+                kw["parts"] = {"p1": {"claim_ids": [cid]}, **kw.get("parts", {})}
+            else:
+                kw["related_claim_ids"] = [cid]
+            return update_task(case, tid, **kw)
+
+        granted = call("a", self.ZONE, status="blocked_missing_evidence", parts={"p2": self.OUT})
+        unanswered = call("b", self.NO_VALUE, status="answered", link=False, parts={"p1": self.ABSENT, "p2": self.OUT})
+        open_part = call("d", self.ZONE, status="blocked_missing_evidence")
+        self._hold(monkeypatch)
+        held = call("c", self.ZONE, status="blocked_missing_evidence", parts={"p2": self.OUT})
+        assert [r.get("gate") for r in (granted, unanswered, held, open_part)] == [
+            None, "task_no_part_answered", "task_depth_hold", "task_parts_open"]
+        assert all(" under parts; when parts is cut" not in str(r) for r in (granted, unanswered, held))
+        # The open part is counted in the error and named once, first under
+        # parts, with its kind as the part lines print it.
+        assert "and 1 is open (the first line under parts; " in open_part["error"]
+        assert label not in open_part["error"] and open_part["parts"][0] == "p2 accounts (account) open"
+
+
+class TestARefusedCallKeepsWhatHeld:
+    """update_task judges each part on its own and a status against the
+    parts: a refusal after the parts are read stores what held under the
+    status the parts give, and its reply reads the stored state."""
+
+    BRIEF = ("**Case ID:** Y\n\nAccounts are out of scope for this engagement.\n\n"
+             "## Investigation Requests\n- Baseline — timezone, accounts.\n")
+    ZONE = "The time zone of the notebook is Pacific Standard Time (SYSTEM TimeZoneInformation)."
+    BOTH = "The time zone of the notebook is Pacific Standard Time and the account jane.doe is its only local account."
+    # Shares the question's words and states no value: it answers no part.
+    NO_VALUE = "The timezone of the notebook and its accounts were not recoverable."
+    GAP = "The accounts of the notebook could not be determined: the SAM hive was not collected."
+    OUT: ClassVar[dict] = {"limitation": {"basis": "out_of_scope", "reason": "the brief puts the accounts out of scope"}}
+    ABSENT: ClassVar[dict] = {"limitation": {"basis": "source_absent", "reason": "no SYSTEM hive was collected for the notebook"}}
+    BAD: ClassVar[dict] = {"limitation": {"basis": "guessed", "reason": "the accounts were not looked at in this run"}}
+
+    @staticmethod
+    def _verdicts(r):
+        """The error's verdict lines: one per part sent (up to 8), then the status line."""
+        return r["error"].partition("; saved by this call: ")[0].split("; ")
+
+    @staticmethod
+    def _saved(r):
+        """The error's "saved by this call" clause."""
+        return r["error"].partition("saved by this call: ")[2].partition(". ")[0]
+
+    def _case(self, root, *statements):
+        from core.claim_graph import add_claim
+        from core.investigation_tasks import reconcile_case_md
+        case = root / "Y"
+        (case / ".atlas").mkdir(parents=True)
+        (case / "CASE.md").write_text(self.BRIEF, encoding="utf-8")
+        tid = reconcile_case_md(case)["tasks"][0]["id"]
+        return case, tid, [add_claim(case, s, confidence="LIKELY", enforce_validation=False)["node_id"]
+                           for s in statements]
+
+    @staticmethod
+    def _stored(case):
+        from core.investigation_tasks import load_tasks
+        t = load_tasks(case)["tasks"][0]
+        return {k: t[k] for k in ("status", "related_claim_ids", "parts")}
+
+    @pytest.mark.parametrize("structural", ["1", "0"])
+    def test_a_status_refused_after_the_parts_stores_what_the_same_call_stores_as_partial(
+            self, tmp_path, monkeypatch, structural):
+        """The rule of every refusal after the loop (an open part, no part
+        answered, the depth hold under either label): the store ends as the
+        same call with status="partial" leaves it. With the structural gate
+        off the close itself runs the assign over the stored links."""
+        from core.investigation_tasks import load_tasks, save_tasks, update_task
+        monkeypatch.setenv("ATLAS_PART_GATE_STRUCTURAL", structural)
+        held = {"on": False}
+        monkeypatch.setattr("core.evidence_depth.task_depth",
+                            lambda c, task: (not held["on"], "CORP-WS01: read 1, open 3"))
+
+        def run(name, status, build, hold=False, stored_links=False):
+            case, tid, ids = self._case(tmp_path / name / status, self.ZONE, self.NO_VALUE)
+            if stored_links:
+                store = load_tasks(case)
+                store["tasks"][0]["related_claim_ids"] = [ids[0]]
+                save_tasks(case, store)
+            held["on"] = hold
+            r = update_task(case, tid, status=status, **build(*ids))
+            kept = self._stored(case)       # read under the hold: a load derives the status live
+            held["on"] = False
+            return r, kept
+
+        rows = [
+            ("open", "answered", "task_parts_open", "partial", {},
+             lambda z, n: {"related_claim_ids": [z], "parts": {"p1": {"claim_ids": [z]}}}),
+            ("none", "answered", "task_no_part_answered", "blocked_missing_evidence", {},
+             lambda z, n: {"related_claim_ids": [n], "parts": {"p1": self.ABSENT, "p2": self.OUT}}),
+            ("held", "answered", "task_depth_hold", "partial", {"hold": True},
+             lambda z, n: {"related_claim_ids": [z], "parts": {"p1": {"claim_ids": [z]}, "p2": self.OUT}}),
+            ("held-blocked", "blocked_missing_evidence", "task_depth_hold", "partial", {"hold": True},
+             lambda z, n: {"related_claim_ids": [z], "parts": {"p1": {"claim_ids": [z]}, "p2": self.OUT}}),
+            ("links", "answered", "task_parts_open", "in_progress" if structural == "1" else "partial",
+             {"stored_links": True}, lambda z, n: {}),
+        ]
+        for name, status, gate, expect, how, build in rows:
+            refused, kept = run(name, status, build, **how)
+            assert not refused["success"] and refused["gate"] == gate, (name, status, refused)
+            granted, same = run(name + "-as-partial", "partial", build, **how)
+            assert granted["success"], (name, granted)
+            assert kept == same and kept["status"] == expect, (name, status)
+        # The close over stored links, gate off: the assign it ran is kept.
+        if structural == "0":
+            assert kept["parts"][0]["status"] == "answered" and self._saved(refused).startswith("p1 answered")
+
+    def test_a_refusal_that_changes_nothing_writes_nothing_and_keeps_the_marker(self, tmp_path):
+        from core import investigation_tasks as it
+        load_tasks, save_tasks, tasks_path, update_task = it.load_tasks, it.save_tasks, it.tasks_path, it.update_task
+        case, tid, (zone,) = self._case(tmp_path, self.ZONE)
+        call = {"related_claim_ids": [zone], "parts": {"p1": {"claim_ids": [zone]}}}
+        assert update_task(case, tid, **call)["success"]
+        store = load_tasks(case)
+        store["tasks"][0]["status"] = "reopened"
+        save_tasks(case, store)
+        before = tasks_path(case).read_bytes()
+        r = update_task(case, tid, status="answered", **call)
+        assert not r["success"] and r["gate"] == "task_parts_open" and self._saved(r) == "nothing new"
+        assert self._verdicts(r) == ["p1 stands as stored", "status 'answered' refused, the task stays 'reopened'"]
+        assert "saved by this call: nothing new. " in r["error"] and not {"verdicts", "saved"} & set(r)
+        assert tasks_path(case).read_bytes() == before
+        assert load_tasks(case)["tasks"][0]["status"] == "reopened"
+        # An accepted update writes as it always did: the marker ends there.
+        assert update_task(case, tid, status="partial", **call)["success"]
+        assert load_tasks(case)["tasks"][0]["status"] == "partial"
+
+    def test_the_longest_refusal_keeps_success_and_gate_in_its_head(self, tmp_path):
+        """Two refused parts and a refused status in one reply: the keys
+        come success, gate, error, so a reader of the head finds the gate;
+        the error opens with the verdict line, the open count follows, then
+        the count of reasons (each under refused), and the shape of parts is
+        shown once."""
+        import json
+
+        from core.investigation_tasks import PARTS_HOW, update_task
+        case, tid, (gap,) = self._case(tmp_path, self.GAP)
+        r = update_task(case, tid, status="answered", related_claim_ids=[gap],
+                        parts={"p1": {"claim_ids": [gap]}, "p2": self.BAD})
+        assert list(r)[:3] == ["success", "gate", "error"] and r["gate"] == "task_part_unsupported"
+        for text in (json.dumps(r), json.dumps(r, indent=2)):
+            assert '"success": false' in text[:300] and '"gate"' in text[:600]
+        verdicts = ["p1 refused (stays open)", "p2 refused (stays open)",
+                    "status 'answered' refused, the task is 'in_progress'"]
+        assert self._verdicts(r) == verdicts and "verdicts" not in r
+        head, _, rest = r["error"].partition(". ")
+        assert head == "; ".join(verdicts) + f"; saved by this call: links {gap}"
+        assert rest.startswith("'answered' needs every part answered or limited, and 2 are open (the first 2 "
+                               "lines under parts; ")
+        # The belief was sent for p1 and refused there: its own text says
+        # why, under refused beside p2's, and the clause about beliefs linked
+        # to no part is left out.
+        assert (rest.index("2 are open") < rest.index("2 parts were refused as sent and stay as they were, for 2 "
+                                                      "different reasons: each reason stands under refused")
+                < rest.index("Name in parts the belief that answers each open part"))
+        groups = {tuple(g["part_ids"]): g["reason"] for g in r["refused"]}
+        assert groups[("p1",)].startswith(f"part p1 ('timezone') is not answered by ['{gap}']")
+        assert groups[("p2",)].startswith("p2: limitation basis must be one of")
+        assert r["parts"] == ["p1 timezone (zone) open", "p2 accounts (account) open"]
+        assert "answer no part" not in r["error"]
+        assert r["error"].count(PARTS_HOW) == 1 and r["error"].endswith(PARTS_HOW)
+        assert self._stored(case)["status"] == "in_progress"
+
+    @pytest.mark.parametrize("order", [("p1", "p2"), ("p2", "p1")])
+    def test_a_part_refused_as_sent_and_answered_through_another_link_is_named_so(self, tmp_path, order):
+        """p1's belief also states p2's value, and p2's own spec is refused.
+        A belief named for p1 answers p1 only, so p2 stays open. When the
+        call also names the belief as a link of the task, the links answer
+        what they carry after the parts: in either order p2 ends answered,
+        and the verdict, the saved list and the printed parts say the same."""
+        from core.investigation_tasks import load_tasks, update_task
+        case, tid, (both,) = self._case(tmp_path / "parts", self.BOTH)
+        spec = {"p1": {"claim_ids": [both]}, "p2": self.BAD}
+        r = update_task(case, tid, parts={k: spec[k] for k in order})
+        assert not r["success"] and r["gate"] == "task_part_limitation"
+        assert dict(zip(order, self._verdicts(r), strict=False)) == {"p1": "p1 saved", "p2": "p2 refused (stays open)"}
+        assert self._saved(r) == f"p1 answered: Pacific Standard Time by {both}"
+        stored = load_tasks(case)["tasks"][0]
+        assert [p["status"] for p in stored["parts"]] == ["answered", "open"] and stored["status"] == "partial"
+
+        case, tid, (both,) = self._case(tmp_path / "links", self.BOTH)
+        r = update_task(case, tid, related_claim_ids=[both], parts={k: spec[k] for k in order})
+        assert not r["success"] and r["gate"] == "task_part_limitation"
+        verdict = dict(zip(order, self._verdicts(r), strict=False))
+        assert verdict["p1"] == "p1 saved"
+        assert verdict["p2"] == f"p2 refused as sent, and is answered: jane.doe by {both} through another link of this call"
+        assert self._saved(r) == ", ".join([f"p1 answered: Pacific Standard Time by {both}",
+                                            f"p2 answered: jane.doe by {both}", f"links {both}"])
+        stored = load_tasks(case)["tasks"][0]
+        assert r["parts"] == rp.summary_lines(stored)
+        assert [p["status"] for p in stored["parts"]] == ["answered", "answered"] and stored["status"] == "answered"
+        assert self._verdicts(r)[-1] == "the task is 'answered'"
+
+    def test_an_empty_spec_is_named_as_such_and_a_refused_parts_note_leaves_with_it(self, tmp_path):
+        from core.investigation_tasks import tasks_path, update_task
+        case, tid, (zone, gap) = self._case(tmp_path, self.ZONE, self.GAP)
+        before = tasks_path(case).read_bytes()
+        # A belief id where the basis belongs is read as the part's link and
+        # noted; the link is refused (a gap states nothing), so is the note.
+        r = update_task(case, tid, parts={"p1": {}, "p2": {"limitation": {"basis": gap, "reason": "see the belief"}}})
+        assert not r["success"] and r["gate"] == "task_part_unsupported"
+        assert self._verdicts(r) == ["p1 carries neither claim_ids nor a limitation (stays open)",
+                                     "p2 refused (stays open)"]
+        assert self._saved(r) == "nothing new" and "notes" not in r and tasks_path(case).read_bytes() == before
+        # The same reading on a part that holds: its note stays with it.
+        r = update_task(case, tid, parts={"p1": {"limitation": {"basis": zone, "reason": "see the belief"}}, "p2": self.BAD})
+        assert self._verdicts(r)[:2] == ["p1 saved", "p2 refused (stays open)"]
+        assert r["notes"] == [f"p1: the limitation's basis named {zone}, read as the part's link"]
+
+    def test_a_refused_relink_keeps_the_stored_answer_and_prints_it(self, tmp_path):
+        from core.investigation_tasks import tasks_path, update_task
+        case, tid, (zone, gap) = self._case(tmp_path, self.ZONE, self.GAP)
+        assert update_task(case, tid, parts={"p1": {"claim_ids": [zone]}})["success"]
+        before = tasks_path(case).read_bytes()
+        r = update_task(case, tid, parts={"p1": {"claim_ids": [gap]}})
+        assert not r["success"] and r["gate"] == "task_part_unsupported"
+        assert self._verdicts(r) == ["p1 refused (stays answered)"] and self._saved(r) == "nothing new"
+        assert r["parts"] == ["p2 accounts (account) open", f"p1 timezone (zone) answered: Pacific Standard Time [{zone}]"]
+        assert tasks_path(case).read_bytes() == before
 
 
 class TestReportPartLines:
@@ -323,6 +715,81 @@ class TestStandardParts:
         done = rp.assign(task, {"C2": first}, ["C2"])
         texts = {p["id"]: p for p in task["parts"]}
         assert [texts[i]["text"] for i in done] == ["initial activity on DC01"]
+
+    @staticmethod
+    def _std(task):
+        return [p for p in task["parts"] if p["kind"] == "standard"]
+
+    def test_open_placeholders_give_way_to_the_hosts_parts_and_a_limited_one_stays(self):
+        task = {"text": "What happened on the hosts?", "status": "open", "related_claim_ids": []}
+        rp.ensure_parts(task)
+        assert rp.ensure_standard_parts(task, [])
+        placeholders = self._std(task)
+        assert [p["id"] for p in placeholders] == [f"s{i}" for i in range(1, 7)] and not any(p["host"] for p in placeholders)
+        rp.limit(placeholders[3], "examined", "no persistence mechanism was found on any host", [7])
+        for p in task["parts"]:
+            p["status"] = p["status"] if p["kind"] == "standard" and p["status"] != "open" else p["status"]
+        assert rp.ensure_standard_parts(task, ["CORP-WS01", "CORP-DC01"])
+        std = self._std(task)
+        assert [p["text"] for p in std if not p["host"]] == ["persistence"]
+        assert next(p for p in std if not p["host"])["status"] == "limited"
+        assert sorted({p["host"] for p in std if p["host"]}) == ["CORP-DC01", "CORP-WS01"]
+        assert [p["id"] for p in std if p["host"]] == [f"s{i}" for i in range(7, 19)]
+        assert task["standard_seq"] == 18
+        assert not rp.ensure_standard_parts(task, ["CORP-WS01", "CORP-DC01"])
+
+    def test_a_settled_umbrella_reopens_when_hosts_arrive(self):
+        task = {"text": "What happened on the hosts?", "status": "open", "related_claim_ids": []}
+        rp.ensure_parts(task); rp.ensure_standard_parts(task, [])
+        for p in self._std(task):
+            p["status"] = "answered"; p["claim_ids"] = ["C1"]
+        assert rp.settle_umbrella(task)
+        umbrella = next(p for p in task["parts"] if p["kind"] == "umbrella")
+        assert umbrella["status"] == "answered"
+        assert rp.ensure_standard_parts(task, ["CORP-WS01"])
+        assert umbrella["status"] == "open"
+        assert len(self._std(task)) == 12 and all(p["status"] == "answered" for p in self._std(task) if not p["host"])
+
+    def test_an_empty_host_read_keeps_the_per_host_parts(self):
+        task = {"text": "What happened on the hosts?", "status": "open", "related_claim_ids": []}
+        rp.ensure_parts(task); rp.ensure_standard_parts(task, ["CORP-WS01"])
+        before = [dict(p) for p in task["parts"]]
+        assert not rp.ensure_standard_parts(task, [])
+        assert task["parts"] == before
+
+    def test_a_host_that_leaves_takes_its_open_parts_and_a_returning_one_gets_fresh_ids(self):
+        task = {"text": "What happened on the hosts?", "status": "open", "related_claim_ids": []}
+        rp.ensure_parts(task); rp.ensure_standard_parts(task, ["CORP-WS01", "CORP-DC01"])
+        gate = next(p for p in self._std(task) if p["text"] == "affected on CORP-DC01")
+        gate["status"] = "answered"; gate["claim_ids"] = ["C1"]
+        assert rp.ensure_standard_parts(task, ["CORP-WS01"])
+        dc01 = [p for p in self._std(task) if p["host"] == "CORP-DC01"]
+        assert [p["text"] for p in dc01] == ["affected on CORP-DC01"] and dc01[0]["status"] == "answered"
+        assert rp.ensure_standard_parts(task, ["CORP-WS01", "CORP-DC01"])
+        ids = [p["id"] for p in task["parts"]]
+        assert len(ids) == len(set(ids))
+        texts_by_id = {p["id"]: p["text"] for p in self._std(task)}
+        assert "s12" not in texts_by_id or texts_by_id["s12"] != "initial activity on CORP-DC01"
+        assert len([p for p in self._std(task) if p["host"] == "CORP-DC01"]) == 6
+
+    def test_an_estate_level_request_is_unchanged_by_hosts(self):
+        task = {"text": "How did the attacker gain access?", "status": "open", "related_claim_ids": []}
+        rp.ensure_parts(task)
+        rp.ensure_standard_parts(task, [])
+        before = [dict(p) for p in task["parts"]]
+        assert not rp.ensure_standard_parts(task, ["CORP-WS01", "CORP-DC01"])
+        assert task["parts"] == before
+
+    def test_rescope_off_keeps_a_tasks_parts_as_stored_and_gives_a_bare_task_its_parts(self):
+        task = {"text": "What happened on the hosts?", "status": "open", "related_claim_ids": []}
+        rp.ensure_parts(task); rp.ensure_standard_parts(task, [])
+        before = [dict(p) for p in task["parts"]]
+        assert not rp.ensure_standard_parts(task, ["CORP-WS01"], rescope=False)
+        assert task["parts"] == before
+        bare = {"text": "What happened on the hosts?", "status": "open", "related_claim_ids": []}
+        rp.ensure_parts(bare)
+        assert rp.ensure_standard_parts(bare, ["CORP-WS01"], rescope=False)
+        assert {p["host"] for p in self._std(bare)} == {"CORP-WS01"}
 
 
 class TestValueTable:
@@ -455,21 +922,24 @@ class TestStrictKindsAndTheAnalystsLink:
 class TestTypedIndicatorBinding:
     """A belief that types one of two values of the part's kind answers with
     that value, whatever the word distance: the analyst's typing says which
-    value the belief is about."""
+    value the belief is about. Untyped, or with both typed, the wording
+    ("from A to B") ties the part to neither, and the binder names both."""
 
     ST = "Beacon-over-HTTP C2 channel from HOST-A (10.0.0.5) to 203.0.113.9:80, repeated every 60 s."
 
-    def test_without_typing_the_nearest_value_stands(self):
-        assert av.bind("the C2 IP", "ip", self.ST, explicit=True)[0] == "10.0.0.5"
+    def test_without_typing_neither_value_is_bound_and_both_are_named(self):
+        assert av.bind("the C2 IP", "ip", self.ST, explicit=True)[0] is None
+        assert av.explicit_candidates("the C2 IP", "ip", self.ST) == ["10.0.0.5", "203.0.113.9"]
 
     def test_a_typed_indicator_is_preferred_on_every_path(self):
         assert av.bind("the C2 IP", "ip", self.ST, explicit=True, prefer=["203.0.113.9"])[0] == "203.0.113.9"
         assert av.bind("the C2 IP", "ip", self.ST, prefer=["203.0.113.9"])[0] == "203.0.113.9"
         assert av.bind("the IP", "ip", self.ST, prefer=["203.0.113.9"])[0] == "203.0.113.9"
 
-    def test_typing_both_values_keeps_the_distance_order(self):
-        assert av.bind("the C2 IP", "ip", self.ST, explicit=True,
-                       prefer=["10.0.0.5", "203.0.113.9"])[0] == "10.0.0.5"
+    def test_typing_both_values_says_no_more_than_typing_none(self):
+        both = ["10.0.0.5", "203.0.113.9"]
+        assert av.bind("the C2 IP", "ip", self.ST, explicit=True, prefer=both)[0] is None
+        assert av.explicit_candidates("the C2 IP", "ip", self.ST, prefer=both) == both
 
     def test_the_part_takes_the_value_its_linked_belief_types(self):
         t = {"text": "Network — the delivery IP and the C2 IP.", "status": "open", "related_claim_ids": []}
@@ -727,3 +1197,317 @@ class TestPartsWithNoWordsOfTheirOwn:
                        host="CORP-WS01")
         rp.assign(task, {"C1": belief}, ["C1"], explicit={used["id"]: ["C1"]}, lenient=True)
         assert used["status"] == "open"
+
+
+class TestTypingByTheAskedPhrase:
+    def test_where_asks_for_a_thing_no_one_kind_names(self):
+        part = rp.split_request("Entry — where was the first workstation breached.")[0]
+        assert (part["type"], part["typed_by"]) == ("name", "question")
+        bare = rp.split_request("Logon — when and where.")
+        assert [(p["text"], p["type"], p["typed_by"]) for p in bare] == [
+            ("when", "datetime", "question"), ("where", "name", "question")]
+        assert rp._needs_read_value(bare[1])      # no words of its own: its value must be read
+
+    @pytest.mark.parametrize("item", [
+        "should the operators rebuild every server or only the breached ones",
+        "do any accounts show misuse",
+        "müssen die Betreiber jeden Server neu aufsetzen",
+    ])
+    def test_a_modal_before_its_subject_opens_a_decision_question(self, item):
+        part = rp.split_request(f"Response — {item}.")[0]
+        assert (part["type"], part["typed_by"], part["kind"]) == ("yes_no", "question", "value")
+
+    @pytest.mark.parametrize("item, kind", [("May logons on the DC", "name"), ("Will Roe's account", "account")])
+    def test_a_modal_word_before_anything_else_opens_none(self, item, kind):
+        assert rp.split_request(f"Scope — {item}.")[0]["type"] == kind
+
+    @pytest.mark.parametrize("name", ["DO-2", "MAY-4"])
+    def test_a_numbered_name_that_reads_like_an_opener_keeps_its_number(self, name):
+        part = f"the export on {name}"
+        assert not rp.anchors_carried(part, "the export on another box")
+        assert rp.anchors_carried(part, f"the export on {name.replace('-', ' ')}")
+
+    def test_a_kinds_own_name_is_still_no_numbered_name(self):
+        assert rp.anchors_carried("the SHA-256 of the image", "the hash of the image")
+
+    def test_a_kind_word_outside_the_asked_phrase_types_no_kind(self):
+        parts = rp.split_request("Chat client — the chat user settings and the logged channels.")
+        assert (parts[0]["type"], parts[0]["typed_by"]) == ("list", "table")
+        one = rp.split_request("Access — which domain controller was rebuilt.")[0]
+        assert (one["type"], one["typed_by"]) == ("name", "table")
+        # a how part with a kind word in its tail is the same part without one
+        how = rp.split_request("Path — how did the intruder reach the domain controller.")[0]
+        plain = rp.split_request("Path — how did the intruder get in.")[0]
+        assert (how["type"], how["typed_by"]) == (plain["type"], plain["typed_by"]) == ("name", "default")
+
+    def test_an_instruction_verb_is_stripped_with_its_particle(self):
+        assert rp.top_level_items("Find out which account was used.") == ["which account was used"]
+        assert rp.top_level_items("Document which accounts were used.") == ["which accounts were used"]
+        assert rp.top_level_items("Document metadata of the plan.") == ["Document metadata of the plan"]
+        assert rp.top_level_items("Search for the clerk's web-mail address.") == ["the clerk's web-mail address"]
+        assert rp.split_request("Look at the IP addresses used for the transfer.")[0]["type"] == "ip"
+
+    def test_a_sub_item_is_typed_as_the_same_words_at_top_level(self):
+        kids = ["Determine which hosts were reached", "Establish how many accounts were created",
+                "Find out which account was used"]
+        parts = rp.split_request("Scope of the intrusion", kids)
+        assert [(p["text"], p["type"]) for p in parts] == list(zip(kids, ["host", "count", "account"]))
+        assert [rp.split_request(k + ".")[0]["type"] for k in kids] == ["host", "count", "account"]
+        assert av.asks_many(kids[0]) and not av.asks_many(kids[2])
+
+
+class TestAnOlderSplitIsRetypedInPlace:
+    TEXT = "Review — which account lockouts left traces; whether the backup server was reached."
+
+    def _stored(self):
+        """The task as an older split version typed and answered it: p1 by
+        its modifier, with a value of that kind; p2 open."""
+        task = {"text": self.TEXT, "status": "partial", "related_claim_ids": ["C1", "C2"]}
+        rp.ensure_parts(task)
+        task["parts"][0].update(type="account", typed_by="table", status="answered", claim_ids=["C1"],
+                                value="CORP\\jane.doe", closed_by="analyst")
+        task["parts_version"] = "det-1"
+        return task
+
+    def test_a_retyped_part_loses_a_wrong_kind_value_and_keeps_its_answer(self):
+        import json
+        task = self._stored()
+        assert not rp.ensure_parts(task)          # the text stands: no re-split, no fresh parts
+        assert rp.retype_parts(task)
+        p1, p2 = task["parts"]
+        assert (p1["type"], p1["value"], p1["status"], p1["claim_ids"], p1["closed_by"]) == (
+            "list", "", "answered", ["C1"], "analyst")
+        assert (p2["type"], p2["status"]) == ("yes_no", "open")
+        assert task["parts_version"] == rp.SPLIT_VERSION == "det-2"
+        before = json.dumps(task, sort_keys=True)
+        assert not rp.retype_parts(task) and json.dumps(task, sort_keys=True) == before
+
+    def test_a_type_that_stands_keeps_its_value_and_only_the_splits_parts_are_touched(self):
+        task = {"text": "Network — the delivery IP and the C2 IP.", "status": "open"}
+        rp.ensure_parts(task)
+        task["parts"][0].update(status="answered", value="203.0.113.10", claim_ids=["C1"])
+        task["parts"].append({"id": "s1", "text": "persistence", "type": "path", "kind": "standard", "status": "open",
+                              "claim_ids": [], "value": "", "limitation": {}, "host": "CORP-WS01"})
+        task["parts"].append({"id": "p9", "text": "a part the split does not give", "type": "account",
+                              "kind": "value", "status": "open", "claim_ids": [], "value": "", "limitation": {}})
+        task["parts_version"] = "det-1"
+        assert rp.retype_parts(task)
+        assert task["parts"][0]["value"] == "203.0.113.10" and task["parts"][0]["type"] == "ip"
+        assert [p["type"] for p in task["parts"][2:]] == ["path", "account"]
+
+    def test_a_split_that_is_not_the_deterministic_one_is_left_alone(self):
+        task = self._stored()
+        task["parts_source"] = "model"
+        assert not rp.retype_parts(task) and task["parts"][0]["type"] == "account"
+
+    def test_a_named_belief_listing_several_values_answers_a_plural_part_by_the_link(self):
+        t = {"text": "Theft — which files were taken.", "status": "open", "related_claim_ids": []}
+        rp.ensure_parts(t)
+        nodes = {"C1": _node("C1", "The intruder took a.docx, b.xlsx and c.pdf.")}
+        assert rp.assign(t, nodes, ["C1"], lenient=True) == []           # a link alone answers nothing
+        assert rp.assign(t, nodes, ["C1"], explicit={"p1": ["C1"]}, lenient=True) == ["p1"]
+        assert (t["parts"][0]["value"], t["parts"][0]["bound_by"]) == ("", "analyst")
+        one = {"text": "Network — the C2 IP.", "status": "open", "related_claim_ids": []}
+        rp.ensure_parts(one)
+        nodes = {"C2": _node("C2", "Beacons went to 203.0.113.5 and 203.0.113.9.")}
+        assert rp.assign(one, nodes, ["C2"], explicit={"p1": ["C2"]}, lenient=True) == []   # one is asked: which?
+
+    def test_only_a_kind_whose_value_is_printed_lists_several(self, monkeypatch):
+        monkeypatch.setattr(av, "explicit_candidates", lambda *a, **k: [("x", "a"), ("y", "b")])
+        node = _node("C1", "Alpha Tool and Beta Tool ran on CORP-WS01 and CORP-WS02.")
+        assert av.asks_many("which tools ran") and av.asks_many("which hosts ran it")
+        assert not rp._lists_several({"text": "which tools ran", "type": "name"}, "", node, ())
+        assert rp._lists_several({"text": "which hosts ran it", "type": "host"}, "", node, ())
+
+    def test_a_partitive_that_selects_one_is_not_answered_by_a_listing(self):
+        node = _node("C1", "Interactive logons of the intruder appear on CORP-WS01, CORP-WS02 and CORP-FS01.")
+        hosts = ("CORP-WS01", "CORP-WS02", "CORP-FS01")
+        for text, several in (("Which of the hosts was breached first", False),
+                              ("Which one of the hosts was breached first", False),
+                              ("Which host was breached first", False),
+                              ("Which of the hosts within the DMZ was breached first", False),
+                              ("Which of the hosts next to the DC was breached first", False),
+                              ("Which of the hosts that were breached was wiped", False),
+                              ("Which of the hosts shows that the malware ran", False),
+                              ("Which of the hosts within the DMZ were breached", True),
+                              ("Which of the hosts were breached", True)):
+            assert rp._lists_several({"text": text, "type": "host"}, "", node, hosts) is several, text
+        t = {"text": "Entry — which of the hosts was breached first.", "status": "open", "related_claim_ids": []}
+        rp.ensure_parts(t)
+        assert [p["type"] for p in t["parts"]] == ["host"]
+        assert rp.assign(t, {"C1": node}, ["C1"], explicit={"p1": ["C1"]}, lenient=True, known_hosts=hosts) == []
+
+
+
+class TestWeakAnswers:
+    """An answered part whose answer no current belief at or above the
+    answer floor carries. A reader: the bound belief's tier and, for a part
+    with a printed value, every linked belief that states that value."""
+
+    @staticmethod
+    def _n(nid, statement, tier, **kw):
+        return {**_node(nid, statement, **kw), "confidence": tier}
+
+    @staticmethod
+    def _part(pid="p1", type_="ip", value="203.0.113.5", ids=("C1",), **kw):
+        return {"id": pid, "text": "the address the beacon connected to", "type": type_, "kind": "value",
+                "status": "answered", "claim_ids": list(ids), "value": value, "limitation": {}, **kw}
+
+    @staticmethod
+    def _task(parts, links=("C1",)):
+        return {"id": "task-0001", "text": "Which IP address did the beacon connect to?", "status": "answered",
+                "parts": parts, "related_claim_ids": list(links)}
+
+    def _weak(self, task, nodes):
+        return [(pid, n["id"]) for pid, n in rp.weak_answers(task, nodes)]
+
+    @pytest.mark.parametrize("tier,weak", [("UNCONFIRMED", True), ("SUSPECTED", True), ("LIKELY", False),
+                                           ("CONFIRMED", False)])
+    def test_the_floor_is_likely(self, tier, weak):
+        nodes = {"C1": self._n("C1", "The beacon connected to 203.0.113.5.", tier)}
+        assert self._weak(self._task([self._part()]), nodes) == ([("p1", "C1")] if weak else [])
+        assert rp.ANSWER_FLOOR == "LIKELY"
+
+    def test_a_linked_belief_at_the_floor_stating_the_printed_value_carries_the_answer(self):
+        nodes = {"C1": self._n("C1", "The beacon may have connected to 203.0.113.5.", "SUSPECTED"),
+                 "C2": self._n("C2", "Firewall row: 10.0.0.5 -> 203.0.113.5:443 at 2031-03-04 10:12.", "CONFIRMED",
+                               kind="observation")}
+        task = self._task([self._part()], links=("C1", "C2"))
+        assert self._weak(task, nodes) == []
+        # nothing is stored and no part changes: the part stays bound as it was
+        assert task["parts"][0]["claim_ids"] == ["C1"]
+        # the same belief below the floor carries nothing
+        nodes["C2"]["confidence"] = "SUSPECTED"
+        assert self._weak(task, nodes) == [("p1", "C1")]
+        # and a belief that is not linked to the task is not read
+        nodes["C2"]["confidence"] = "CONFIRMED"
+        assert self._weak(self._task([self._part()], links=("C1",)), nodes) == [("p1", "C1")]
+
+    @pytest.mark.parametrize("statement", [
+        "CORP-WS01 (10.0.0.5) ran the beacon; it connected to 203.0.113.9.",     # another value of the kind
+        "The beacon did not connect to 203.0.113.5.",                             # negated
+        "No connection to 203.0.113.5 was found in the firewall log.",            # absence
+        "The firewall log was not examined for 203.0.113.5.",                     # gap
+        "The beacon never reached 203.0.113.5; it connected to 203.0.113.9.",     # negated clause, other value beside
+    ])
+    def test_a_stronger_linked_belief_that_does_not_state_the_value_clears_nothing(self, statement):
+        nodes = {"C1": self._n("C1", "The beacon may have connected to 203.0.113.5.", "SUSPECTED"),
+                 "C2": self._n("C2", statement, "CONFIRMED")}
+        assert self._weak(self._task([self._part()], links=("C1", "C2")), nodes) == [("p1", "C1")]
+
+    @pytest.mark.parametrize("part", [
+        {"type_": "yes_no", "value": ""},                               # yes/no
+        {"type_": "relation", "value": "", "kind": "relation"},        # relation
+        {"type_": "ip", "value": "", "bound_by": "analyst"},           # an analyst link with no read value
+        {"type_": "name", "value": ""},                                 # a name is not printed
+    ])
+    def test_a_part_with_no_printed_value_reads_its_bound_belief_alone(self, part):
+        nodes = {"C1": self._n("C1", "Data may have left CORP-WS01 for 203.0.113.5.", "SUSPECTED"),
+                 "C2": self._n("C2", "Data left CORP-WS01 for 203.0.113.5 (2.1 GB).", "CONFIRMED")}
+        assert self._weak(self._task([self._part(**part)], links=("C1", "C2")), nodes) == [("p1", "C1")]
+        # bound to the stronger one it is not listed
+        assert self._weak(self._task([self._part(ids=("C2",), **part)], links=("C1", "C2")), nodes) == []
+
+    def test_only_answered_parts_with_a_current_belief_are_read(self):
+        nodes = {"C1": self._n("C1", "The beacon may have connected to 203.0.113.5.", "SUSPECTED"),
+                 "C0": self._n("C0", "The beacon may have connected to 203.0.113.5.", "SUSPECTED", status="superseded")}
+        parts = [self._part("p1", kind="umbrella"),                       # follows its standard parts
+                 self._part("p2", ids=("C0",)),                           # its belief is gone: clear_gone's
+                 {**self._part("p3", ids=()), "status": "open"},
+                 {**self._part("p4", ids=()), "status": "limited"},
+                 self._part("p5")]
+        assert self._weak(self._task(parts), nodes) == [("p5", "C1")]
+
+    def test_a_task_without_parts_reads_its_links(self):
+        nodes = {"C1": self._n("C1", "The beacon may have connected to 203.0.113.5.", "UNCONFIRMED"),
+                 "C2": self._n("C2", "The beacon may have connected to 203.0.113.5.", "SUSPECTED"),
+                 "C3": self._n("C3", "The beacon connected to 203.0.113.5.", "LIKELY")}
+        assert self._weak(self._task([], links=("C1", "C2")), nodes) == [("", "C2")]      # the strongest link
+        assert self._weak(self._task([], links=("C1", "C2", "C3")), nodes) == []
+        assert self._weak(self._task([], links=()), nodes) == []
+
+
+class TestARebindKeepsARestatedValue:
+    """An answered part bound again (a successor, a belief named for it):
+    a belief that restates the printed value keeps it; the binder's own
+    read decides only where it does not."""
+    Q = "Which IP address did the beacon connect to?"
+    FIRST = "The beacon on CORP-WS01 may have connected to 203.0.113.5."
+    BOTH = "Firewall rows show CORP-WS01 (10.0.0.5) connected to 203.0.113.5 on TCP 443 at 2031-03-04 10:12."
+    PLAIN = "A TCP 443 session from 10.0.0.5 reached the outside address 203.0.113.5 at 2031-03-04 10:12."
+
+    def _answered(self, analyst):
+        t = {"text": self.Q, "parts": rp.split_request(self.Q)}
+        nodes = {"C1": _node("C1", self.FIRST)}
+        assert rp.assign(t, nodes, ["C1"], explicit={"p1": ["C1"]} if analyst else None) == ["p1"]
+        assert t["parts"][0]["value"] == "203.0.113.5"
+        if analyst:
+            t["parts"][0]["closed_by"] = "analyst"       # as update_task stamps a close that names C1
+        return t, nodes
+
+    @pytest.mark.parametrize("analyst", [True, False])
+    @pytest.mark.parametrize("statement", [BOTH, PLAIN])
+    def test_a_successor_that_restates_the_value_keeps_it_whoever_closed_the_part(self, analyst, statement):
+        t, nodes = self._answered(analyst)
+        # read as for an open part, neither statement gives the answer
+        fresh = {"text": self.Q, "parts": rp.split_request(self.Q)}
+        rp.assign(fresh, {"C2": _node("C2", statement)}, ["C2"], explicit={"p1": ["C2"]}, lenient=True)
+        assert fresh["parts"][0]["value"] != "203.0.113.5"
+        nodes["C1"]["status"] = "superseded"
+        nodes["C2"] = _node("C2", statement)
+        assert rp.carry(t, "C1", "C2", nodes) == ["p1"]
+        p1 = t["parts"][0]
+        assert (p1["status"], p1["claim_ids"], p1["value"]) == ("answered", ["C2"], "203.0.113.5")
+        assert p1.get("closed_by") == ("analyst" if analyst else None) and "bound_by" not in p1
+
+    @pytest.mark.parametrize("statement,after", [
+        # the clause that carries the part's words states another address: a correction
+        ("The beacon on CORP-WS01 connected to 198.51.100.7; 203.0.113.5 was the resolver it asked first.",
+         ("answered", "198.51.100.7")),
+        # the part's clause says the value is not there; the address elsewhere restates nothing
+        ("The address the beacon connected to could not be established; 203.0.113.5 was the resolver.",
+         ("open", "")),
+        ("The beacon on CORP-WS01 did not connect to 203.0.113.5.", ("open", "")),
+    ])
+    def test_a_successor_that_does_not_restate_it_is_read_as_before(self, statement, after):
+        t, nodes = self._answered(True)
+        nodes["C1"]["status"] = "superseded"
+        nodes["C2"] = _node("C2", statement)
+        rp.carry(t, "C1", "C2", nodes)
+        assert (t["parts"][0]["status"], t["parts"][0]["value"]) == after
+
+    def test_a_restating_belief_is_taken_before_another_named_one_and_only_with_a_stored_value(self):
+        t, nodes = self._answered(True)
+        nodes["C2"] = _node("C2", "The beacon on CORP-WS01 connected to 198.51.100.7.")
+        nodes["C3"] = _node("C3", self.BOTH)
+        t["parts"][0]["status"] = "open"
+        rp.assign(t, nodes, ["C2", "C3"], explicit={"p1": ["C2", "C3"]}, lenient=True, only={"p1"},
+                  stored={"p1": "203.0.113.5"})
+        assert (t["parts"][0]["claim_ids"], t["parts"][0]["value"]) == (["C3"], "203.0.113.5")
+        t["parts"][0]["status"] = "open"
+        rp.assign(t, nodes, ["C2", "C3"], explicit={"p1": ["C2", "C3"]}, lenient=True, only={"p1"})
+        assert (t["parts"][0]["claim_ids"], t["parts"][0]["value"]) == (["C2"], "198.51.100.7")
+
+    def test_the_belief_the_part_is_bound_to_is_no_confirmation_of_its_own_value(self):
+        """Named again beside another belief it is not taken ahead of it: a
+        correction named first holds, the order decides as for an open part.
+        In its own turn it reads as the value it gave, also where an open
+        read of its statement gives another (a row with two addresses), so
+        naming it again changes nothing."""
+        def named(bound, ids):
+            t, nodes = self._answered(True)
+            nodes.update(C2=_node("C2", "The beacon on CORP-WS01 connected to 198.51.100.7."),
+                         C3=_node("C3", self.BOTH))
+            p1 = t["parts"][0]
+            p1["claim_ids"] = [bound]
+            p1["status"] = "open"                        # as the part loop reopens a part named again
+            rp.assign(t, nodes, ids, explicit={"p1": ids}, lenient=True, only={"p1"}, stored={"p1": "203.0.113.5"})
+            return p1["status"], p1["claim_ids"], p1["value"]
+        assert named("C1", ["C2", "C1"]) == ("answered", ["C2"], "198.51.100.7")
+        assert named("C1", ["C1", "C2"]) == ("answered", ["C1"], "203.0.113.5")
+        # another belief that restates the value is taken in either order
+        assert named("C1", ["C1", "C3"]) == named("C1", ["C3", "C1"]) == ("answered", ["C3"], "203.0.113.5")
+        # bound to the belief worded as the row reads
+        assert named("C3", ["C3"]) == ("answered", ["C3"], "203.0.113.5")
+        assert named("C3", ["C2", "C3"]) == ("answered", ["C2"], "198.51.100.7")
+        assert named("C3", ["C3", "C2"]) == ("answered", ["C3"], "203.0.113.5")

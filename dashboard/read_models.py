@@ -168,9 +168,14 @@ def derive_task_answer(task: dict, graph: dict, questions: list[str] | None = No
     docstring.
     """
     from core.answer_synthesis import answer_for_task, cached_answer_text, scaffold_fingerprint
-    core = answer_for_task(task, graph, _narrative_summaries(graph.get("_case_dir")),
-                           questions=questions)
+    from core.case_config import get_report_language
     case_dir = graph.get("_case_dir")
+    # The report's language, read once: the scaffold's words are in its
+    # fingerprint, so only the scaffold the report built finds the text the
+    # report cached, and the card reads what the report says.
+    language = get_report_language(case_dir) if case_dir else "en"
+    core = answer_for_task(task, graph, _narrative_summaries(case_dir),
+                           language=language, questions=questions)
     nodes = graph.get("nodes") or {}
     composed_fields: dict = {}
     if case_dir:
@@ -179,19 +184,20 @@ def derive_task_answer(task: dict, graph: dict, questions: list[str] | None = No
         try:
             from core.answer_synthesis import (answer_sheet, cached_composed, compose_on, composed_verdict,
                                                lead_tier, sheet_fingerprint)
+            from core.tier_words import BELIEF_ID_RE
             if compose_on():
-                from core.case_config import get_report_language
                 # The report's language: the fingerprint carries it.
-                sheet = answer_sheet(task, graph, questions, language=get_report_language(case_dir),
-                                     case_dir=case_dir)
+                sheet = answer_sheet(task, graph, questions, language=language, case_dir=case_dir)
                 hit = cached_composed(case_dir, task.get("id") or "", sheet_fingerprint(sheet, graph)) \
                     if sheet["beliefs"] else None
                 if hit:
+                    # Beliefs by their own id form: a sheet line's id (a
+                    # part, a read, a window or view line) is no finding.
                     cited = [c for s in hit["sentences"] for c in s.get("ids") or []
-                             if not c.startswith(("p", "w", "v"))]
+                             if BELIEF_ID_RE.fullmatch(c)]
                     core["text"] = hit["text"]
                     core["has_answer"] = True
-                    core["confidence"] = lead_tier(hit["sentences"], graph)
+                    core["confidence"] = lead_tier(hit["sentences"], graph, sheet["verdict"])
                     core["verdict"] = composed_verdict(hit["sentences"], sheet)
                     first = [nodes[c] for c in dict.fromkeys(cited) if c in nodes]
                     core["supporting"] = first + [n for n in core["supporting"] if n not in first]
@@ -238,6 +244,9 @@ def derive_task_answer(task: dict, graph: dict, questions: list[str] | None = No
         "supporting": supporting,
         "conflicts": conflicts,
         "missing_claim_ids": core["missing_claim_ids"],
+        # The language the summary is written in (the report's), so the card
+        # can mark it apart from the page's own language.
+        "language": language,
         # A composed answer's flag and its per-sentence citations, for a
         # later card change (none on the scaffold).
         **composed_fields,
@@ -517,27 +526,51 @@ def activity_projection(case_dir: str, *, finding_limit: int = 5,
     # operator needs to see explained.
     finish_status = str(status.get("finish_status") or "")
     try:
-        from core.investigation_exit import FINISH_STATUSES, STOPPED_UNDECIDED
-        undecided_end = finish_status == STOPPED_UNDECIDED or (
-            bool(finish_status) and finish_status not in FINISH_STATUSES
-            and finish_status not in ("error", "interrupted"))
+        from core.investigation_exit import STOPPED_UNDECIDED
+        undecided_end = finish_status == STOPPED_UNDECIDED
     except Exception:  # noqa: BLE001
         undecided_end = False
     if not busy and (stopped_reason not in ("", "running", "finished", "closed_out") or undecided_end):
         detail = ""
-        if undecided_end:
-            # The run ended with content classes undecided: said as a stop,
-            # with the count per host, whatever the loop's own stop word.
-            und = (status.get("coverage_disclosure") or {}).get("evidence_disposition") or {}
-            by_host = und.get("undecided_by_host") or {}
-            detail = (f"{und.get('undecided_classes') or sum(by_host.values())} content class(es) with neither a "
-                      "read nor a reason" + (": " + ", ".join(f"{h or 'no host'} {n}" for h, n in list(by_host.items())[:8])
+        # Content classes left undecided are said with the stop, with the
+        # count per host, whatever the loop's own stop word: the label's own
+        # reason first (set in either mode), then the disclosure; a count of
+        # 0 says nothing.
+        und = {}
+        for src in (status.get("finish_reasons"), status.get("coverage_disclosure")):
+            got = (src or {}).get("evidence_disposition") if isinstance(src, dict) else None
+            if isinstance(got, dict) and (got.get("undecided_classes") or got.get("undecided_by_host")):
+                und = got
+                break
+        by_host = und.get("undecided_by_host") or {}
+        count = und.get("undecided_classes") or sum(by_host.values())
+        if count:
+            hosts = list(by_host.items())
+            rest = hosts[8:]
+            detail = (f"{count} content class(es) with neither a "
+                      "read nor a reason" + (": " + ", ".join(f"{h or 'no host'} {n}" for h, n in hosts[:8])
                                               if by_host else "")
-                      + ". Resume to continue, or decide them from the Coverage tab's list.")
+                      # Eight hosts are named; the others are counted, so
+                      # the named ones never read as all of them.
+                      + (f", {sum(n for _, n in rest)} more on {len(rest)} other host(s)" if rest else "")
+                      # No surface records a person's decision on a class:
+                      # the tab lists them, a resumed run reads or leaves
+                      # them. The start mode sits under the mode "Start
+                      # over" (run_options.MODES). The page's own "Continue"
+                      # (a rerun) has no pending term for the disposition
+                      # (core.incremental.summarize_work): an item no call
+                      # has read makes work there (evidence_items.unseen),
+                      # a class of a read item never does, so the sentence
+                      # claims only that.
+                      + ". The Coverage tab lists them; a resume continues on them "
+                        "(Options, mode Start over with start mode resume, or atlas run --resume). "
+                        "Continue does not start the investigator for classes of an item a call "
+                        "has already read.")
         last_stop = {
-            "reason": "undecided_evidence" if undecided_end and stopped_reason in ("", "finished", "closed_out",
-                                                                                   "finish_deferred", "quiet")
-            else stopped_reason,
+            # The label alone says the undecided stop (the rule the run
+            # strip's undecided_end reads, run_manager); only a loop ending
+            # is given that label, so a cut-off keeps its word.
+            "reason": "undecided_evidence" if undecided_end else stopped_reason,
             "finish_status": finish_status,
             "error": str(status.get("error") or "") or detail,
             "updated_at": status.get("updated_at"),
@@ -630,9 +663,13 @@ def _coverage_unit(u: dict) -> dict:
     of it was refused) or how it was partly read (walked: the lists only;
     swept: a search for the known indicators), and a left unit's kind,
     reason and proof calls. The ledger's own prose stays here."""
+    from core.evidence_depth import reaches
     raw = str(u.get("state") or "pending")
     out = {"state": _COVERAGE_STATE.get(raw, "open"), "note": "", "reason_kind": "", "reason": "",
-           "proof": [str(p) for p in (u.get("proof_call_ids") or []) if p][:6]}
+           "proof": [str(p) for p in (u.get("proof_call_ids") or []) if p][:6],
+           # Whether the unit carries depth (read, or left on a checked
+           # fact): the core's one rule, which the page's depth line counts.
+           "reached": reaches(u)}
     if out["state"] == "left":
         out["reason_kind"] = str(u.get("reason_kind") or "")
         out["reason"] = str(u.get("reason") or "")
@@ -869,7 +906,7 @@ _STAGE_LABELS = {
 }
 
 
-def report_stage(case_dir: str) -> dict:
+def report_stage(case_dir: str, shown: str = "") -> dict:
     """How far the report on disk got, for the reader looking at it.
 
     An analyst-written report is simply finished and carries no stage. For a
@@ -877,6 +914,12 @@ def report_stage(case_dir: str) -> dict:
     file: ``upgrading`` left behind by a process that died during generation
     is the case nothing else can detect — it means "still upgrading" only for
     as long as the run is actually alive.
+
+    The stage is a fact about the one file the manifest names in
+    ``report_stage_path``. ``shown`` is the report on screen: another file
+    than the named one carries no stage (paths compared resolved). A
+    manifest that names no file, or a call without ``shown``, reads the
+    stage for the case.
     """
     try:
         from core.report_exit import official_report_exists
@@ -884,7 +927,12 @@ def report_stage(case_dir: str) -> dict:
             return {"report_stage": None, "report_complete": True,
                     "report_label": ""}
         from core.report_projection import load_manifest
-        stage = str((load_manifest(case_dir) or {}).get("report_stage") or "")
+        from core.report_snapshots import same_file
+        man = load_manifest(case_dir) or {}
+        stage = str(man.get("report_stage") or "")
+        named = str(man.get("report_stage_path") or "")
+        if shown and named and not same_file(named, shown):
+            stage = ""
     except Exception:  # noqa: BLE001 - a missing stage is not a broken tab
         stage = ""
     if not stage:
@@ -934,7 +982,7 @@ def report_status(case_dir: str) -> dict:
         "bundle_available": bool(public_files),
         "timeline_plugin_active": plugin,
         "timeline_template_available": plugin,
-        **report_stage(case_dir),
+        **report_stage(case_dir, best["abs_path"]),
     }
 
 
@@ -1060,14 +1108,19 @@ def recommendation_summary(case_dir: str, *, top: int = 3) -> dict:
 
 def recommendation_catalog(case_dir: str | os.PathLike) -> dict:
     """The response plan as the Response tab shows it: ordered rows with
-    their basis in the beliefs' own words, and the phase groups. Never
-    raises — an empty plan is fine, a broken tab is not."""
-    from core.recommendations import build_catalog, do_now, grouped
+    their basis in the beliefs' own words, the phase groups, and the
+    frame note the report's section opens with (the report's own wording,
+    picked by the same rule). Never raises — an empty plan is fine, a
+    broken tab is not."""
+    from core.recommendations import build_catalog, do_now, grouped, response_note_key
+    from core.report_i18n import t
     try:
         catalog = build_catalog(case_dir)
     except Exception:  # noqa: BLE001
         catalog = {"recommendations": [], "total": 0, "open": 0, "open_now": 0,
                    "done": 0, "dismissed": 0, "evidence_backed": 0}
+    note_key = response_note_key(catalog)
+    catalog["note"] = t(note_key, "en") if note_key else ""
     catalog["now"] = do_now(catalog)
     catalog["groups"] = [{"phase": phase, "recommendations": rows}
                          for phase, rows in grouped(catalog)]

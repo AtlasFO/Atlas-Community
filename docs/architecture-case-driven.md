@@ -52,7 +52,7 @@ guessed.
 | Row | Values | What it changes |
 |-----|--------|-----------------|
 | Engagement | `incident-response` (the default), `examination` | Examination is a device or image looked at after the fact. The owner's duties remain: a step applies to systems still in service, and what a finding still has to recover or preserve stays until that is done. |
-| System owner | `victim`, `suspect`, or the row left out | `victim` is the incident frame: remediation goes to the owner. `suspect` is the device of the person under investigation: no remediation is addressed to its owner, only investigative next steps and legal process. With no owner named (or an unrecognised one) Atlas reads the case in a neutral frame: no side is assumed, a value gets a side only where a finding's cited output shows it, no first-hour precaution or owner remediation is seeded, and the report and the analyst's prompt say "SYSTEM OWNER: NOT NAMED". |
+| System owner | `victim`, `suspect`, or the row left out | `victim` is the incident frame: remediation goes to the owner. `suspect` is the device of the person under investigation: no remediation is addressed to its owner, only investigative next steps and legal process. With no owner named (or an unrecognised one) and a `Subject` row that names the person under investigation, the device is examined as that person's: the rules are those of `suspect`, and the report and the analyst's prompt say that the brief names a subject and no owner ("SYSTEM OWNER: NOT NAMED, SUBJECT NAMED"). With neither an owner nor a subject Atlas reads the case in a neutral frame: no side is assumed, a value gets a side only where a finding's cited output shows it, no first-hour precaution or owner remediation is seeded, and the report and the analyst's prompt say "SYSTEM OWNER: NOT NAMED". |
 | Vision descriptions | `on` | Lets `images.describe` send a case picture to the provider of the vision role ([llm.md](llm.md)). Off unless every such row says an on-word exactly; a missing row, any other text or two rows that disagree is off. |
 
 ---
@@ -170,6 +170,29 @@ it names.
   authoritative `focus_hosts` / `focus_evidence` seeds, orchestrator path
   boost, and Rerun Brief context. Supports `alias` (e.g. MDE name → image
   host) and `principal` rows. This is **not** a findings dump — keep it short.
+- Optional **`## Environment`** table — the system owner's ranges and domains,
+  `| Kind | Value | Notes |` (Kind `range`, `domain`, `organisation`, `site`),
+  read by `core.own_assets.environment_rows` only. A range covers every
+  address inside it and a dotted domain every name under it, through
+  `own_assets.lookup`, the one predicate the record-time side check
+  (`indicators.reside`), the IOC catalog and the block list share: an
+  attacker row on a covered value is the victim's, marked compromised
+  (incident), the subject's (subject), or takes no side (neutral), and is
+  never a block item. In a victim's case a typed row of the victim's (a
+  covered value, or one its finding states as the victim's) that the
+  finding gives the `role` source is marked compromised by the entity step
+  (`indicators.mark_acting`) when that finding also types something of the
+  attacker's or carries a validated ATT&CK technique, and cites a call that
+  shows the value; the row keeps its side. An operating-system identity
+  (SYSTEM, a service identity) and a loopback or unspecified address are
+  never marked. A prose value a range covers is placed as the owner's
+  only where the finding's verbs give it an attacker role. The cover reads
+  only the Environment rows: a domain a note, a baseline or a claim names
+  covers itself only; a published shared edge or vendor name is never
+  covered; a range broader than /8 (IPv6 /32) or across a private block's
+  edge binds nothing. Organisation and site rows are context in the CASE
+  FILE. Autofill proposes rows from the system baseline (adapter networks, a
+  joined machine's domain), unchecked, after the first run's evidence scan.
 - `.atlas/mount_plan.json` lists detected images (**shipped**).
 - Auto-mount (V1): unambiguous E01/Ex01 under `case/mnt/<stem>/`.
 - Disk containers (VMDK, VHD, VHDX, QCOW2, VDI) are read without a copy

@@ -484,9 +484,12 @@ def render_pdf(md_text: str, *, title: str = "Atlas report",
     _require_fpdf()
     try:
         return _render(md_text, title, case_id, plain=False)
-    except Exception:  # noqa: BLE001 - the contract in the docstring
-        _LOG.warning("PDF layout failed for %s; the report is set as plain text",
-                     case_id or title, exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - the contract in the docstring
+        # A recursion failure's stack is thousands of the parser's own
+        # frames; its type and message say all of it.
+        _LOG.warning("PDF layout failed for %s (%s: %s); the report is set as plain text",
+                     case_id or title, type(exc).__name__, exc,
+                     exc_info=not isinstance(exc, RecursionError))
         return _render(md_text, title, case_id, plain=True)
 
 

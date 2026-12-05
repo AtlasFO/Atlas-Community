@@ -679,7 +679,7 @@ def test_an_onion_service_url_in_prose_is_a_candidate():
     label = "a" * 52 + "abcd"                                  # a v3 onion label is 56 characters
     url = f"http://{label}.onion/pay?id=7"
     cands = _candidates(f"The note directs the victim to {url} to pay.", set())
-    assert ("domain", url) in cands
+    assert ("url", url) in cands and not [c for c in cands if c[0] == "domain"]
 
 
 def test_a_presence_refused_typed_value_is_not_re_typed_from_prose(tmp_path):
@@ -769,3 +769,126 @@ def test_a_stated_side_replaces_an_undetermined_one_in_the_incident_frame_too(tm
     assert cat["frame"] == "incident"
     (r,) = [r for r in cat["iocs"] if r["value"] == "198.51.100.23"]
     assert r["side"] == "attacker" and "block" in r["use"]
+
+
+def test_a_quoted_account_is_one_name_up_to_its_closing_quote():
+    """The writer's quotes bound a name: 'user "Jane Doe"' is one account,
+    never its first word; a bare token and the prose guard are unchanged."""
+    from core.ioc_catalog import _candidates
+    def accounts(s):
+        return [v for k, v in _candidates(s, set()) if k == "account"]
+    assert accounts('The client is configured with user "Jane Doe" and email "jd@example.com".') == ["Jane Doe"]
+    assert accounts("user jane.doe logged on to CORP-WS01") == ["jane.doe"]
+    assert accounts("the account 'svc-backup' ran the task") == ["svc-backup"]
+    assert accounts("encrypted user data was copied") == []
+
+
+def test_a_quoted_account_keeps_the_other_quote_character_and_typographic_quotes():
+    """Each opener closes only on its own closer, and in a single-quote pair
+    a quote between two letters is part of the name."""
+    from core.ioc_catalog import _candidates
+    def accounts(s):
+        return [v for k, v in _candidates(s, set()) if k == "account"]
+    assert accounts('user "O\'Neil" logged on') == ["O'Neil"]
+    assert accounts("the account \u201cJane Roe\u201d logged on") == ["Jane Roe"]
+    assert accounts("user 'Jane Doe' and account \"svc-x\" ran it") == ["Jane Doe", "svc-x"]
+    assert accounts("account \u201cjane doe\u201d wrote it") == ["jane doe"]
+    assert accounts("user 'O'Neil' logged on") == ["O'Neil"]
+    assert accounts("the user \u2018O\u2019Neil\u2019 logged on") == ["O\u2019Neil"]
+    assert accounts("user 'jane' didn't log on, the account 'svc' did") == ["jane", "svc"]
+    # an unclosed quote bounds no name, never a fragment up to an apostrophe
+    assert accounts('user "Jane didn\'t log on to CORP-WS01') == []
+
+
+def test_a_quoted_account_before_a_possessive_and_a_blank_quoted_value():
+    """A one-word quoted name stays a name before a possessive 's; a value
+    with no letter or digit is no name; an unclosed quote still bounds none."""
+    from core.ioc_catalog import _candidates
+    def accounts(s):
+        return [v for k, v in _candidates(s, set()) if k == "account"]
+    assert accounts("the account 'svc-backup's hash was dumped") == ["svc-backup"]
+    assert accounts("the account 'jdoe's password was reset") == ["jdoe"]
+    assert accounts("the user \u2018jdoe\u2019s profile was copied") == ["jdoe"]
+    assert accounts("the user 'O'Neil's laptop") == ["O'Neil"]
+    assert accounts("user 'Jane logged on to the host's share") == []
+    assert accounts('A new local account named "  " was created on CORP-WS01.') == []
+    assert accounts("the account '  ' was used") == []
+    assert accounts('the account "..." was used') == []
+
+
+# ── an Environment range or domain on the prose and the typed path ───────
+
+_ENVIRONMENT = ("**Case ID:** CASE-A\n**System owner:** victim\n\n## Environment\n\n"
+                "| Kind | Value | Notes |\n|---|---|---|\n| range | 198.51.100.0/24 | |\n"
+                "| domain | corp.example.com | |\n")
+
+
+def _brief(tmp_path, environment: bool):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "CASE.md").write_text(_ENVIRONMENT if environment else "**Case ID:** CASE-A\n**System owner:** victim\n",
+                                      encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize("environment", [True, False])
+def test_a_prose_value_a_range_covers_is_the_owners_only_where_the_verbs_name_the_attacker(tmp_path, environment):
+    d = _case(_brief(tmp_path, environment),
+              "The attacker logged on from 198.51.100.20 and downloaded the payload from "
+              "http://files.corp.example.com/drop/a.zip and from 203.0.113.9.",
+              f"{HOST} holds the address 198.51.100.30 in its lease table.")
+    cat = build_catalog(d)
+    affected = {i["value"]: i for i in cat["affected_assets"]}
+    review = {i["value"]: i for i in cat["review"]}
+    assert "198.51.100.30" not in affected and "198.51.100.30" not in review
+    assert review["203.0.113.9"]["side"] == "attacker"
+    for value, row in (("198.51.100.20", "network range 198.51.100.0/24"),
+                       ("http://files.corp.example.com/drop/a.zip", "a name under corp.example.com")):
+        if environment:
+            assert value not in review and affected[value]["side"] == "victim" and affected[value]["compromised"]
+            assert row in affected[value]["explanation"] and "used by the attacker" in affected[value]["why"]
+        else:
+            assert value not in affected and review[value]["side"] == "attacker"
+
+
+@pytest.mark.parametrize("environment", [True, False])
+def test_a_typed_attacker_row_a_range_covers_is_an_affected_asset_never_a_block_item(tmp_path, environment):
+    d = _brief(tmp_path, environment)
+    (d / ".atlas").mkdir(parents=True, exist_ok=True)
+    (d / ".atlas" / "claim_graph.json").write_text(json.dumps({"nodes": {"C0001": {
+        "id": "C0001", "kind": "claim", "status": "new", "confidence": "LIKELY", "host": HOST,
+        "input_call_ids": [1], "statement": "The attacker came from 198.51.100.20 and fetched a file.",
+        "indicators": [{"type": "ip", "value": "198.51.100.20", "side": "attacker"},
+                       {"type": "url", "value": "http://files.corp.example.com/drop/a.zip", "side": "attacker"}]}}}))
+    cat = build_catalog(d)
+    affected = {i["value"]: i for i in cat["affected_assets"]}
+    iocs = {i["value"]: i for i in cat["iocs"]}
+    for value in ("198.51.100.20", "http://files.corp.example.com/drop/a.zip"):
+        if environment:
+            assert value not in iocs and affected[value]["side"] == "victim" and affected[value]["compromised"]
+            assert "block" not in affected[value]["use"]
+        else:
+            assert value not in affected and iocs[value]["side"] == "attacker" and "block" in iocs[value]["use"]
+    assert ("Environment table" in cat["own_asset_basis"]) is environment
+
+
+@pytest.mark.parametrize("url,host", [
+    ("http://dl.example.net/1.txt", "dl.example.net"),
+    ("https://user:pw@Files.Example.com:8443/kit/a.exe?id=4#top", "files.example.com"),
+    ("http://203.0.113.9/gate/", "203.0.113.9"),
+    ("https://files.example.com./", "files.example.com"),
+    ("https://files.example.com#top", "files.example.com"),
+    ("http://[2001:db8::1]:8080/a", "2001:db8::1"),
+    ("http://10.0.0.5/x", "10.0.0.5"),             # a private address is a peer
+    ("http://files.example.com\\kit\\a.exe", "files.example.com"),
+    ("http://localhost/1.txt", ""),                # a single-label host is a word any path holds
+    ("http://intranet:8080/kit/a.exe", ""),
+    # An address that names no peer stands in every host's own tables.
+    ("http://127.0.0.1:8080/a.ps1", ""), ("http://[::1]/x", ""), ("http://0.0.0.0:8000/x", ""),
+    ("http://169.254.1.1/x", ""), ("http://[fe80::1]/x", ""),
+    ("http://239.255.255.250:1900/desc.xml", ""), ("http://255.255.255.255/x", ""),
+    ("file:///C:/Users/jane.doe/a.exe", ""),       # no host
+    ("dl.example.net/1.txt", ""), ("", ""),
+])
+def test_a_url_stands_by_its_host_never_by_the_file_it_names(url, host):
+    from core.ioc_catalog import url_host
+    assert url_host(url) == host

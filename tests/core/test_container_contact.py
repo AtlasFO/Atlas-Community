@@ -42,9 +42,9 @@ def _observe(case, tool, args, ok=True):
                           success=ok, result_text=json.dumps({"success": ok}))
 
 
-def _tsk(cid, verb, rel, ok, *, offset=None, stderr="", failure_class=None):
+def _tsk(cid, verb, rel, ok, *, offset=None, stderr="", failure_class=None, stdout=""):
     cmd = f"{verb} -o {offset} {rel}" if offset is not None else f"{verb} {rel}"
-    entry = {"type": "tool_call", "call_id": cid, "cmd": cmd,
+    entry = {"type": "tool_call", "call_id": cid, "cmd": cmd, "stdout_excerpt": stdout,
              "mcp_tool": f"tsk_tsk_{verb}", "success": ok, "stderr": stderr}
     if not ok:
         entry["failure_class"] = failure_class or "tool_error"
@@ -122,6 +122,32 @@ def test_a_python_tools_offset_is_a_read_at_the_volume(case):
     r = cl.mark_unit_blocked(case, IMG, reason="filesystem does not open",
                              trace_entries=[mmls, fls(7, {"image": IMG, "offset_sectors": 2048})])
     assert r["success"] is True
+
+
+def test_a_python_tools_offset_past_the_old_record_cut_is_read(tmp_path):
+    """Keys-sorted, offset_sectors follows image: a long image path pushed the
+    offset past the old 400-character record and the read looked like one at
+    the first sector. The record is written by args_record and read whole."""
+    from core.execution_log import args_record
+    deep = "evidence/images/" + "/".join(["CORP-WS01-" + "a" * 60] * 6) + "/disk.dd"
+    case = tmp_path / "CASE-B"
+    (case / deep).parent.mkdir(parents=True)
+    (case / ".atlas").mkdir()
+    (case / deep).write_bytes(b"\0" * 4096)
+    (case / ".atlas" / "evidence_inventory.json").write_text(
+        json.dumps({"complete": True, "summary": {}}), encoding="utf-8")
+    cl.build_coverage_ledger(case)
+
+    def fls(cid, args):
+        return {"type": "tool_call", "call_id": cid, "cmd": "<py>:tsk_tsk_fls",
+                "args": args_record(args), "evidence_ref": deep,
+                "success": False, "failure_class": "tool_error", "stderr": NO_FS}
+    mmls = _tsk(5, "mmls", deep, True)
+    with_offset = fls(6, {"image": deep, "offset_sectors": 2048})
+    assert len(with_offset["args"]) > 400 and with_offset["args"].index("offset_sectors") > 400
+    assert _block(case, [mmls, with_offset], rel=deep)["success"] is True
+    r = _block(case, [mmls, fls(7, {"image": deep})], rel=deep)
+    assert r["success"] is False and "offset_sectors" in r["error"]
 
 
 def test_the_recount_names_a_blocked_image_a_read_reached_unblocked(case):
@@ -230,3 +256,155 @@ def test_plane_a_reports_the_recount(case, monkeypatch):
     assert res["coverage_rederived"] == {"demoted": [OTHER], "unblocked": [IMG]}
     assert res["work"]["pending"]
     assert "Coverage recounted from the trace" in format_plane_a_report(res)
+
+
+# ── blocked is a verdict on the whole image: every listed volume must fail ──
+
+NO_FS = "Cannot determine file system type"
+GPT_HEAD = ("GUID Partition Table (EFI)\nOffset Sector: 0\nUnits are in 512-byte sectors\n\n"
+            "      Slot      Start        End          Length       Description\n"
+            "000:  Meta      0000000000   0000000000   0000000001   Safety Table\n"
+            "001:  -------   0000000000   0000002047   0000002048   Unallocated\n"
+            "002:  Meta      0000000001   0000000001   0000000001   GPT Header\n"
+            "003:  Meta      0000000002   0000000033   0000000032   Partition Table\n")
+# Two volumes: the reserved partition holds no filesystem by design.
+GPT_TWO = (GPT_HEAD
+           + "004:  000       0000002048   0000206847   0000204800   Microsoft reserved partition\n"
+           + "005:  001       0000206848   0004194270   0003987423   Basic data partition\n")
+GPT_THREE = (GPT_HEAD
+             + "004:  000       0000002048   0000206847   0000204800   EFI system partition\n"
+             + "005:  001       0000206848   0000239615   0000032768   Microsoft reserved partition\n"
+             + "006:  002       0000239616   0004194270   0003954655   Basic data partition\n")
+ONE_ROW = "DOS Partition Table\n002:  000:000   0000002048   0000206847   0000204800   NTFS / exFAT (0x07)\n"
+
+
+def _block(case, trace, rel=IMG):
+    return cl.mark_unit_blocked(case, rel, reason="filesystem does not open", trace_entries=trace)
+
+
+def test_a_failure_at_an_unlisted_offset_leaves_every_listed_volume_unasked(case):
+    trace = [_tsk(5, "mmls", IMG, True, stdout=GPT_TWO), _tsk(6, "fls", IMG, False, offset=999, stderr=NO_FS)]
+    r = _block(case, trace)
+    assert r["success"] is False and "partition table" in r["error"]
+    assert "no read failed at offset_sectors=2048" in r["error"]
+    assert "no read failed at offset_sectors=206848" in r["error"]
+    assert f"no read failed at offset_sectors=206848: tsk.fsstat image={IMG} offset_sectors=206848." in r["error"]
+    # the failure's wording does not matter: the place does
+    trace[1] = _tsk(6, "fls", IMG, False, offset=999, stderr="Invalid magic value")
+    assert _block(case, trace)["success"] is False
+
+
+def test_a_failure_at_one_listed_volume_leaves_the_others_unasked(case):
+    trace = [_tsk(5, "mmls", IMG, True, stdout=GPT_TWO), _tsk(6, "fls", IMG, False, offset=2048, stderr=NO_FS)]
+    r = _block(case, trace)
+    assert r["success"] is False
+    assert "no read failed at offset_sectors=206848" in r["error"]
+    assert "no read failed at offset_sectors=2048" not in r["error"]
+    assert "reads failed at offset_sectors=2048 only" in r["error"]
+    trace.append(_tsk(7, "fsstat", IMG, False, offset=206848, stderr="Invalid magic value"))
+    assert _block(case, trace)["success"] is True and _status(case) == ("blocked", "blocked")
+
+
+def test_a_volume_that_opens_is_named_as_readable_not_as_unasked(case):
+    trace = [_tsk(5, "mmls", IMG, True, stdout=GPT_TWO),
+             _tsk(6, "fls", IMG, False, offset=2048, stderr=NO_FS),
+             _tsk(9, "fsstat", IMG, True, offset=206848, stdout="FILE SYSTEM INFORMATION\nFile System Type: NTFS")]
+    r = _block(case, trace)
+    assert r["success"] is False
+    assert "offset_sectors=206848 opens (call 9, tsk.fsstat)" in r["error"]
+    assert f"tsk.fls image={IMG} offset_sectors=206848, or tsk.resolve_path with the same offset_sectors" in r["error"]
+    assert "it counts as failed only when a read there fails" in r["error"]
+    assert r["error"].endswith("when every listed volume fails, mark it blocked.")
+    assert "no read failed at offset_sectors=206848" not in r["error"]
+    # the rule the text states is the one applied: a read that fails there covers the volume
+    trace.append(_tsk(10, "fls", IMG, False, offset=206848, stderr="Error opening directory"))
+    assert _block(case, trace)["success"] is True
+
+
+def test_the_intakes_partition_table_lists_the_volumes_too(case):
+    """The contents index reads the table at intake through the executor:
+    the record names no tool, its rows list the same volumes."""
+    intake = {"type": "tool_call", "call_id": 2, "cmd": f"mmls {case / IMG}", "success": True,
+              "exit_code": 0, "stdout_excerpt": GPT_TWO}
+    trace = [intake, _tsk(6, "fls", IMG, False, offset=999, stderr=NO_FS)]
+    r = _block(case, trace)
+    assert r["success"] is False
+    for start in (2048, 206848):
+        assert f"no read failed at offset_sectors={start}" in r["error"]
+    trace += [_tsk(7, "fsstat", IMG, False, offset=s, stderr="Invalid magic value") for s in (2048, 206848)]
+    assert _block(case, trace)["success"] is True
+
+
+def test_a_table_without_a_volume_row_applies_no_volume_test(case):
+    trace = [_tsk(5, "mmls", IMG, True, stdout=GPT_HEAD), _tsk(6, "fls", IMG, False, stderr=NO_FS)]
+    assert _block(case, trace)["success"] is True
+
+
+def test_a_table_whose_rows_the_record_lost_keeps_the_first_sector_rule(case, tmp_path):
+    from core.execution_log import TRACE_EXCERPT_CHARS
+    cut = (GPT_HEAD + "x" * TRACE_EXCERPT_CHARS)[:TRACE_EXCERPT_CHARS]
+    mmls = _tsk(5, "mmls", IMG, True, stdout=cut)
+    at_zero = [mmls, _tsk(6, "fls", IMG, False, stderr=NO_FS)]
+    r = _block(case, at_zero)
+    assert r["success"] is False and "looked for a filesystem at the image's first sector" in r["error"]
+    elsewhere = [mmls, _tsk(6, "fls", IMG, False, offset=999, stderr=NO_FS)]
+    assert _block(case, elsewhere)["success"] is True
+    spill = tmp_path / "mmls.txt"
+    spill.write_text(GPT_TWO, encoding="utf-8")
+    mmls["stdout_file"] = str(spill)
+    r = _block(case, elsewhere)
+    assert r["success"] is False and "no read failed at offset_sectors=206848" in r["error"]
+
+
+def test_the_offset_the_plan_remembers_is_a_listed_volume(case):
+    from core.mount_plan import note_volume_offset
+    note_volume_offset(case, case / IMG, 206848)
+    trace = [_tsk(5, "mmls", IMG, True, stdout=ONE_ROW), _tsk(6, "fls", IMG, False, offset=2048, stderr=NO_FS)]
+    r = _block(case, trace)
+    assert r["success"] is False and "no read failed at offset_sectors=206848" in r["error"]
+
+
+def test_an_item_that_is_no_unit_gets_the_same_volume_test(case):
+    led = cl.load_ledger(case)
+    led["units"] = {k: u for k, u in led["units"].items() if u.get("path") != OTHER}
+    cl.save_ledger(case, led)
+    trace = [_tsk(5, "mmls", OTHER, True, stdout=GPT_THREE), _tsk(6, "fls", OTHER, False, offset=999, stderr=NO_FS)]
+    r = _block(case, trace, rel=OTHER)
+    assert r["success"] is False and "partition table" in r["error"]
+    for start in (2048, 206848, 239616):
+        assert f"no read failed at offset_sectors={start}" in r["error"]
+    trace += [_tsk(7, "fsstat", OTHER, False, offset=s, stderr="Invalid magic value") for s in (2048, 206848, 239616)]
+    r = _block(case, trace, rel=OTHER)
+    assert r["success"] is True and ei.find(cl.load_ledger(case), OTHER)["status"] == "blocked"
+
+
+def test_a_readers_own_retry_at_the_listed_volume_covers_it(case):
+    """The reader's wrapper records its first try (no offset), the table it
+    looked up and the retry at the one volume; the Python record carries
+    the outer call's arguments. The program records decide the offsets."""
+    outer = json.dumps({"image": IMG}, sort_keys=True)
+    trace = [{"type": "tool_call", "call_id": 6, "cmd": "<py>:tsk_tsk_fls", "args": outer, "evidence_ref": IMG,
+              "success": False, "failure_class": "tool_error", "stderr": NO_FS},
+             {**_tsk(7, "fls", IMG, False, stderr=NO_FS), "args": outer},
+             {**_tsk(8, "mmls", IMG, True, stdout=ONE_ROW), "args": outer},
+             {**_tsk(9, "fls", IMG, False, offset=2048, stderr=NO_FS), "args": outer}]
+    assert _block(case, trace)["success"] is True
+
+
+@pytest.mark.parametrize("entry, offset", [
+    ({"cmd": "fls -o 2048 evidence/images/CORP-WS01.vmdk"}, 2048),
+    ({"cmd": "fls -o2048 evidence/images/CORP-WS01.vmdk"}, 2048),
+    ({"cmd": "fls -r evidence/images/CORP-WS01-o2.raw"}, 0),
+    # a program record without -o reads at the first sector whatever the outer call's arguments say
+    ({"cmd": "fls evidence/images/CORP-WS01.vmdk", "args": '{"image": "x", "offset_sectors": 2048}'}, 0),
+    ({"cmd": "<py>:tsk_tsk_fls", "args": '{"image": "x", "offset_sectors": 2048}'}, 2048),
+    ({"cmd": "<py>:tsk_tsk_fls", "args": {"image": "x", "offset_sectors": 2048}}, 2048),
+    # a bare offset pages a listing or counts bytes in every tool that takes one
+    ({"cmd": "<py>:tsk_tsk_index_find", "args": '{"image": "x", "offset": 63}'}, 0),
+    ({"cmd": "<py>:tsk_tsk_fls", "args": '{"image": "x", "offset_bytes": 5}'}, 0),
+    ({"cmd": "<py>:tsk_tsk_fls", "args": '{"image": "x", "offset_sectors_used": 7}'}, 0),
+    ({"cmd": "<py>:tsk_tsk_fls", "args": '{"image": "x", "offset_sectors": "0x1a"}'}, 0),
+    ({"cmd": "<py>:tsk_tsk_fls"}, 0),
+])
+def test_the_offset_a_record_names(entry, offset):
+    assert cl._offset_of({"type": "tool_call", **entry}) == offset

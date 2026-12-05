@@ -652,6 +652,21 @@ class TestCallAbandoned:
         assert entry["tool"] == "reason_plan"
         assert "300s" in entry["reason"]
 
+    def test_a_refused_calls_arguments_are_recorded_whole_past_400_characters(self, tmp_path):
+        """The refused call's record is written by the same writer as a tool
+        call's stamp (args_record): a key sorted past a long path survives,
+        and only a pathological argument meets the bound."""
+        import json
+        from core.execution_log import TRACE_ARGS_CHARS, args_record
+        l = ExecutionLog()
+        l.configure("ABANDON-001", str(tmp_path / "trace.json"))
+        args = {"image": "evidence/CORP-WS01/" + "a" * 420 + ".dd", "offset_sectors": 2048}
+        l.record_call_abandoned("tsk_tsk_fls", "gate refused", args=args)
+        text = l._entries[-1]["args"]
+        assert len(text) > 400 and json.loads(text) == args and text == args_record(args)
+        l.record_call_abandoned("search_grep", "gate refused", args={"pattern": "x" * 10_000})
+        assert len(l._entries[-1]["args"]) == TRACE_ARGS_CHARS
+
     def test_call_abandoned_renders_in_markdown(self, tmp_path):
         l = ExecutionLog()
         l.configure("ABANDON-001", str(tmp_path / "trace.json"))
@@ -704,6 +719,39 @@ class TestVerificationSatisfiedRendering:
         )
         md = l.to_markdown()
         assert "Verification Satisfied" not in md
+
+    @pytest.mark.parametrize("action,next_phase,satisfied", [
+        ("push", "Verification", False), ("pop", "Scope", False),
+        ("stay", "Scope", True)])
+    def test_a_transition_block_ends_in_a_rule_not_a_heading(
+            self, tmp_path, action, next_phase, satisfied):
+        """Directly under a text line `---` is that line's heading underline;
+        the rule that closes a transition block stands after a blank line."""
+        from core.execution_log import ExecutionLog
+        l = ExecutionLog()
+        l.configure("SAT-001", str(tmp_path / "trace.json"))
+        l.record_dair_call(
+            current_phase="Triage",
+            phase_rationale="Primary IOCs confirmed",
+            transition_recommended=True,
+            next_phase=next_phase,
+            transition_rationale="Core claims verified",
+            stack_action=action,
+            investigation_focus="Map lateral movement",
+            verification_satisfied=satisfied,
+            verification_challenges=[],
+            recommended_actions=[],
+            directives={"priority_tools": [], "skip_tools": [], "focus_pids": [],
+                        "focus_paths": [], "max_depth": "", "next_hypothesis_triggers": []},
+        )
+        lines = l.to_markdown().splitlines()
+        rules = [i for i, line in enumerate(lines) if line == "---"]
+        assert len(rules) >= 2
+        assert all(lines[i - 1] == "" for i in rules), lines
+        pytest.importorskip("markdown")
+        from agent.report import render_html
+        page = render_html("\n".join(lines) + "\n")
+        assert "<hr" in page and "<h2><em>" not in page
 
     def test_satisfied_stored_in_entry(self, tmp_path):
         from core.execution_log import ExecutionLog
@@ -1546,3 +1594,17 @@ class TestOneTraceDocumentPerCase:
         assert os.path.realpath(restored.case_dir()) == os.path.realpath(str(case))
         assert restored._case_id == "CORP-OTHER"
 
+
+
+def test_the_first_assessment_replaces_the_session_start_seed_and_later_ones_never_rename(tmp_path):
+    from core.execution_log import ExecutionLog
+    log = ExecutionLog()
+    log.configure("SEED-A", str(tmp_path / "t.json"), save_session=False)
+    assert [f["entry_reason"] for f in log._phase_stack] == ["session_start_default"]
+    log.record_dair_call("Triage", "", False, "", "", "stay", "")          # the seed's own phase: kept
+    assert [f["entry_reason"] for f in log._phase_stack] == ["session_start_default"]
+    log.record_dair_call("Analyze", "", False, "", "", "stay", "")
+    assert log._current_phase == "Analyze" and log._entries[-1]["dair_phase"] == "Analyze"
+    assert log._phase_stack == [{"phase": "Analyze", "entry_reason": "initial_phase", "depth": 0}]
+    log.record_dair_call("Report", "", False, "", "", "stay", "")         # a stale declared phase
+    assert log._current_phase == "Analyze" and log._entries[-1]["current_phase"] == "Report"

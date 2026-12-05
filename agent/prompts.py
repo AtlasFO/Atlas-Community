@@ -549,6 +549,22 @@ def _case_file_text(case_doc: str, *, knowledge_shown: bool) -> str:
 
     # One line end, so the cut and the heading positions below count alike.
     text = strip_html_comments(case_doc).replace("\r\n", "\n")
+    # An Environment section without a row loses the template's caption and
+    # its '|' lines outside a fence (a caption over no row states nothing);
+    # the heading goes too only when nothing else is left. Prose the owner
+    # wrote there reaches the model as written, and the empty template
+    # reads as a brief without the section.
+    from core.case_autofill import ENVIRONMENT_CAPTION
+    from core.own_assets import environment_rows, environment_spans
+    lines = text.split("\n")
+    for start, end in reversed(environment_spans(lines)):
+        if environment_rows("\n".join(lines[start:end])):
+            continue
+        body = lines[start + 1:end]
+        kept = [line for line, fenced in zip(body, fenced_flags(body))
+                if fenced or not (line.strip() == ENVIRONMENT_CAPTION or line.lstrip().startswith("|"))]
+        lines[start:end] = [lines[start], *kept] if any(line.strip() for line in kept) else []
+    text = "\n".join(lines)
     if knowledge_shown:
         from core.case_knowledge import replace_section_body
         text = replace_section_body(
@@ -621,7 +637,9 @@ def build_system_prompt(case_dir: Path | None,
         try:
             from core.investigation_tasks import format_tasks_for_prompt
             from core.investigation_plan import format_plan_for_prompt
-            tasks_block = format_tasks_for_prompt(case_dir)
+            # In a chat the analyst says what is worked on: the answers to
+            # confirm are listed there without their how-to.
+            tasks_block = format_tasks_for_prompt(case_dir, how=not chat)
             plan_block = format_plan_for_prompt(case_dir)
             if tasks_block.strip():
                 parts.append(
@@ -658,7 +676,7 @@ def build_system_prompt(case_dir: Path | None,
             # contract: a lead, never proof (core.threat_context).
             try:
                 from core.threat_context import prompt_block as _intel_block
-                _intel = _intel_block(case_dir)
+                _intel = _intel_block(case_dir, chat=chat)
                 if _intel:
                     parts.append("\n" + _intel)
             except Exception:
@@ -711,8 +729,9 @@ def build_system_prompt(case_dir: Path | None,
                 parts.append(
                     "\n# Disk Access Plan\n\n"
                     f"See `{mp}` for the case's disk images: each entry names "
-                    "the tool that opens it (recommended_tool) and why "
-                    "(reason). A VMDK, VHD, VHDX, QCOW2 or VDI is read through "
+                    "the first step toward opening it (recommended_tool) and "
+                    "why (reason); the image counts as opened once a "
+                    "filesystem read of it succeeds. A VMDK, VHD, VHDX, QCOW2 or VDI is read through "
                     "the raw view Atlas makes of it where this host allows "
                     "one, so tsk.* takes the image as it is; the entry says "
                     "when it needs a copy instead. Do not Triage-default "
@@ -866,13 +885,21 @@ def initial_user_message(question: str, namespace_summary: str,
 
 def rerun_objective(case_dir: Path | None, work: dict | None) -> str:
     """The question a rerun works on: the open requests when the brief has
-    any, otherwise what the pre-run pass found to do."""
+    any, otherwise what the pre-run pass found to do; after either, the
+    answered requests whose answer rests below the answer floor
+    (investigation_tasks.weak_answer_block)."""
+    block = ""
     if case_dir is not None:
+        try:
+            from core.investigation_tasks import weak_answer_block
+            block = weak_answer_block(case_dir)
+        except Exception:  # noqa: BLE001 - the objective stands without the note
+            block = ""
         try:
             from core.investigation_tasks import objectives_from_tasks
             derived = objectives_from_tasks(case_dir)
             if derived:
-                return derived
+                return derived + block
         except Exception:  # noqa: BLE001 - the work summary still names a task
             pass
     work = work or {}
@@ -889,10 +916,9 @@ def rerun_objective(case_dir: Path | None, work: dict | None) -> str:
         parts.append(f"Examine the delivered evidence no call has read yet ({shown}; "
                      "the brief lists every one) and record what it shows.")
     if work.get("claims_to_review"):
+        from core.claim_graph import review_outcome
         parts.append("Re-validate the findings marked needs_review against the "
-                     "current evidence and record each outcome: claim.revalidate, "
-                     "citing the calls that re-read the evidence, when a finding "
-                     "still holds; claim.supersede when it does not.")
+                     "current evidence and record each outcome: " + review_outcome() + ".")
         if work.get("claims_recounted"):
             parts.append("Those whose review says 'coverage corrected' state a coverage "
                          "of images that the recount from the trace corrected: read the "
@@ -902,8 +928,8 @@ def rerun_objective(case_dir: Path | None, work: dict | None) -> str:
     context = work.get("context") or {}
     if context.get("added") or context.get("withdrawn"):
         parts.append("Re-read the findings that the changed analyst context touches.")
-    return " ".join(parts) or (
-        "Confirm that the existing answers still hold against the current evidence.")
+    return (" ".join(parts) or (
+        "Confirm that the existing answers still hold against the current evidence.")) + block
 
 
 @_with_switch_texts

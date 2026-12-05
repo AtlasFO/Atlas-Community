@@ -98,3 +98,19 @@ def test_priority_puts_winevt_path_first(tmp_path: Path):
     assert ordered[0] in ("tsk.fls", "tsk.mmls", "tsk.icat", "ez.evtxecmd")
     assert "tsk.sigfind" in ordered
     assert ordered.index("tsk.fls") < ordered.index("tsk.sigfind")
+
+
+def test_a_finding_naming_the_logs_past_the_head_is_no_search(tmp_path: Path):
+    """The work order reads a call's arguments to the head of the record
+    (core.execution_log.SEARCHED_ARGS_CHARS): a recorded finding whose
+    description names the log directory past it searched nothing."""
+    from core.execution_log import SEARCHED_ARGS_CHARS, args_record
+    case = _opened_case(tmp_path)
+    desc = ("The disk image of CORP-WS01 was opened and its volume listed. " * 8
+            + "Windows/System32/winevt/Logs holds the Security log.")
+    rec = args_record({"confidence": "LIKELY", "description": desc})
+    assert rec.find("winevt") > SEARCHED_ARGS_CHARS
+    (case / "analysis" / "IsoWO_trace.json").write_text(json.dumps({"entries": [
+        {"type": "tool_call", "call_id": 1, "cmd": "<py>:misc_record_finding", "success": True,
+         "args": rec}]}), encoding="utf-8")
+    assert winevt_work_order_pending(case) is True

@@ -423,10 +423,13 @@ def test_supporting_evidence_prose_beats_correlated_flood(tmp_path: Path):
     pack = resolve_claim_evidence(case, node)
     assert pack.selection_mode == "supporting_evidence_prose"
     assert pack.events
-    assert all(e.provenance == "direct" for e in pack.events)
+    # The cited call is not in the trace, so nothing holds the analyst's
+    # words: they are quoted as a note, with no call and no label.
+    assert all(e.provenance == "analyst_note" and e.call_id is None for e in pack.events)
     assert pack.selection_mode != "correlated"
     md = format_evidence_markdown(pack)
     assert "correlated (not direct)" not in md.lower()
+    assert "analyst's note" in md and "call_id=" not in md and "filesrv01 ·" not in md
 
 
 def test_claim_mirror_persists_evidence_paths(tmp_path: Path):
@@ -517,10 +520,12 @@ def test_an_indexed_result_envelope_is_cited_by_its_rows_and_carries_no_time(tmp
     assert any("00001.ole" in e.text for e in pack.events)
 
 
-def test_an_envelope_with_no_row_list_or_cut_short_stays_one_untimed_event(tmp_path: Path):
-    """A hash result or a status envelope carries no rows, and an excerpt
-    may cut an envelope: each stays one event, its raw text, with no time,
-    so a finding that cites a hash call keeps its evidence row."""
+def test_a_result_with_no_row_list_is_one_record_and_a_cut_one_is_a_note(tmp_path: Path):
+    """A hash result or a status envelope carries no rows: it is one record
+    of its payload fields, without Atlas's envelope flag and with no time,
+    so a finding that cites a hash call keeps its evidence row. A result
+    cut inside its only record holds no whole record: no event (never the
+    envelope's head), and a note that says its records were not read."""
     case = _case(tmp_path)
     import sqlite3
     db = case / "analysis" / "evidence_index.db"
@@ -548,12 +553,19 @@ def test_an_envelope_with_no_row_list_or_cut_short_stays_one_untimed_event(tmp_p
                 "evidence": [{"artifact": "trace_call", "locator": f"call_id={cid}", "call_id": cid}],
                 "input_call_ids": [cid]}
         pack = resolve_claim_evidence(case, node)
-        assert len(pack.events) == 1 and pack.events[0].text == text and pack.events[0].timestamp == ""
+        if cid == 70:
+            assert [e.text for e in pack.events] == [
+                "path=evidence/corp-ws01.raw | sha256=" + "0" * 63 + "1 | size=4096"]
+            assert pack.events[0].timestamp == "" and pack.events[0].record == "result row #1"
+        else:
+            assert pack.events == [] and pack.cited_calls == [71]
+            assert pack.call_notes == [f"call 71: cut before its first whole record (result of {len(text)} characters)"]
 
 
-def test_a_cut_envelope_in_the_trace_excerpt_stays_one_untimed_event(tmp_path: Path):
-    """No index window: the trace's stdout_excerpt holds a cut envelope. It
-    is one event of its raw text with no time, not zero events."""
+def test_a_cut_envelope_in_the_trace_excerpt_is_a_note_not_its_head(tmp_path: Path):
+    """No index window: the trace's stdout_excerpt holds an envelope cut
+    inside its only record. The call counts as cited and its pack says the
+    records were not read; the envelope's head is no event."""
     import json
     case = _case(tmp_path)
     cut = '{"success": true, "file": "evidence/corp-ws01.raw", "matches": [{"line": 3, "text": "USER jane'
@@ -564,4 +576,5 @@ def test_a_cut_envelope_in_the_trace_excerpt_stays_one_untimed_event(tmp_path: P
             "evidence": [{"artifact": "trace_call", "locator": "call_id=72", "call_id": 72}],
             "input_call_ids": [72]}
     pack = resolve_claim_evidence(case, node)
-    assert len(pack.events) == 1 and pack.events[0].text == cut and pack.events[0].timestamp == ""
+    assert pack.events == [] and pack.cited_calls == [72]
+    assert pack.call_notes == [f"call 72: cut before its first whole record (result of {len(cut)} characters)"]

@@ -356,3 +356,379 @@ def test_an_active_clause_with_a_marker_is_the_evidence_not_the_runs_progress():
     kept = g.analysts_words("The user has not opened the attachment yet.")
     assert "opened" in kept and "user" in kept
     assert "examined" not in g.analysts_words("No copy record has been examined so far.")
+
+
+def test_a_search_whose_pattern_the_old_record_cut_lost_is_a_selective_search():
+    """Keys-sorted, pattern follows path: a long path pushed the pattern past
+    the old 400-character record, the text no longer parsed, and the search
+    read as a whole-artifact read. The record is written by
+    core.execution_log.args_record and parses whole."""
+    from core.execution_log import args_record
+    args = {"path": "evidence/CORP-WS01/" + "a" * 420 + "/Security.evtx", "pattern": "4624|4672"}
+    entry = {"type": "tool_call", "cmd": "<py>:search_grep", "args": args_record(args)}
+    assert args_record(args).index("pattern") > 400
+    assert g._selective_search(entry) is True
+    old_cut = dict(entry, args=args_record(args)[:400])
+    assert g._selective_search(old_cut) is False
+
+
+def test_a_sentence_about_the_shown_rows_rests_on_no_unseen_row():
+    """What a sentence says of the view itself no unseen row can refute;
+    the rows a cut call returned were not all shown."""
+    assert g.check(_ctx("None of the shown rows of mft.csv names desktop.ini.", {2: CUT_MFT}, [2])) is None
+    assert g.check(_ctx("mft.csv has no row that names desktop.ini.", {2: CUT_MFT}, [2])) is not None
+    assert g.check(_ctx("None of the returned rows of mft.csv names desktop.ini.", {2: CUT_MFT}, [2])) is not None
+
+
+@pytest.mark.parametrize("drawn_past_the_view", [
+    "None of the shown rows of mft.csv names desktop.ini, which means desktop.ini was not present on the volume.",
+    "None of the shown rows of mft.csv names desktop.ini, indicating that no such file existed.",
+    "None of the shown rows of mft.csv names desktop.ini: no such file existed.",
+    "None of the shown rows of mft.csv names desktop.ini and it was not on the volume.",
+    "mft.csv does not show desktop.ini, which means no such file existed.",
+    "mft.csv does not show any row for desktop.ini, indicating that desktop.ini was never created.",
+    "mft.csv does not show that desktop.ini existed, which means no such file was on the volume.",
+    "The mft.csv entries were not seen to include desktop.ini.",
+    "None of the shown rows of mft.csv names desktop.ini, and every row of mft.csv is a system file.",
+])
+def test_a_consequence_drawn_from_the_shown_rows_is_judged(drawn_past_the_view):
+    """A clause of the view states one thing of it. An absence over the
+    artifact that a relative, a participle, a colon or a bare "and" joins
+    to it, that follows a complement, or that makes the rows its subject,
+    is past the view on any cut call; so is a totality over the rows."""
+    assert g.check(_ctx(drawn_past_the_view, {2: CUT_MFT}, [2])) is not None
+
+
+def test_beyond_view_keeps_what_an_unseen_row_could_refute():
+    assert not g.states_beyond_view("The entries that were not shown may name it.")
+    assert not g.states_beyond_view("The shown rows do not establish that no later entry exists.")
+    assert g.states_beyond_view("The slack does not show a later entry, which means no later entry exists.")
+    assert g.states_beyond_view("All slack entries date from 2023.", whole_output=True)
+    assert g.states_beyond_view("Each of the rows names a system file.", whole_output=True)
+    assert not g.states_beyond_view("report_q2.docx carries all four timestamps 2023-11-03 08:20:01.",
+                                    whole_output=True)
+    assert not g.states_beyond_view("All file timestamps of report_q2.docx are equal.", whole_output=True)
+    assert not g.states_beyond_view("In the shown part, no entry is named payload.exe.")
+    assert g.states_beyond_view("No entry is named payload.exe.")
+    lists = "Call 7 lists no entry named payload.exe."
+    assert g.states_beyond_view(lists) and not g.states_beyond_view(lists, whole_output=True)
+    assert g.states_beyond_view("No entry was ever shown in the listed entries.", whole_output=True)
+    assert not g.states_beyond_view("Kein gezeigter Eintrag ist payload.exe.")
+    assert g.states_beyond_view("Kein Eintrag ist payload.exe.")
+    assert not g.states_beyond_view("The shown rows are cut; this is not a statement about the whole index.")
+    assert g.states_beyond_view("This is not recorded in the log.")
+    assert not g.states_beyond_view("The output was cut, so the complete listing was not seen.")
+    assert g.states_beyond_view("The payload.exe entry was not seen in the directory.")
+
+
+class TestASlackSearchWhoseWindowClosedInThePast:
+    """tsk.indxparse under the pinned release lists a slack entry only when
+    its timestamps fall before a fixed date: a universal or an absence over
+    the directory's slack does not rest on it, and the remedy names no spill
+    to grep and no narrowing, since no call's output holds the later
+    entries."""
+
+    # The slack entry the sentences quote is stamped inside the window the
+    # call is annotated with (it ends 2024-01-01, the stock window of
+    # tools.sleuthkit): a later stamp would name an entry the call cannot list.
+    INDX = {"type": "tool_call", "cmd": "INDXParse.py -d analysis/CORP-WS01-users-I30.bin",
+            "args": '{"index_path": "analysis/CORP-WS01-users-I30.bin"}',
+            "stdout_file": "/case/analysis/tool-output/0007_indxparse.stdout",
+            "result_meta": {"slack_window_fixed": True, "slack_window_end": "2024-01-01"}}
+
+    def test_the_reason_names_the_window(self):
+        assert g.incomplete_reason(self.INDX) == (
+            "it listed only slack entries whose timestamps fall up to 2024-01-01; "
+            "an entry timestamped later is not listed")
+        # The runner's window ends after the call: nothing is withheld.
+        moved = {**self.INDX, "result_meta": {"slack_window_fixed": False, "slack_window_end": "2032-01-01"}}
+        assert g.incomplete_reason(moved) == ""
+        bare = {**self.INDX, "result_meta": {}, "view_complete": True}
+        assert g.incomplete_reason(bare) == ""
+
+    def test_the_trace_stamps_both_fields(self):
+        from core.middleware import _result_meta
+        meta = _result_meta({"success": True, "slack_window_fixed": True, "slack_window_end": "2024-01-01",
+                             "slack_window": {"from": "1990-01-01", "to": "2024-01-01"}})
+        assert meta == {"slack_window_fixed": True, "slack_window_end": "2024-01-01"}
+
+    def test_the_refusal_names_the_window_and_no_spill(self):
+        r = g.check(_ctx("No entry named payload.exe was ever listed in CORP-WS01-users-I30.bin.",
+                         {7: self.INDX}, [7]))
+        assert r is not None and r["incomplete_call_id"] == 7
+        err = r["error"]
+        assert "whose timestamps fall up to 2024-01-01" in err
+        assert "No call's output holds slack entries timestamped after 2024-01-01" in err
+        assert self.EXIT in err
+        assert "0007_indxparse.stdout" not in err and "strings_grep" not in err
+        assert "Count first" not in err and "narrow" not in err.lower()
+
+    # The remedy's exit: the listed entries, a missing name said of the
+    # shown entries only, and the word that a window-bounded absence is no
+    # way out.
+    EXIT = ("state the entries call 7 lists. A name that is not among them is written of the shown "
+            "entries only ('none of the shown entries is named ...'), never as missing from the "
+            "directory or the index, also not when limited to the entries up to 2024-01-01 (refused "
+            "as well), or leave call 7 out.")
+    # On a cut view the listed entries were not all shown: the instruction
+    # names the shown ones, the form the gate lets through there.
+    EXIT_CUT = EXIT.replace("state the entries call 7 lists.", "state the shown entries of call 7.")
+    LISTS = "CORP-WS01-users-I30.bin lists the slack entry report_q2.docx. "
+
+    @pytest.mark.parametrize("of_the_view", [
+        "None of the shown entries is named payload.exe.",
+        "Among the entries call 7 lists, none is named payload.exe.",
+        "payload.exe is not among the listed entries.",
+        "The output shows no entry named payload.exe.",
+        "No entry of jane.doe appears among the entries listed by call 7.",
+        "None of the shown entries is named payload.exe, and this record makes no claim about later entries.",
+        "Of the entries the parser output lists (report_q2.docx, notes.txt, and desktop.ini), none is named "
+        "payload.exe.",
+        "None of the shown entries is named payload.exe, so this output gives no sign that payload.exe was "
+        "in the directory.",
+        "None of the shown entries is named payload.exe; this does not establish that payload.exe was never "
+        "in the directory.",
+        "None of the shown entries is named payload.exe, so this says nothing about entries that were not "
+        "shown.",
+    ])
+    def test_a_missing_name_said_of_the_listing_passes(self, of_the_view):
+        """The windowed call's output was shown whole: a sentence that
+        limits itself to the entries it lists can be made false by no entry
+        the window withheld, whatever the sentence names. The first is the
+        remedy's own form."""
+        assert g.check(_ctx(self.LISTS + of_the_view, {7: self.INDX}, [7])) is None
+
+    @pytest.mark.parametrize("of_the_directory", [
+        "payload.exe was never in the Users directory.",
+        "No entry named payload.exe exists in the directory.",
+        "None of the shown entries is named payload.exe, so the directory never held it.",
+        "The listed entries never included payload.exe.",
+        "Only report_q2.docx was deleted from the directory.",
+        "This finding states that no other file was deleted.",
+        "Call 7 shows that no file named payload.exe exists in the directory.",
+        "This does not show a deletion, and no other file was in the directory.",
+        "None of the shown entries is named payload.exe, which means payload.exe was not present in the Users "
+        "directory of CORP-WS01.",
+        "None of the shown entries is named payload.exe, meaning no such file was in the directory.",
+        "None of the shown entries is named payload.exe, confirming that it was not in the directory.",
+        "None of the shown entries is named payload.exe: the file is not in the directory.",
+        "None of the shown entries is named payload.exe - it was not in the Users directory.",
+        "This output does not show that payload.exe existed, which means no such file was in the directory.",
+        "payload.exe is not in the directory listing of CORP-WS01-users-I30.bin.",
+    ])
+    def test_a_missing_name_said_of_the_directory_is_refused_whatever_it_names(self, of_the_directory):
+        """The file such a sentence calls missing is in no call, so its
+        name must not take the sentence off the call (the first two name
+        nothing else); a clause past the view, a word of the whole history,
+        a record that states the absence, a consequence drawn from the
+        remedy's own opening and "the directory listing" stay judged."""
+        r = g.check(_ctx(self.LISTS + of_the_directory, {7: self.INDX}, [7]))
+        assert r is not None and r["incomplete_call_id"] == 7 and self.EXIT in r["error"]
+        assert r["objected_sentences"] == [of_the_directory]
+
+    @pytest.mark.parametrize("only_the_missing_file", [
+        "payload.exe was never in the Users directory.",
+        "No file named payload.exe exists in the Users directory.",
+    ])
+    def test_a_finding_that_names_only_the_missing_file_rests_on_the_call(self, only_the_missing_file):
+        """No cited call read the one file the finding names, so nothing
+        scopes the sentence away from the windowed call."""
+        r = g.check(_ctx(only_the_missing_file, {7: self.INDX}, [7]))
+        assert r is not None and r["incomplete_call_id"] == 7 and self.EXIT in r["error"]
+
+    def test_a_conclusion_cannot_add_the_absence_to_a_basis_about_the_shown_entries(self):
+        """The basis speaks of the shown entries and was accepted as such;
+        the conclusion that states the absence instead names only the
+        missing file, and is judged on the basis's call all the same."""
+        view = "Of the entries shown by call 7 for CORP-WS01-users-I30.bin, none is named payload.exe."
+        absent = "payload.exe was never in the Users directory of CORP-WS01."
+        basis = {"id": "C0001", "kind": "claim", "source_finding_call_id": 100007, "statement": view,
+                 "input_call_ids": [7]}
+        ctx = _ctx(absent, {7: self.INDX}, [7])
+        ctx.basis_nodes = [basis]
+        r = g.check(ctx)
+        assert r is not None and r["incomplete_call_id"] == 7 and r["objected_sentences"] == [absent]
+        ctx.description = view
+        assert g.check(ctx) is None
+
+    def test_an_absence_about_a_file_another_cited_call_read_is_not_the_windows(self):
+        desc = self.LISTS + "sync_log.log holds no entry for payload.exe."
+        assert g.check(_ctx(desc, {7: self.INDX, 8: FULL_SYNC}, [7, 8])) is None
+
+    def test_a_totality_over_printed_rows_is_not_the_windows(self):
+        """The window withheld entries the tool never printed: what it
+        printed was shown whole, and "all four timestamps" is read off it."""
+        assert g.check(_ctx("CORP-WS01-users-I30.bin lists the slack entry report_q2.docx, all four "
+                            "timestamps 2023-11-03 08:20:01.", {7: self.INDX}, [7])) is None
+        assert g.check(_ctx("report_q2.docx (size 65536, all timestamps 2023-11-03 08:20:01) is a slack entry "
+                            "of CORP-WS01-users-I30.bin.", {7: self.INDX}, [7])) is None
+
+    @pytest.mark.parametrize("over_the_entries", [
+        "All slack entries of CORP-WS01-users-I30.bin date from 2023.",
+        "Every deleted file in the directory was removed before 2024.",
+    ])
+    def test_a_totality_over_the_entries_is_the_windows(self, over_the_entries):
+        """The window filters on the entries' timestamps: a statement about
+        all of them repeats the filter, and one withheld entry makes it
+        false. Said of the shown entries it passes."""
+        for entry, exit_ in ((self.INDX, self.EXIT), ({**self.INDX, "truncated": True}, self.EXIT_CUT)):
+            r = g.check(_ctx(over_the_entries, {7: entry}, [7]))
+            assert r is not None and r["incomplete_call_id"] == 7 and exit_ in r["error"]
+            assert "states something about every row" in r["error"]
+            assert g.check(_ctx(self.LISTS + "All shown entries date from 2023.", {7: entry}, [7])) is None
+
+    def test_of_a_cut_listing_only_the_shown_part_was_seen(self):
+        cut = {**self.INDX, "truncated": True,
+               "stdout_excerpt": "SLACK ENTRY: report_q2.docx,65536,61902,2023-11-03 08:20:01"}
+
+        def said(sentence):
+            return g.check(_ctx(self.LISTS + sentence, {7: cut}, [7]))
+        assert said("None of the shown entries is named payload.exe.") is None
+        assert said("The shown part lists report_q2.docx with all four timestamps 2023-11-03 08:20:01.") is None
+        r = said("None of the listed entries is named payload.exe.")
+        # The refusal asks for the shown entries, never for the listed ones it has just refused.
+        assert r is not None and self.EXIT_CUT in r["error"] and "call 7 lists" not in r["error"]
+        assert said("Of the shown entries of call 7, none is named payload.exe.") is None
+        # A totality is the cut's alone: its reason and the way to the rest.
+        err = said("All four timestamps of report_q2.docx are 2023-11-03 08:20:01.")["error"]
+        assert "is not a complete view: its output was truncated." in err
+        assert "0007_indxparse.stdout" in err and "Count first" in err and "No call's output holds" not in err
+
+    @pytest.mark.parametrize("cut", [False, True])
+    @pytest.mark.parametrize("view_and_absence", [
+        "Of the shown entries only, none is named payload.exe.",
+        "Call 7 shows only report_q2.docx and none of the shown entries is named payload.exe.",
+        "Only report_q2.docx is among the shown entries, none of which is named payload.exe.",
+        "None of the shown entries (only report_q2.docx) is named payload.exe.",
+        "None of the shown entries is named payload.exe - the shown entries hold only report_q2.docx.",
+        "This does not establish that payload.exe was never there, only that it is not among the shown entries.",
+        # Ceiling of of_view: one restriction past the view in the
+        # clause of one absence of it passes; pinned so a change is seen.
+        "None of the shown entries is named payload.exe: only report_q2.docx was in the directory.",
+    ])
+    def test_the_shown_entries_and_the_missing_name_in_one_clause_pass(self, view_and_absence, cut):
+        """The remedy asks for the shown entries and the name missing from
+        them: a restriction and an absence, one of each, said of the view."""
+        entry = {**self.INDX, "truncated": True,
+                 "stdout_excerpt": "SLACK ENTRY: report_q2.docx,65536,61902,2023-11-03 08:20:01"} if cut else self.INDX
+        assert g.check(_ctx(self.LISTS + view_and_absence, {7: entry}, [7])) is None
+
+    @pytest.mark.parametrize("cut", [False, True])
+    def test_a_second_restriction_in_a_clause_of_the_view_is_judged(self, cut):
+        entry = {**self.INDX, "truncated": True,
+                 "stdout_excerpt": "SLACK ENTRY: report_q2.docx,65536,61902,2023-11-03 08:20:01"} if cut else self.INDX
+        r = g.check(_ctx(self.LISTS + "The shown entries name only report_q2.docx: only report_q2.docx was "
+                         "deleted from the directory.", {7: entry}, [7]))
+        assert r is not None and r["incomplete_call_id"] == 7
+
+    @pytest.mark.parametrize("scoped", [
+        "No slack entry timestamped up to 2024-01-01 in CORP-WS01-users-I30.bin is named payload.exe.",
+        "Among the slack entries of CORP-WS01-users-I30.bin timestamped up to 2024-01-01, none is named "
+        "payload.exe.",
+        "Up to 2024-01-01, CORP-WS01-users-I30.bin lists no slack entry named payload.exe.",
+    ])
+    def test_an_absence_bounded_by_the_window_is_refused_and_told_so(self, scoped):
+        """The bounded wording is the obvious next record after a refusal
+        that names the window: it is an absence over the same call, and the
+        refusal it meets has to say that it is no exit."""
+        r = g.check(_ctx(scoped, {7: self.INDX}, [7]))
+        assert r is not None and r["incomplete_call_id"] == 7
+        assert self.EXIT in r["error"]
+
+    def test_the_listed_entries_without_an_absence_pass(self):
+        assert g.check(_ctx("CORP-WS01-users-I30.bin lists the slack entry report_q2.docx, modified "
+                            "2023-11-03 08:20:01.", {7: self.INDX}, [7])) is None
+
+    def test_a_truncated_listing_names_both_cuts_and_the_refusal_leads_with_the_window(self):
+        """An index whose listing is longer than the output limit is cut
+        and spilled as well. The reason names both; the record gate's
+        remedy stays the window's, since a grep of the spill fills the
+        window no more than the call did."""
+        cut = {**self.INDX, "truncated": True}
+        why = g.incomplete_reason(cut)
+        assert why == ("it listed only slack entries whose timestamps fall up to 2024-01-01 (an entry "
+                       "timestamped later is not listed), and its output was truncated")
+        assert g.view_cut_reason(cut) == "its output was truncated" and g.view_cut_reason(self.INDX) == ""
+        r = g.check(_ctx("No entry named payload.exe was ever listed in CORP-WS01-users-I30.bin.", {7: cut}, [7]))
+        err = r["error"]
+        assert f"is not a complete view: {why}." in err
+        assert "No call's output holds slack entries timestamped after 2024-01-01" in err and self.EXIT_CUT in err
+        assert "0007_indxparse.stdout" not in err and "Count first" not in err
+
+    def test_the_hint_alone_names_no_rest(self):
+        hint = g.rest_of_result_hint(self.INDX, "/case/analysis/tool-output/0007_indxparse.stdout", 7)
+        assert hint.startswith("No call's output holds slack entries timestamped after 2024-01-01")
+        assert "stdout" not in hint
+
+
+# ── a table call's void fact, said over a cut call ───────────────────────
+# The record gate for an absence over a void read
+# (negative_completeness.void_absences) offers a clause for the fact; it and
+# the tools' own phrase have to pass here whether the call's view was cut or
+# not, and an absence joined to them must not.
+
+_VOID_TABLE = "evidence/CORP-FW01/2031-02-04.log"
+VOID_PIVOT = {"type": "tool_call", "cmd": "<py>:table_table_pivot", "truncated": True,
+              "args": ('{"group_by": ["src"], "path": ["evidence/CORP-FW01/2031-02-04.log", '
+                       '"evidence/CORP-FW02/2031-02-04.csv"], "where": ["dst=203.0.113.9"]}'),
+              "result_meta": {"void_sources": {_VOID_TABLE: ["dst"]}}}
+
+
+def test_the_offered_void_clause_is_no_absence_over_a_cut_call():
+    from tools._gates.negative_completeness import void_clause
+    hit = {"columns": ["dst"], "table": _VOID_TABLE, "call": 5, "value": "203.0.113.9", "rows_read": 0}
+    plain, capped = void_clause(hit), void_clause({**hit, "rows_read": 200})
+    assert plain == (f'Column "dst" of "{_VOID_TABLE}" is empty (call 5), so it cannot show whether 203.0.113.9 '
+                     "was there")
+    assert capped.startswith(f'Column "dst" is empty in the first 200 rows read of "{_VOID_TABLE}" (call 5), so')
+    for clause in (plain, capped):
+        assert g.check(_ctx(clause + ".", {5: VOID_PIVOT}, [5])) is None
+        assert not g.states_beyond_view(clause + ".")
+
+
+def test_the_read_models_own_void_words_are_an_absence_over_a_cut_call():
+    """The answer sheet and the report say the fact as "no row of ... holds
+    a value in column ..." (core.evidence_items.void_phrase) and a stack's
+    note opens "No row of ...": copied into a record over a cut call, both
+    are refused here, which is why the record gate offers other words."""
+    from core.evidence_items import void_phrase
+    phrase = void_phrase(_VOID_TABLE, {"dst": [5]})
+    assert phrase == f'no row of "{_VOID_TABLE}" holds a value in column "dst" (call 5)'
+    r = g.check(_ctx(phrase[0].upper() + phrase[1:] + ", so it cannot show whether 203.0.113.9 was there.",
+                     {5: VOID_PIVOT}, [5]))
+    assert r is not None and r["incomplete_call_id"] == 5
+    note = ("No row of 1 of the 2 source(s) holds a value in the columns void_sources names for it: this result "
+            "is no evidence about such a column in that source, for or against.")
+    assert g.check(_ctx(note, {5: VOID_PIVOT}, [5], supporting="203.0.113.9")) is not None
+    # A one-table call's note states a count and the two-sided phrase: no absence.
+    assert not g.states_beyond_view("0 of 200 rows hold a value in dst: this result is no evidence about it, "
+                                    "for or against.")
+
+
+def test_a_read_called_no_evidence_is_no_absence_and_one_joined_to_it_is():
+    two_sided = "The CORP-FW01 pivot is no evidence for or against a connection to 203.0.113.9."
+    assert not g.states_beyond_view(two_sided) and g.check(_ctx(two_sided, {5: VOID_PIVOT}, [5])) is None
+    assert not g.states_beyond_view("The zero over CORP-FW01 is not evidence of absence.")
+    for absence in ("There is no evidence of a connection to 203.0.113.9 in CORP-FW01.",
+                    "The FW01 log is no evidence for or against a connection and no host connected to 203.0.113.9.",
+                    "The zero is not evidence of absence, and no host connected to 203.0.113.9."):
+        assert g.states_beyond_view(absence), absence
+        r = g.check(_ctx(absence, {5: VOID_PIVOT}, [5]))
+        assert r is not None and r["incomplete_call_id"] == 5, absence
+
+
+def test_the_one_sided_no_evidence_form_is_read_only_of_a_reads_result():
+    """"The log is not evidence of a logon" says the log holds none: over
+    a cut view it is an absence. Said of a result (the zero, the pivot,
+    this, it) it says what the read cannot carry."""
+    for absence in ("The Security log is not evidence of a logon by jane.doe.",
+                    "The proxy export is not evidence of exfiltration to 203.0.113.9.",
+                    "The Security log is no evidence about jane.doe.",
+                    "The firewall log was not evidence for any beaconing."):
+        assert g.states_beyond_view(absence), absence
+    for limit in ("The zero over CORP-FW01 is not evidence of absence.",
+                  "The CORP-FW01 result is no evidence about 203.0.113.9.",
+                  "The pivot of both exports is not evidence that no host connected.",
+                  "The count is 0, but this is not evidence of absence.",
+                  "The query for 203.0.113.9 was not evidence against a connection."):
+        assert not g.states_beyond_view(limit), limit

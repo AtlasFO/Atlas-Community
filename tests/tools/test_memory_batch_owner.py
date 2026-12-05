@@ -87,7 +87,7 @@ def test_a_zombie_counts_as_gone_and_an_unreadable_proc_as_alive(monkeypatch):
         time.sleep(0.05)
     assert MB.owner_alive({"pid": child.pid, "start": ""}) is False   # exited, not reaped yet
     child.wait()
-    monkeypatch.setattr(MB, "_proc_state", lambda pid: ("", ""))
+    monkeypatch.setattr("core.run_state.proc_state", lambda pid: ("", ""))
     assert MB.owner_alive({"pid": os.getpid(), "start": "123"}) is True
 
 

@@ -12,9 +12,11 @@ arguments, missing usage blocks) across whatever model the hub serves.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -185,6 +187,10 @@ class ApiCompatProfile:
     # rate limit does (the profile's rate_limit_counts_cache_reads). A fact of
     # the profile, never learned or stored.
     pace_cache_reads: bool = True
+    # How long the provider's prompt-cache entry lives after its last use
+    # (the profile's cache_lifetime_seconds; 0: unstated, no keep-warm). A
+    # fact of the profile, never learned or stored.
+    cache_lifetime: int = 0
 
     def to_dict(self) -> dict:
         data = {
@@ -480,11 +486,12 @@ def resolve_api_compat(
         return shape
     level_map = bound.level_map(model)
     explicit = bound.dialect == providers.MESSAGES_API
-    reads = bound.for_model(model).rate_limit_counts_cache_reads
-    if not level_map and not explicit and reads:
+    rules = bound.for_model(model)
+    reads, lifetime = rules.rate_limit_counts_cache_reads, rules.cache_lifetime_seconds
+    if not level_map and not explicit and reads and not lifetime:
         return shape
     return replace(shape, level_map=level_map, needs_explicit_cap=shape.needs_explicit_cap or explicit,
-                   pace_cache_reads=reads)
+                   pace_cache_reads=reads, cache_lifetime=lifetime)
 
 
 def _resolve_shape(provider: str, model: str, bound) -> ApiCompatProfile:
@@ -1933,6 +1940,132 @@ def parse_responses(body: dict) -> ChatResponse:
     )
 
 
+# Prompt-cache keep-warm. A Messages request marks its prefix for the
+# provider's prompt cache, whose entry lives the profile's
+# cache_lifetime_seconds from its last read or write. The analyst's next
+# request follows its reply and its tool calls; when that comes later than
+# the lifetime, the whole prefix is written again at the write price. A
+# one-token request on the same body before the entry ends reads it at the
+# read price and starts its lifetime again.
+KEEP_WARM_MARGIN_SECONDS = 30.0     # a ping goes this long before the entry ends
+# Ski-rental stop: the pings of one gap end once their reads cost about what
+# the one rewrite they guard against costs, (write 1.25 - read 0.1) / read
+# 0.1 = 11.5 at Anthropic's prices (the profile that states a lifetime),
+# rounded down. A literal: truncating the float quotient miscounts other
+# ratios ((2.0 - 0.1) / 0.1 truncates to 18).
+KEEP_WARM_MAX_PINGS = 11
+KEEP_WARM_TIMEOUT = 60.0
+# The arm of the chat() call whose _send is on the wire, read by _request:
+# a side channel of the one request, so _send keeps the signature its
+# wrappers and doubles (usage guards, probes, tests) replace it with.
+_KEEP_WARM_ARM: contextvars.ContextVar[Any] = contextvars.ContextVar("atlas_keep_warm_arm", default=None)
+
+
+class _KeepWarm:
+    """A client's one keep-warm cycle: the body of its last accepted opted
+    request, pinged ``interval`` seconds after that request's send and then
+    after each ping's own send, until the next opted request re-arms it,
+    stop() ends it, a ping fails, a ping's reply reports no cache read or
+    write (the endpoint caches nothing a ping could keep) or
+    KEEP_WARM_MAX_PINGS pings went out. A
+    ping runs on a timer thread in the context of the call that armed it
+    (its usage-ledger context), posts the body as serialized at arm time and
+    touches nothing of the client but this slot; why a cycle ended early
+    waits in its own event list for the caller's trace.
+    Bounded costs with no code: a ping pays the uncached tail after the
+    body's last cache mark at the base price, and a ping that comes after
+    its entry ended writes the prefix again outside the client's pacing."""
+
+    timer = threading.Timer          # tests replace it with a recorder
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._gen = 0
+        self._timer: Any = None
+        self._events: list[dict] = []
+
+    def arm(self, url: str, body: dict, sent: float, interval: float,
+            headers: Any, ledger: dict) -> None:
+        """Ping ``body`` (the wire body, stream removed, max_tokens 1)
+        ``interval`` seconds after ``sent``; the cycle before ends. The body
+        is serialized now: the history and the toolbox share its dicts."""
+        wire = {k: v for k, v in body.items() if k != "stream"}
+        wire["max_tokens"] = 1
+        cycle = {"url": url, "data": json.dumps(wire).encode("utf-8"), "interval": interval,
+                 "headers": headers, "ledger": ledger, "pings": 0}
+        with self._lock:
+            self._gen += 1
+            self._schedule(self._gen, cycle, sent + interval)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._gen += 1
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
+    def drain(self) -> list[dict]:
+        with self._lock:
+            out, self._events = self._events, []
+        return out
+
+    def _schedule(self, gen: int, cycle: dict, due: float) -> None:
+        # Under the lock. A copy of the current context per timer: at arm the
+        # arming call's, at a re-arm the one the ping ran in (the same).
+        if self._timer is not None:
+            self._timer.cancel()
+        self._timer = self.timer(max(0.0, due - time.monotonic()),
+                                 contextvars.copy_context().run, args=(self._ping, gen, cycle))
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _ping(self, gen: int, cycle: dict) -> None:
+        with self._lock:
+            if gen != self._gen:
+                return
+        sent = time.monotonic()
+        parsed: ChatResponse | None = None
+        status: int | None = None
+        reason = error = ""
+        try:
+            resp = httpx.post(cycle["url"], content=cycle["data"], headers=cycle["headers"](),
+                              timeout=KEEP_WARM_TIMEOUT)
+            status = resp.status_code if isinstance(resp.status_code, int) else 200
+            if status == 200:
+                from core.messages_api import to_chat_body
+                parsed = parse_response(to_chat_body(resp.json()))
+                if not ((parsed.cached_tokens or 0) or (parsed.cache_write_tokens or 0)):
+                    reason = "uncached"
+            else:
+                reason, error = "status", str(getattr(resp, "text", "") or "")[:300]
+        except Exception as e:  # noqa: BLE001 - a failed ping ends its cycle, never the run
+            parsed, reason, error = None, "error", (str(e) or type(e).__name__)[:300]
+        try:
+            from core import usage_ledger
+            usage_ledger.record(
+                **cycle["ledger"],
+                input_tokens=parsed.input_tokens if parsed else 0,
+                output_tokens=parsed.output_tokens if parsed else 0,
+                cached_tokens=(parsed.cached_tokens or 0) if parsed else 0,
+                cache_write_tokens=(parsed.cache_write_tokens or 0) if parsed else 0,
+                usage_reported=bool(parsed and parsed.usage_reported),
+                status="ok" if parsed else "lost")
+        except Exception:  # noqa: BLE001 - the ledger never costs a request
+            pass
+        with self._lock:
+            if gen != self._gen:
+                return
+            cycle["pings"] += 1
+            if parsed is not None and not reason and cycle["pings"] < KEEP_WARM_MAX_PINGS:
+                self._schedule(gen, cycle, sent + cycle["interval"])
+                return
+            self._timer = None
+            self._events.append({"reason": reason or "stop_count", "status": status,
+                                 "pings": cycle["pings"], "error": error,
+                                 "role": cycle["ledger"].get("role", ""),
+                                 "model": cycle["ledger"].get("model", "")})
+
+
 class LLMHubClient:
     def __init__(self, base_url: str = "", api_key: str = "", model: str = "",
                  timeout: float = 600.0, provider: str = "",
@@ -1998,6 +2131,7 @@ class LLMHubClient:
             os.environ.get("ATLAS_AGENT_INPUT_TPM") or _INPUT_TPM_DEFAULT)
         # (timestamp, input_tokens) of requests in the trailing minute
         self._spend: deque[tuple[float, int]] = deque()
+        self._keep_warm = _KeepWarm()
         # Tokens the latest reply read from the provider's prompt cache.
         self._last_cache_reads = 0
 
@@ -2205,7 +2339,8 @@ class LLMHubClient:
              temperature: float | None = 0.2,
              response_format: dict | None = None,
              compact: Any = None, level: str | None = None,
-             tool_choice: str | None = None, learn: bool = True) -> ChatResponse:
+             tool_choice: str | None = None, learn: bool = True,
+             keep_warm: bool = False) -> ChatResponse:
         """One model call for any role, over the one transport.
 
         ``role`` names the caller (analyst, dair, reason_synthesize, report,
@@ -2281,6 +2416,23 @@ class LLMHubClient:
         # role whose lower level was cut too is not re-asked again.
         run_key = _run_key(provider_name, model, role)
         cut_rung = False
+        # ``keep_warm``: this call's accepted body is the conversation's
+        # latest prefix; a ping keeps its cache entry alive until the next
+        # opted call (_KeepWarm). Only where the profile states the entry's
+        # lifetime, and off by ATLAS_LLM_KEEP_WARM=0 or the instance's
+        # _KEEP_WARM=0; a call that is not opted neither arms nor cancels.
+        arm = None
+        if keep_warm and api == providers.MESSAGES_API and profile.cache_lifetime > KEEP_WARM_MARGIN_SECONDS:
+            from core.envfile import env_flag
+            if env_flag("ATLAS_LLM_KEEP_WARM") and (
+                    not provider_name or env_flag(providers.var(provider_name, "KEEP_WARM"))):
+                interval = profile.cache_lifetime - KEEP_WARM_MARGIN_SECONDS
+                ledger = {"role": f"{role}_keep_warm", "model": model,
+                          "provider": (provider_name or self._usage_provider
+                                       or url.split("//", 1)[-1].split("/", 1)[0])}
+
+                def arm(body: dict, sent: float) -> None:
+                    self._keep_warm.arm(url, body, sent, interval, self._headers, ledger)
         for _ in range(2 + len(LADDER_LEVELS) + 1):
             if cap and profile.output_cap and cap > profile.output_cap:
                 cap = profile.output_cap          # the endpoint's maximum, named by a 400
@@ -2289,8 +2441,12 @@ class LLMHubClient:
                 response_format, profile, level, provider_name,
                 tool_choice=tool_choice)
             try:
-                parsed, profile = self._send(url, payload, api, provider_name,
-                                             model, profile)
+                arm_token = _KEEP_WARM_ARM.set(arm)
+                try:
+                    parsed, profile = self._send(url, payload, api, provider_name,
+                                                 model, profile)
+                finally:
+                    _KEEP_WARM_ARM.reset(arm_token)
             except LLMTransportError as e:
                 if first_cut is not None:
                     # The re-ask below failed too: the caller still learns
@@ -2464,7 +2620,10 @@ class LLMHubClient:
         this reads one shape; a gateway that answers a stream request with
         a plain body, or with an error, is read as such. A Messages request
         is translated here, after every decision about it was made on the
-        chat shape, and its events are read as chat chunks."""
+        chat shape, and its events are read as chat chunks. The arm of the
+        opted chat() call (_KEEP_WARM_ARM) gets the wire body and its send
+        stamp once the endpoint accepted it, before a stream's body is read."""
+        keep_warm = _KEEP_WARM_ARM.get()
         messages_api = None
         if api == providers.MESSAGES_API:
             from core import messages_api
@@ -2477,6 +2636,8 @@ class LLMHubClient:
             if dump:
                 dump.with_suffix(".reply.txt").write_text(
                     str(getattr(resp, "text", "")), encoding="utf-8")
+            if keep_warm is not None and (resp.status_code if isinstance(resp.status_code, int) else 200) == 200:
+                keep_warm(payload, sent)
             return resp
         with httpx.stream("POST", url, json=payload, headers=headers,
                           timeout=timeout) as resp:
@@ -2491,6 +2652,8 @@ class LLMHubClient:
                     dump.with_suffix(".reply.txt").write_text(
                         str(getattr(resp, "text", "")), encoding="utf-8")
                 return resp
+            if keep_warm is not None:
+                keep_warm(payload, sent)
             lines = resp.iter_lines()
             if dump:
                 lines = _tee_lines(lines, dump.with_suffix(".stream.txt"))
@@ -2514,6 +2677,16 @@ class LLMHubClient:
                                 keepalives=int(stats.get("keepalives") or 0),
                                 provider_error=str(stats.get("provider_error") or "")) from e
             return _FoldedReply(status, resp.headers, body)
+
+    def stop_keep_warm(self) -> None:
+        """End the keep-warm cycle: no ping after this."""
+        self._keep_warm.stop()
+
+    def keep_warm_events(self) -> list[dict]:
+        """The keep-warm cycles that ended early or at their stop count since
+        the last drain (reason status, error, uncached or stop_count), for
+        the trace."""
+        return self._keep_warm.drain()
 
     def _runaway(self, provider_name: str, model: str, seconds: float, chars: int) -> bool:
         """A cut that ran past RUNAWAY_RECORD_FACTOR times the longest reply

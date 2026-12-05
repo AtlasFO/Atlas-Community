@@ -126,7 +126,7 @@ async function showFile(path) {
   }
 }
 
-function renderShell(cd, files, sel, stageLabel) {
+function renderShell(cd, files, sel, stageLabel, stagePath) {
   reportFiles = files;
   if (!files.length) {
     $app().innerHTML = `
@@ -164,12 +164,19 @@ function renderShell(cd, files, sel, stageLabel) {
     <div id="report-preview"></div>`;
   const fmtSel = document.getElementById('report-format');
   if (fmtSel) fmtSel.addEventListener('change', setDownloadHref);
-  document.getElementById('report-select').addEventListener('change', (ev) => {
+  // The stage note is about one file, the case's report (stagePath): it
+  // shows only while that file is the one selected.
+  const pick = document.getElementById('report-select');
+  const stageEl = document.getElementById('report-stage');
+  const syncStage = () => { if (stageEl) stageEl.hidden = pick.value !== stagePath; };
+  pick.addEventListener('change', (ev) => {
     const u = new URL(window.location.href);
     u.searchParams.set('file', ev.target.value);
     history.replaceState(null, '', u.toString());
+    syncStage();
     showFile(ev.target.value);
   });
+  syncStage();
   showFile(sel);
 }
 
@@ -199,8 +206,10 @@ async function refresh() {
   const want = files.some(f => f.path === asked) ? asked
     : ((ov.report && ov.report.path) || '');
   // Says plainly when the file is the basis version a stopped run left,
-  // rather than letting it read as the finished report.
-  renderShell(cd, files, want, (ov.report && ov.report.report_label) || '');
+  // rather than letting it read as the finished report. The label is the
+  // server's for ov.report.path alone.
+  renderShell(cd, files, want, (ov.report && ov.report.report_label) || '',
+              (ov.report && ov.report.path) || '');
 }
 
 AtlasShell.init({ page: 'report', onCase: refresh });

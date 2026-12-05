@@ -548,3 +548,202 @@ def test_a_call_read_only_in_part_is_never_all_shown(log, tmp_path):
     block = cited_output(FINDING, "", [cid])
     head = next(x for x in block.splitlines() if x.startswith(f"[call {cid}]"))
     assert "read to" in head and "the rows read are shown" in head and "all shown" not in head
+
+
+def test_a_unix_time_cell_of_the_time_column_shows_the_moment_the_view_printed(log):
+    """1931104400 is 2031-03-12 17:53:20 UTC: the evaluator reads the minute
+    beside the count, and the matcher names no time as unfound. A count in
+    another column prints as written."""
+    from tools._gates.citation_support import cited_output
+    row = {"timestamp": "1931104400", "user": "jane.doe", "address": "203.0.113.1", "logon_id": "1931000000"}
+    cid = _grep(log, _filler(2) + [row])
+    block = cited_output("jane.doe logged on to CORP-WS01 from 203.0.113.1 at 2031-03-12 17:53", "", [cid])
+    line = next(x for x in block.splitlines() if x.startswith("  #3 "))
+    assert "timestamp=1931104400 (2031-03-12 17:53:20 UTC) | user=jane.doe" in line
+    assert "logon_id=1931000000" in line and "logon_id=1931000000 (" not in line
+    assert "Atlas's matcher found no cited row holding" not in block
+
+
+def _counted_grep(log, matched, scanned, capped=False, out=None, args=None):
+    rows = [{"timestamp": "2031-03-12 14:03:20", "user": "jane.doe", "address": "203.0.113.2"}]
+    base = {"success": True, "path": "evidence/ws01/logons.csv", "pattern": "jane\\.doe", "hits": rows,
+            "matched_rows": matched, "returned_rows": len(rows), "rows_scanned": scanned, "scan_capped": capped}
+    cid = log.record_tool_call("<py>:table_table_grep", True, False, 0, 0,
+                               stdout_excerpt=json.dumps({**base, **(out or {})}),
+                               evidence_ref="evidence/ws01/logons.csv")
+    log.annotate_tool_call(cid, args=json.dumps(
+        {"path": "evidence/ws01/logons.csv", **(args or {"pattern": "jane\\.doe"})}))
+    return cid
+
+
+def _counted_query(log, args_text):
+    out = {"success": True, "path": "evidence/ws01/security.csv", "matched_rows": 2, "returned_rows": 2,
+           "rows": [{"event_id": "4624", "user": "jane.doe"}, {"event_id": "4624", "user": "jane.roe"}],
+           "rows_scanned": 400, "scan_capped": False}
+    cid = log.record_tool_call("<py>:table_table_query", True, False, 0, 0, stdout_excerpt=json.dumps(out),
+                               evidence_ref="evidence/ws01/security.csv")
+    log.annotate_tool_call(cid, args=args_text)
+    return cid
+
+
+def test_a_windowed_search_names_its_window_and_every_match(log):
+    """matched_rows counts the window: the clause names it, the count with no
+    window and the matches the window could not place, so "the only row" is
+    judged against all of them."""
+    from tools._gates.citation_support import cited_output
+    window = {"time_start": "2031-03-12 14:00:00", "time_end": "2031-03-12 14:10:00"}
+    cid = _counted_grep(log, 1, 4, out={"matched_rows_all": 3, "untimed_rows": 1, **window},
+                        args={"pattern": "jane\\.doe", **window})
+    block = cited_output("jane.doe logged on from 203.0.113.2, the only jane.doe row", "", [cid])
+    assert ("(pattern jane\\.doe: 1 of 4 rows scanned matched inside the time window from 2031-03-12 14:00:00 "
+            "to 2031-03-12 14:10:00; 3 matched with no window, 1 of them with no time the window could place)"
+            ) in block
+
+
+def test_a_window_the_output_does_not_count_apart_gets_no_clause(log):
+    from tools._gates.citation_support import cited_output
+    cid = _counted_grep(log, 1, 4, args={"pattern": "jane\\.doe", "time_start": "2031-03-12"})
+    assert "rows scanned" not in cited_output(FINDING, "", [cid])
+
+
+def test_a_filter_call_names_every_where_item_beside_its_count(log):
+    """The equality line names the cells every row holds; the count is of
+    every item, the pattern item too. Arguments that do not parse name no
+    filter, so no count is printed."""
+    from tools._gates.citation_support import cited_output
+    cid = _counted_query(log, json.dumps({"path": "evidence/ws01/security.csv",
+                                          "where": ["event_id=4624", "user~jane"]}))
+    block = cited_output("jane.doe logged on (event 4624)", "", [cid])
+    assert "(where event_id=4624 and user~jane: 2 of 400 rows scanned matched)" in block
+    cid = _counted_query(log, "{not json")
+    assert "rows scanned" not in cited_output("jane.doe logged on (event 4624)", "", [cid])
+
+
+def test_a_search_head_states_what_the_scan_covered(log):
+    """A claim that these are the only rows is judged on the call's own counts."""
+    from tools._gates.citation_support import cited_output
+    cid = _counted_grep(log, 1, 4)
+    block = cited_output("jane.doe logged on from 203.0.113.2, the only jane.doe row", "", [cid])
+    assert "(pattern jane\\.doe: 1 of 4 rows scanned matched): 1 row, all shown" in block
+    assert "row cap" not in block
+
+
+def test_a_capped_scan_says_rows_past_the_cap_were_not_read(log):
+    from tools._gates.citation_support import cited_output
+    cid = _counted_grep(log, 1, 4, capped=True)
+    block = cited_output("jane.doe logged on from 203.0.113.2", "", [cid])
+    assert "1 of 4 rows scanned matched; the scan stopped at its row cap, rows past it unread)" in block
+
+
+def test_a_call_with_no_counts_keeps_its_head(log):
+    from tools._gates.citation_support import cited_output
+    cid = _grep(log, [ROW])
+    assert "rows scanned" not in cited_output(FINDING, "", [cid])
+
+
+# ── a count over groups that lists none ──────────────────────────────────
+
+def _pivot(log, out, args, ref="evidence/ws01/conn.csv"):
+    cid = log.record_tool_call("<py>:table_table_pivot", True, False, 0, 0, stdout_excerpt=json.dumps(out),
+                               evidence_ref=ref)
+    log.annotate_tool_call(cid, args=json.dumps(args), mcp_tool="table_table_pivot")
+    return cid
+
+
+_ZERO = {"success": True, "path": "evidence/ws01/conn.csv", "group_by": ["src"], "distinct_groups": 0,
+         "rows_scanned": 120, "scanned_rows": 120, "scan_capped": False, "groups": [],
+         "schema_columns": ["time", "src", "dst", "action"]}
+_ASK = {"path": "evidence/ws01/conn.csv", "group_by": ["src"], "where": ["dst=203.0.113.9"]}
+
+
+def test_a_count_that_lists_no_group_prints_no_row_and_states_its_zero(log):
+    """Its header (counts, schema) is no row: the evaluator is never shown a
+    row holding the filter's value that the table does not have."""
+    from core.indicators import printed_rows
+    from tools._gates.citation_support import cited_output
+    cid = _pivot(log, _ZERO, _ASK)
+    assert printed_rows(log.index().by_call_id[cid]) == []
+    block = cited_output("CORP-WS01 conn.csv holds no connection to 203.0.113.9", "", [cid])
+    assert "(where dst=203.0.113.9: 0 of 120 rows scanned matched): printed no row" in block
+    assert "#1" not in block and "(the filter)" not in block
+
+
+def test_a_count_over_several_tables_names_them_beside_its_zero(log):
+    out = {"success": True, "group_by": ["src"], "order": "common", "across": "host", "distinct_groups": 0,
+           "groups": [], "offset": 0, "sources": [
+               {"source": "evidence/fw01/conn.csv", "unit": "CORP-FW01", "rows": 0, "counted": "grep"},
+               {"source": "evidence/fw02/conn.csv", "unit": "CORP-FW02", "rows": 0, "counted": "grep"}]}
+    from tools._gates.citation_support import cited_output
+    cid = _pivot(log, out, {**_ASK, "path": ["evidence/fw01/conn.csv", "evidence/fw02/conn.csv"]}, ref="")
+    block = cited_output("No host connected to 203.0.113.9", "", [cid])
+    assert ("(where dst=203.0.113.9: 0 rows matched in the 2 tables counted, evidence/fw01/conn.csv, "
+            "evidence/fw02/conn.csv): printed no row") in block
+
+
+def test_a_zero_over_a_column_with_no_value_carries_the_results_own_void_fact(log):
+    from tools._gates.citation_support import cited_output
+    void = {"void_columns": ["dst"], "void_note": "0 of 120 rows hold a value in dst: this result is no evidence "
+                                                  "about it, for or against. Why: the parser left it empty."}
+    cid = _pivot(log, {**_ZERO, **void}, _ASK)
+    block = cited_output("CORP-WS01 conn.csv holds no connection to 203.0.113.9", "", [cid])
+    assert ("0 of 120 rows scanned matched; 0 of 120 rows hold a value in dst: this result is no evidence about "
+            "it, for or against): printed no row") in block
+
+
+def test_a_count_with_groups_and_another_tools_empty_groups_field_keep_their_rows(log):
+    from core.indicators import printed_rows
+    cid = _pivot(log, {**_ZERO, "distinct_groups": 1, "groups": [{"src": "10.0.0.5", "count": 3}]}, _ASK)
+    assert printed_rows(log.index().by_call_id[cid]) == ['{"src": "10.0.0.5", "count": 3}']
+    cid = log.record_tool_call("<py>:misc_account_info", True, False, 0, 0,
+                               stdout_excerpt=json.dumps({"success": True, "account": "jane.doe", "groups": []}))
+    assert len(printed_rows(log.index().by_call_id[cid])) == 1
+
+
+_TWO = {**_ASK, "path": ["evidence/fw01/conn.csv", "evidence/fw02/conn.csv"]}
+
+
+def _stack(groups, sources, **more):
+    return {"success": True, "group_by": ["src"], "order": "common", "across": "host",
+            "distinct_groups": len(groups), "groups": groups, "offset": 0, "sources": sources, **more}
+
+
+def test_a_stacks_rows_are_its_groups_and_its_head_names_the_tables(log):
+    """The tables a stack counted are no rows holding the filter's value."""
+    from core.indicators import printed_rows
+    from tools._gates.citation_support import cited_output
+    out = _stack([{"src": "10.0.0.5", "units": 1, "unit_names": ["CORP-FW02"], "rows": 3}], [
+        {"source": "evidence/fw01/conn.csv", "unit": "CORP-FW01", "rows": 0, "counted": "grep"},
+        {"source": "evidence/fw02/conn.csv", "unit": "CORP-FW02", "rows": 3, "counted": "grep"}])
+    cid = _pivot(log, out, _TWO, ref="")
+    rows = printed_rows(log.index().by_call_id[cid])
+    assert len(rows) == 1 and "10.0.0.5" in rows[0] and "fw01" not in rows[0]
+    block = cited_output("CORP-FW01 host 10.0.0.5 connected to 203.0.113.9", "", [cid])
+    assert ("(where dst=203.0.113.9: 1 group matched in the 2 tables counted, evidence/fw01/conn.csv, "
+            "evidence/fw02/conn.csv): 1 row, all shown") in block
+    assert "CORP-FW01 | rows=0" not in block and "#2" not in block
+
+
+def test_a_page_past_the_last_group_states_the_groups_and_the_offset(log):
+    from tools._gates.citation_support import cited_output
+    cid = _pivot(log, {**_stack([], [{"source": "evidence/fw02/conn.csv", "unit": "CORP-FW02", "rows": 9}]),
+                       "distinct_groups": 4, "offset": 50}, _TWO, ref="")
+    block = cited_output("No host connected to 203.0.113.9", "", [cid])
+    assert ("(where dst=203.0.113.9: 4 groups matched in the 1 table counted, evidence/fw02/conn.csv; this page, "
+            "offset 50, lists none): printed no row") in block
+
+
+def test_a_stacks_zero_names_the_tables_it_could_not_count(log):
+    from tools._gates.citation_support import cited_output
+    cid = _pivot(log, _stack([], [{"source": "evidence/fw02/conn.csv", "unit": "CORP-FW02", "rows": 0}],
+                             errors=["evidence/fw01/conn.csv: OSError: unreadable"]), _TWO, ref="")
+    block = cited_output("No host connected to 203.0.113.9", "", [cid])
+    assert ("(where dst=203.0.113.9: 0 rows matched in the 1 table counted, evidence/fw02/conn.csv; 1 table not "
+            "counted: evidence/fw01/conn.csv: OSError: unreadable): printed no row") in block
+
+
+def test_a_filter_zero_over_ragged_rows_says_they_are_bound_by_position(log):
+    from tools._gates.citation_support import cited_output
+    cid = _pivot(log, {**_ZERO, "ragged_rows": 50, "ragged_share": 0.417}, _ASK)
+    block = cited_output("CORP-WS01 conn.csv holds no connection to 203.0.113.9", "", [cid])
+    assert ("(where dst=203.0.113.9: 0 of 120 rows scanned matched; 50 of 120 rows ragged, bound to columns by "
+            "position): printed no row") in block

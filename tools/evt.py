@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import os
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import DEFAULT_TIMEOUT, output_safe, run
 from core.input_kind import refuse_non_evt
 from core.paths import assert_output_safe, missing_program_result, tool_program
 
-mcp = FastMCP("evt")
+mcp = ToolServer("evt")
 
 _INSTALL = ("apt install libevt-utils (libevt-tools with the GIFT PPA), "
             "or re-run ./install.sh")

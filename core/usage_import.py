@@ -214,7 +214,8 @@ def run_rows(transcript: Path, known: list[tuple[str, str, str]],
     return rows
 
 
-def _transcripts(root: Path, busy: Callable[[str], bool]) -> Iterator[tuple[Path, Path]]:
+def _transcripts(root: Path, busy: Callable[[str], bool]) -> Iterator[tuple[Path, Path, bool]]:
+    """Every case folder's transcripts, each with whether its run is over."""
     try:
         cases = sorted(p for p in root.iterdir()
                        if p.is_dir() and not p.name.startswith("."))
@@ -224,36 +225,49 @@ def _transcripts(root: Path, busy: Callable[[str], bool]) -> Iterator[tuple[Path
         current = sorted(case_dir.glob("analysis/agent_transcript_*.jsonl"))
         # The newest transcript of a case whose agent is working may be a
         # run still being written; it is added once the run is over.
-        if current and busy(str(case_dir)):
-            current = current[:-1]
+        live = current[-1] if current and busy(str(case_dir)) else None
         for transcript in current:
-            yield case_dir, transcript
+            yield case_dir, transcript, transcript != live
         for transcript in sorted(case_dir.glob(
                 ".atlas/run_history/trace-*/agent_transcript_*.jsonl")):
-            yield case_dir, transcript
+            yield case_dir, transcript, True
 
 
 def import_history(cases_root: str,
                    busy: Callable[[str], bool] = lambda _case: False) -> dict:
-    """Add every finished run under ``cases_root`` the ledger does not know.
-    Returns how many runs and calls were added; a ledger that cannot be read
-    or written stops the pass and is reported, never raised."""
+    """Add every finished run under ``cases_root`` the ledger does not know,
+    and name the folder on rows recorded before rows named one. A run
+    belongs to the one folder that holds its transcript; a run whose
+    transcript two or more folders hold (a copy made with its transcripts)
+    names no folder and counts for none of them. Returns how many runs and
+    calls were added; a ledger that cannot be read or written stops the pass
+    and is reported, never raised."""
     # Every pass walks the whole cases root (a glob per case and a
     # set lookup per transcript; only unknown runs are parsed). Skip cases
     # by folder mtime once a root holds more than a few hundred cases.
-    from core.paths import detect_case_id
+    # Rows from before the folder column keep case_dir '' (the dashboard's
+    # folder figures leave them out) until a pass names their folder; a row
+    # with no transcript (a review, an autofill, a manual learn) is never
+    # named and counts only in the Case ID total of the usage page.
     added = {"runs": 0, "calls": 0}
     try:
         seen = usage_ledger.run_keys()
     except sqlite3.Error as exc:
         return {**added, "error": f"the usage ledger could not be read: {exc}"}
     known: Optional[list[tuple[str, str, str]]] = None
-    case_ids: dict[Path, str] = {}
+    fields: dict[Path, dict] = {}
     triggers: dict[Path, list] = {}
-    for case_dir, transcript in _transcripts(Path(cases_root), busy):
-        if case_dir not in case_ids:
-            case_ids[case_dir] = detect_case_id(case_dir) or case_dir.name
-        key = (case_ids[case_dir], transcript.stem.rsplit("_", 1)[-1])
+    holders: dict[tuple[str, str], set[str]] = {}
+    over: list[tuple[Path, Path, tuple[str, str]]] = []
+    for case_dir, transcript, done in _transcripts(Path(cases_root), busy):
+        if case_dir not in fields:
+            fields[case_dir] = usage_ledger.case_fields(case_dir)
+        key = (fields[case_dir]["case_id"], transcript.stem.rsplit("_", 1)[-1])
+        holders.setdefault(key, set()).add(fields[case_dir]["case_dir"])
+        if done:
+            over.append((case_dir, transcript, key))
+    owner = {key: next(iter(dirs)) for key, dirs in holders.items() if len(dirs) == 1}
+    for case_dir, transcript, key in over:
         if key in seen or not _has_role_map(transcript):
             continue
         if known is None:
@@ -262,9 +276,13 @@ def import_history(cases_root: str,
             triggers[case_dir] = _triggers(case_dir)
         rows = run_rows(transcript, known, triggers[case_dir])
         try:
-            if usage_ledger.import_run(key[0], key[1], rows):
+            if usage_ledger.import_run(key[0], key[1], rows, owner.get(key, "")):
                 added["runs"] += 1
                 added["calls"] += len(rows)
         except sqlite3.Error as exc:
             return {**added, "error": f"the usage ledger could not be written: {exc}"}
+    try:
+        usage_ledger.attribute(owner)
+    except sqlite3.Error as exc:
+        return {**added, "error": f"the usage ledger could not be written: {exc}"}
     return added

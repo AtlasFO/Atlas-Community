@@ -39,10 +39,13 @@ say something false about its own evidence.
 """
 from __future__ import annotations
 
+import csv
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from functools import lru_cache
+from types import MappingProxyType
+from typing import Any, Iterable, Mapping, Optional
 
 # ── artifact naming ──────────────────────────────────────────────────────
 #
@@ -103,24 +106,38 @@ _FILE_TOKEN_RE = re.compile(
     r"json|jsonl|bin|raw|vmdk|e01|pcap|sqlite|db))\b")
 
 
+# What a line search prints before a hit: "<file>:<line>:" or "<line>:".
+GREP_PREFIX_RE = re.compile(r"^(?:[^:\n]{1,300}:)?\d+:")
+
+
 def evtxecmd_fields(text: str) -> dict[str, str]:
     """Columns of an EvtxECmd CSV row, by the exporter's fixed order:
     RecordNumber, EventRecordId, TimeCreated, EventId, Level, Provider,
     Channel, ProcessId, ThreadId, Computer, ChunkNumber, UserId,
     MapDescription, UserName, RemoteHost, PayloadData1… Empty when the
-    row is not one."""
+    row is not one. The row is read as CSV (a quoted cell may hold a
+    comma), also behind a search's "<file>:<line>:" prefix; its account is
+    the row's account cell (core.table_rows.account_cell).
+
+    Known limit: a record whose quoted cell holds a line break reaches
+    this as its first line only. The cells after the break are then
+    missing, never shifted into other columns."""
     first = next((ln for ln in str(text or "").splitlines() if ln.strip()), "")
     first = first.lstrip("\ufeff").strip()
     if not _EVTXECMD_ROW_RE.match(first):
+        first = GREP_PREFIX_RE.sub("", first, count=1)
+        if not _EVTXECMD_ROW_RE.match(first):
+            return {}
+    try:
+        cols = next(csv.reader([first]), [])
+    except csv.Error:
         return {}
-    cols = first.split(",")
     def col(i: int) -> str:
-        return cols[i].strip().strip('"') if len(cols) > i else ""
+        return cols[i].strip() if len(cols) > i else ""
     # …Computer(9), ChunkNumber(10), UserId(11), MapDescription(12),
-    # UserName(13), RemoteHost(14).
-    user = re.sub(r"\s*\(S-1-5[^)]*\)\s*$", "", col(13))   # "name (SID)" → name
-    if user in ("-", "-\\-", "\\-", "-\\", "N/A"):
-        user = ""                                             # anonymous
+    # UserName(13), RemoteHost(14), PayloadData1-6 (15-20).
+    from core.table_rows import account_cell
+    user = account_cell({"UserName": col(13), **{f"PayloadData{n}": col(14 + n) for n in range(1, 7)}})
     out = {
         "timestamp": col(2), "event_id": col(3), "channel": col(6),
         "computer": col(9), "description": col(12), "user": user,
@@ -222,16 +239,26 @@ def host_name_forms(label: str) -> list[str]:
     """The names a machine labelled ``label`` may call itself in a log.
 
     ``PROD-SQL-02`` appears as ``prod-sql-02``, ``sql-02``, ``prodsql02`` or
-    ``sql02``; ``CORP-FILE01`` as ``file01``. Every dash-separated suffix,
-    with and without its dashes, as long as it is still four characters —
-    anything shorter matches half the words in a log.
+    ``sql02``; ``CORP-FILE01`` as ``file01``. The whole label (before a
+    first dot), with and without its dashes, and every dash-separated
+    suffix of the lexical shape of a machine's short name: it carries a
+    digit and a letter (srv01, sql-02, ab1cd2e). A suffix of letters alone
+    is a word of the text (laptop of jane-laptop, server of ACME-SERVER),
+    one of digits alone a number (4471 of WKSTN-4471); neither binds, the
+    rule own_assets._short_names applies for its appositions. Anything
+    under four characters is dropped: it matches half the words in a log.
+    Ceiling: a letters-only machine name behind a prefix (CORP-MAIL for a
+    machine calling itself MAIL) is found only by its whole label; the
+    remedy is a label typed the way the machine names itself.
     """
     lab = str(label or "").lower().split(".", 1)[0]
     parts = [p for p in lab.split("-") if p]
     forms: list[str] = []
     for i in range(len(parts)):
         for form in ("-".join(parts[i:]), "".join(parts[i:])):
-            if len(form) >= 4 and form not in forms:
+            if len(form) < 4 or form in forms:
+                continue
+            if i == 0 or (any(c.isdigit() for c in form) and any(c.isalpha() for c in form)):
                 forms.append(form)
     return forms
 
@@ -250,6 +277,64 @@ def host_mentioned(label: str, text: str) -> bool:
     # node7_System.evtx, and the host is the part before the underscore.
     return any(re.search(rf"(?<![a-z0-9-]){re.escape(form)}(?![a-z0-9-])", low)
                for form in host_name_forms(label))
+
+
+@lru_cache(maxsize=64)
+def host_form_owners(hosts: tuple[str, ...]) -> Mapping[str, str]:
+    """Which host of ``hosts`` each written name names: lower-case name ->
+    label. A host owns its whole label (dots kept: an address, a short
+    label such as WS1 that has no name form) and each of its name forms
+    (host_name_forms) no other host of the set has. A form two hosts share
+    (dc01 of HQ-DC01 and BR-DC01) names neither; a form that is another
+    host's whole label is that host's (dc01 beside CORP-DC01 names DC01).
+    The one owner map of the case's host names: names_host and
+    own_assets._short_names read it."""
+    whole: dict[str, str] = {}
+    for h in hosts:
+        if str(h or "").strip():
+            whole.setdefault(str(h).strip().lower(), str(h).strip())
+    shared: dict[str, set[str]] = {}
+    for h in whole.values():
+        for form in host_name_forms(h):
+            if form not in whole:
+                shared.setdefault(form, set()).add(h)
+    return MappingProxyType({**whole, **{f: next(iter(hs)) for f, hs in shared.items() if len(hs) == 1}})
+
+
+@lru_cache(maxsize=64)
+def _host_name_res(hosts: tuple[str, ...]) -> Mapping[str, re.Pattern[str]]:
+    """Per host (lower-case label) one pattern over the names it owns,
+    with host_mentioned's delimiters: a name inside a longer dashed or
+    alphanumeric name (WS1 in CORP-WS1, WS10 or WS1-OLD) is another name."""
+    names: dict[str, list[str]] = {}
+    for form, host in host_form_owners(hosts).items():
+        names.setdefault(host.lower(), []).append(form)
+    return MappingProxyType({h: re.compile(
+        "(?<![a-z0-9-])(?:" + "|".join(re.escape(f) for f in sorted(fs, key=len, reverse=True)) + ")(?![a-z0-9-])")
+        for h, fs in names.items()})
+
+
+def names_host(label: str, text: str, hosts: Iterable[str] = ()) -> bool:
+    """Does ``text`` name the host ``label`` and no other host of the case
+    (``hosts``) by that name? The names are the ones ``label`` owns among
+    the case's hosts (host_form_owners), so a short name two hosts share
+    names neither. host_mentioned asks the same of one label alone."""
+    lab, low = str(label or "").strip(), str(text or "").lower()
+    if not lab or not low:
+        return False
+    pool = tuple(dict.fromkeys([*(str(h).strip() for h in hosts if str(h or "").strip()), lab]))
+    owner = host_form_owners(pool).get(lab.lower(), lab)
+    rx = _host_name_res(pool).get(owner.lower())
+    return bool(rx and rx.search(low))
+
+
+def hosts_named(text: str, hosts: Iterable[str]) -> list[str]:
+    """The hosts of ``hosts`` that ``text`` names (names_host), in order."""
+    pool, low = tuple(dict.fromkeys(str(h).strip() for h in hosts if str(h or "").strip())), str(text or "").lower()
+    if not pool or not low:
+        return []
+    owners, res = host_form_owners(pool), _host_name_res(pool)
+    return [h for h in pool if (rx := res.get(owners[h.lower()].lower())) is not None and rx.search(low)]
 
 
 def looks_like_host(value: Any, known_hosts: Iterable[str] = ()) -> bool:
@@ -299,6 +384,12 @@ def quote_excerpt(text: str, *, limit: int = MAX_QUOTE_CHARS) -> str:
     return body[:limit].rstrip() + " …"
 
 
+# The provenance of a line of the analyst's evidence text that no cited call
+# holds field by field (core.evidence_resolver._prose_call): it is quoted as
+# the analyst's words and labelled with no host, file, record, time or call.
+ANALYST_NOTE = "analyst_note"
+
+
 @dataclass
 class Citation:
     """Where a statement's support actually lives."""
@@ -313,12 +404,21 @@ class Citation:
     provenance: str = "direct"
     extra: dict[str, Any] = field(default_factory=dict)
 
-    def render(self, *, with_excerpt: bool = True) -> str:
+    def render(self, *, with_excerpt: bool = True, language: str = "en") -> str:
         """One line an analyst can act on.
 
         ``HOST01 · Windows Event Log Security.evtx · Event 4624
         (successful logon) · 2031-02-04 12:00:00 UTC``
+
+        A provenance other than direct is named in the report's language
+        (core.report_i18n; a label the glossary does not hold prints as it
+        is). An analyst's note is that label and the quote: no field stands
+        beside words no cited call holds.
         """
+        from core.report_i18n import t
+        if self.provenance == ANALYST_NOTE:
+            head = t(ANALYST_NOTE, language)
+            return head + (f' — "{self.excerpt}"' if with_excerpt and self.excerpt else "")
         parts: list[str] = []
         if self.host:
             parts.append(self.host)
@@ -332,7 +432,7 @@ class Citation:
             parts.append(self.timestamp)
         head = " · ".join(parts) if parts else "source not identified"
         if self.provenance and self.provenance != "direct":
-            head += f" ({self.provenance})"
+            head += f" ({t(self.provenance, language)})"
         if with_excerpt and self.excerpt:
             head += f' — "{self.excerpt}"'
         return head
@@ -389,6 +489,19 @@ def _record_from_ref(record_ref: str, kind: str) -> str:
     return ""
 
 
+def prose_fields(text: str, known_hosts: Iterable[str] = (), case_dir: Any = None) -> dict[str, str]:
+    """The fields a citation takes from a text's own words, each "" when the
+    words name none: ``artifact`` (the file token, _artifact_from_text),
+    ``timestamp`` (normalize_timestamp), ``record`` (describe_record) and
+    ``host`` (the one case host the text names, record_host). The one place
+    they are read: citation_from_event labels with them, and the check that
+    decides whether a line of the analyst's text may carry a call's label
+    looks for exactly these in that call (core.evidence_resolver._prose_call)."""
+    body = str(text or "")
+    return {"artifact": _artifact_from_text(body), "timestamp": normalize_timestamp(body),
+            "record": describe_record(body), "host": record_host({"text": body}, known_hosts, case_dir)}
+
+
 def record_host(event: dict[str, Any], known_hosts: Iterable[str] = (), case_dir: Any = None) -> str:
     """The case host a resolved evidence event belongs to, by the record,
     never by the claim: the host its source path names (the case's label as
@@ -432,32 +545,47 @@ def citation_from_event(
     """
     ev = event if isinstance(event, dict) else {}
     text = str(ev.get("text") or "")
+    if str(ev.get("provenance") or "") == ANALYST_NOTE:
+        # The analyst's words, held by no cited call: quoted, with no field
+        # read out of them and no host of the claim standing in.
+        return Citation(excerpt=summarize_opaque(text) if is_binary_noise(text) else quote_excerpt(text),
+                        provenance=ANALYST_NOTE)
     source = str(ev.get("record_ref") or ev.get("source") or "")
     source_path = source.split(":")[0] if source else ""
+    # What the text's own words name (prose_fields), for the fields the
+    # event's source does not carry.
+    words = prose_fields(text, known_hosts, case_dir)
+    # A record read as data from a call's saved result states its own
+    # place, time, host and text (core.evidence_resolver._row_event): none
+    # of them is read out of its words (their first date, a host they
+    # mention), and its text, already cut to the fields that matter, is
+    # quoted whole.
+    typed = bool(ev.get("record"))
 
-    host = record_host(ev, known_hosts, case_dir) or str(claim_host or "").strip()
+    host = record_host({**ev, "text": ""} if typed else ev, known_hosts, case_dir) or str(claim_host or "").strip()
 
-    if not source_path or source_path in ("supporting_evidence",) or \
-            source_path.startswith(("trace call_id", "evidence_index")):
-        source_path = _artifact_from_text(text)
+    # A line of the analyst's evidence text a cited call verified: its kind
+    # comes from the verified file token alone, never from other words.
+    prose = source_path == "supporting_evidence"
+    if not source_path or prose or source_path.startswith(("trace call_id", "evidence_index")):
+        source_path = words["artifact"]
     artifact = artifact_display_name(source_path) if source_path else ""
     # The event's own description of where it came from ("Windows Security
     # Event Log") is often more informative than the working file Atlas
     # wrote, so it participates in identifying the kind.
-    kind = (artifact_kind(source_path or artifact)
-            or artifact_kind(str(ev.get("source_artifact") or ""))
-            or artifact_kind(text))
+    kind = artifact_kind(source_path or artifact) or ("" if prose else (
+        artifact_kind(str(ev.get("source_artifact") or "")) or artifact_kind(text)))
 
-    timestamp = normalize_timestamp(ev.get("timestamp"))
-    if not timestamp:
-        timestamp = normalize_timestamp(text)
+    timestamp = normalize_timestamp(ev.get("timestamp")) or ("" if typed else words["timestamp"])
+    if typed and timestamp and ev.get("time_label"):
+        timestamp = f"{ev['time_label']} {timestamp}"
 
     # A RecordRef is written "<artifact>:<line>:<record id>" — for an event
     # log that trailing id is the Event ID, which is far more useful to a
     # reader than the row offset it sits at.
-    record = _record_from_ref(source, kind)
+    record = str(ev.get("record") or "") if typed else _record_from_ref(source, kind)
     if not record:
-        record = describe_record(text, source=source)
+        record = words["record"] or describe_record("", source=source)
     if not record:
         line = ev.get("line")
         if isinstance(line, int) and line > 0 and artifact:
@@ -466,7 +594,7 @@ def citation_from_event(
     if is_binary_noise(text):
         excerpt = summarize_opaque(text)
     else:
-        excerpt = quote_excerpt(text)
+        excerpt = " ".join(text.split()) if typed else quote_excerpt(text)
 
     return Citation(
         host=host,
@@ -486,6 +614,7 @@ def render_citations(
     known_hosts: Iterable[str] = (),
     limit: int = 8,
     case_dir: Any = None,
+    language: str = "en",
 ) -> str:
     """A Supporting Evidence block a human can read.
 
@@ -498,7 +627,7 @@ def render_citations(
     for ev in events:
         total += 1
         cite = citation_from_event(ev, known_hosts=known_hosts, case_dir=case_dir)
-        rendered = cite.render()
+        rendered = cite.render(language=language)
         key = rendered.lower()
         if key in seen:
             continue
@@ -595,22 +724,26 @@ def citation_class(entry: dict) -> str:
     return "evidence"
 
 
+# The evidence table's own labels for evidence that is no machine (a
+# firewall export, a mixed folder): never a case host, never a finding's host.
+NON_HOST_LABELS = frozenset({"firewall", "other"})
+
+
 def known_case_hosts(case_dir: str | os.PathLike | None) -> list[str]:
     """Host names this case knows about, for validating host fields."""
     if not case_dir:
         return []
     hosts: list[str] = []
     try:
-        import json
-        from pathlib import Path
-        p = Path(case_dir) / ".atlas" / "evidence_links.json"
-        if p.is_file():
-            data = json.loads(p.read_text(encoding="utf-8"))
-            for item in (data.get("links") or data.get("entries") or []):
-                if isinstance(item, dict):
-                    label = str(item.get("label") or item.get("host") or "")
-                    if label and label.lower() not in ("firewall", "other"):
-                        hosts.append(label)
+        from core.evidence_links import load_evidence_links
+        data = load_evidence_links(case_dir)
+        # The operator's rows, and the evidence layout's when the brief names
+        # no host (core.evidence_links.derive_hosts).
+        for item in (data.get("links") or data.get("entries") or []) + list(data.get("derived") or []):
+            if isinstance(item, dict):
+                label = str(item.get("label") or item.get("host") or "")
+                if label and label.lower() not in NON_HOST_LABELS and label not in hosts:
+                    hosts.append(label)
     except Exception:  # noqa: BLE001
         pass
     return hosts

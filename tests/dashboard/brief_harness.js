@@ -4,7 +4,9 @@
 // editor, keeps the user's text beside it and makes the next save send the
 // server's version; "Use mine instead" puts the user's text back. A later
 // poll that sees a new version reloads a clean editor and leaves an editor
-// with unsaved edits as it is, with a notice. Run by test_brief_js.py.
+// with unsaved edits as it is, with a notice. Autofill's Environment
+// candidates reach the preview only when ticked, and a code block that never
+// closes is named above whatever Autofill offers. Run by test_brief_js.py.
 'use strict';
 const fs = require('fs');
 const assert = require('assert');
@@ -13,7 +15,7 @@ const html = fs.readFileSync(process.argv[2], 'utf8');
 const src = html.slice(html.lastIndexOf('<script>') + '<script>'.length,
                        html.lastIndexOf('</script>'));
 
-function load() {
+function load(esc) {
   const els = {};
   class El {
     constructor(id) { this._id = id; this.value = ''; this.textContent = ''; this.className = '';
@@ -43,7 +45,7 @@ function load() {
   Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
   const S = { gets: [], posts: [], postAnswers: [], polls: [] };
   globalThis.AtlasShell = {
-    esc: (s) => String(s ?? ''),
+    esc: esc || ((s) => String(s ?? '')),
     roleAtLeast: () => true,
     activeCase: () => 'CASE-A',
     api: async () => S.gets.shift(),
@@ -108,5 +110,68 @@ async function pollFlow() {
   assert.match(els['md-msg'].textContent, /changed on the server/);
 }
 
-conflictFlow().then(pollFlow).then(() => { console.log('brief harness: ok'); process.exit(0); },
+// Autofill's Environment candidates start unchecked and only the ticked
+// ones reach the preview; the evidence-row loop never reads them.
+async function envFlow() {
+  const { els, S, round } = load();
+  S.gets.push({ exists: true, content: C1, version: 'v1' });
+  await round();
+  S.postAnswers.push({ version: 'v1', rows: [], unsure: [], prior_knowledge: {},
+    environment: [{ kind: 'range', value: '10.0.0.0/24', basis: 'CORP-WS01 adapter 10.0.0.7, static (system baseline)' },
+                  { kind: 'range', value: '10.20.0.0/16', basis: 'CORP-WS01 adapter 10.20.0.140 (system baseline)' },
+                  { kind: 'domain', value: 'corp.example.com', basis: 'CORP-WS01, DNS suffix (system baseline)' }],
+    environment_unread: [{ row: 'range | 10.0.0.0/2', reason: 'broader than /8' }], environment_note: '' });
+  els['md-autofill-btn'].fire('click');
+  await flush();
+  const panel = els['autofill-panel'];
+  assert.match(panel.innerHTML, /Environment row not read: range \| 10\.0\.0\.0\/2 \(broader than \/8\)/);
+  assert.ok(!/af-env-include" checked/.test(panel.innerHTML), 'no candidate starts checked');
+  const ticked = new Set([0, 2]);
+  const envRows = [...panel.innerHTML.matchAll(/data-env="(\d+)"/g)].map((m) => ({
+    dataset: { env: m[1] }, querySelector: () => ({ checked: ticked.has(Number(m[1])) }) }));
+  assert.strictEqual(envRows.length, 3);
+  panel.querySelectorAll = (sel) => (sel === 'tr[data-env]' ? envRows : []);
+  S.postAnswers.push({ content: C1 + '| range | 10.0.0.0/24 | x |\n', version: 'v1' });
+  els['af-apply-btn'].fire('click');
+  await flush();
+  const sent = S.posts.at(-1);
+  assert.strictEqual(sent.route, 'case/case_md/autofill_preview');
+  assert.deepStrictEqual(sent.body.rows, [], 'no candidate is read as an evidence row');
+  assert.deepStrictEqual(sent.body.environment, [
+    { kind: 'range', value: '10.0.0.0/24', notes: 'CORP-WS01 adapter 10.0.0.7, static (system baseline)' },
+    { kind: 'domain', value: 'corp.example.com', notes: 'CORP-WS01, DNS suffix (system baseline)' }]);
+}
+
+// A code block that never closes hides rows and requests from every parser:
+// the review names it first, escaped, both when there is nothing to add and
+// above the list; a brief whose blocks close gets no such line.
+async function fenceFlow() {
+  const escHtml = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+  const { els, S, round } = load(escHtml);
+  S.gets.push({ exists: true, content: C1, version: 'v1' });
+  await round();
+  const open = async (extra) => {
+    S.postAnswers.push({ version: 'v1', rows: [], unsure: [], prior_knowledge: {}, environment: [], ...extra });
+    els['md-autofill-btn'].fire('click');
+    await flush();
+    return els['autofill-panel'].innerHTML;
+  };
+  const fence = { line: 5, hidden: ['## Investigation Requests'], hidden_requests: 2 };
+  const note = new RegExp('^<p class="autofill-review-banner">CASE\\.md line 5 opens a code block \\(```\\) that is '
+    + 'never closed.*; 2 investigation request\\(s\\) are hidden by it\\.');
+  const row = { path: 'evidence/ws01.E01', label: 'CORP-WS01', kind: 'disk', notes: '' };
+  let panel = await open({ unclosed_fence: fence });
+  assert.match(panel, note, 'named when there is nothing to add');
+  assert.match(panel, /nothing to add/);
+  panel = await open({ unclosed_fence: fence, rows: [row] });
+  assert.match(panel, note, 'named above the review list');
+  assert.match(panel, /<table>[\s\S]*evidence\/ws01\.E01/);
+  panel = await open({ unclosed_fence: { line: '<img src=x>', hidden_requests: 0 }, rows: [row] });
+  assert.ok(!panel.includes('<img') && panel.includes('&#60;img'), 'the note is escaped');
+  for (const extra of [{}, { rows: [row] }, { unclosed_fence: null, rows: [row] }]) {
+    assert.ok(!(await open(extra)).includes('code block'), 'a brief whose blocks close gets no such line');
+  }
+}
+
+conflictFlow().then(pollFlow).then(envFlow).then(fenceFlow).then(() => { console.log('brief harness: ok'); process.exit(0); },
   (e) => { console.error((e && e.stack) || e); process.exit(1); });

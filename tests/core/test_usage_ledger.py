@@ -273,3 +273,60 @@ class TestCacheWritesAndLongPrompts:
         agg = ledger.aggregate(rows, "month", prices)
         assert agg["total"]["calls"] == 3 and agg["unpriced_models"] == ["hub|m2"]
         assert ledger.daily_rows("2000-01-01")[0]["long"] == 0                              # no tier asked
+
+
+class TestCaseFolder:
+    """A row names the real path of the case folder it was recorded in:
+    copies of one brief share its Case ID and may share a run id."""
+
+    @staticmethod
+    def _dirs():
+        import sqlite3
+        conn = sqlite3.connect(str(ledger.db_path()))
+        try:
+            return sorted(r[0] for r in conn.execute("SELECT case_dir FROM llm_usage"))
+        finally:
+            conn.close()
+
+    def test_a_ledger_from_before_the_column_reads_empty_on_a_reader_open(self):
+        import sqlite3
+        path = ledger.db_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        old = sqlite3.connect(str(path))
+        old.executescript(ledger._SCHEMA)          # the schema never held case_dir
+        old.execute("INSERT INTO llm_usage (ts, case_id, run_id, command, started_by, role, provider, model, "
+                    "input_tokens, output_tokens, cached_tokens, reasoning_tokens, usage_reported, status) "
+                    "VALUES ('2031-03-01T10:00:00.000+00:00', 'C1', 'R0', 'run', '', 'agent', 'hub', 'm1', "
+                    "500, 5, 0, 0, 1, 'ok')")
+        old.commit()
+        old.close()
+        assert ledger.totals("C1", case_dir="")["input_tokens"] == 500       # a reader migrates
+        assert self._dirs() == [""]
+        assert "case_dir" not in ledger.daily_rows("2000-01-01")[0]       # the usage page groups by Case ID
+
+    def test_record_stores_the_folder_and_configure_exports_it(self, tmp_path):
+        import json
+        import os
+        case = tmp_path / "copy-a"
+        case.mkdir()
+        (case / "CASE.md").write_text("**Case ID**: CASE-A\n")
+        ledger.configure(**ledger.case_fields(tmp_path / "." / "copy-a"), run_id="R1", command="run")
+        exported = json.loads(os.environ["ATLAS_USAGE_CONTEXT"])
+        assert exported["case_id"] == "CASE-A" and exported["case_dir"] == os.path.realpath(case)
+        _row()
+        assert self._dirs() == [os.path.realpath(case)]
+        assert ledger.totals("CASE-A", "R1", os.path.realpath(case))["calls"] == 1
+        assert ledger.totals("CASE-A", "R1", str(tmp_path / "copy-b"))["calls"] == 0
+
+    def test_an_older_parent_context_reads_an_empty_folder(self, monkeypatch):
+        import json
+        monkeypatch.setenv("ATLAS_USAGE_CONTEXT", json.dumps({"case_id": "C1", "run_id": "R1"}))
+        assert ledger.current()["case_dir"] == ""
+
+    def test_import_run_stores_the_folder_and_attribute_names_only_unnamed_rows(self):
+        ledger.import_run("C1", "R1", [{"ts": "2031-03-01T10:00:00.000+00:00", "input_tokens": 9}], "/cases/copy-a")
+        ledger.import_run("C1", "R2", [{"ts": "2031-03-01T10:00:00.000+00:00", "input_tokens": 9}])
+        assert self._dirs() == ["", "/cases/copy-a"]
+        assert ledger.attribute({("C1", "R1"): "/cases/copy-b"}) == 0         # a named row keeps its folder
+        assert ledger.attribute({("C1", "R2"): "/cases/copy-b"}) == 1
+        assert self._dirs() == ["/cases/copy-a", "/cases/copy-b"]

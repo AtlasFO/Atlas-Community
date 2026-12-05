@@ -114,9 +114,69 @@ class TestSynthesizePhaseWindow:
             assert ie.refuse_latch_tripped(required_phase="Analyze")
 
 
+    # The phase is the log's after the call's transition; the record keeps
+    # the assessment's own (before) beside it.
+    def _synth(self, inst):
+        from tools import reasoning as rs
+        with patch("core.execution_log.log", inst), \
+             patch("core.investigation_exit.refuse_latch_tripped", return_value=False), \
+             patch.object(rs, "_ask", return_value={"success": True, "conclusion": "ok"}):
+            return rs.reason_synthesize("findings blob")
+
+    def test_the_gate_reads_the_phase_after_a_push_and_a_pop(self, tmp_path):
+        inst = self._log_in_phase(tmp_path, "Collect")
+        inst.record_dair_call("Collect", "", True, "Analyze", "collected", "push", "")
+        e = inst._entries[-1]
+        assert (e["current_phase"], e["dair_phase"]) == ("Collect", "Analyze")
+        assert self._synth(inst).get("success") is True                 # at once after the push
+        inst.record_dair_call("Analyze", "", False, "Collect", "back to collection", "pop", "")
+        assert inst._entries[-1]["dair_phase"] == "Collect"
+        r = self._synth(inst)
+        assert r.get("gate") == "wrong_phase" and r["current_phase"] == "Collect"
+        assert "(current: Collect)" in r["error"]
+        from core.execution_log import ExecutionLog
+        bare = ExecutionLog()
+        bare.configure("SYN-PH", str(tmp_path / "bare.json"))
+        assert self._synth(bare)["gate"] == "wrong_phase"               # no dair_assess call yet
+
+    def test_the_latch_resets_on_the_phase_the_log_reached(self, tmp_path):
+        from core import investigation_exit as ie
+        inst = self._log_in_phase(tmp_path, "Collect")
+        with patch("core.execution_log.log", inst):
+            for _ in range(2):
+                ie.record_wrong_phase_refuse("reason_synthesize", "Analyze", "Collect")
+            inst.record_dair_call("Analyze", "", False, "", "", "stay", "")   # declared; the log stays in Collect
+            assert inst._entries[-1]["dair_phase"] == "Collect"
+            ie.record_wrong_phase_refuse("reason_synthesize", "Analyze", "Collect")
+            assert ie.consecutive_wrong_phase_refuses(required_phase="Analyze") == 3
+            inst.record_dair_call("", "", False, "", "", "pop", "")           # the stack emptied: no phase
+            assert inst._current_phase == "" and "dair_phase" not in inst._entries[-1]
+            ie.record_wrong_phase_refuse("reason_synthesize", "Analyze", "")
+            assert ie.consecutive_wrong_phase_refuses(required_phase="Analyze") == 4
+            inst.record_dair_call("", "", True, "Analyze", "", "push", "")
+            assert ie.consecutive_wrong_phase_refuses(required_phase="Analyze") == 0
+
+    def test_a_review_is_owed_only_where_synthesize_runs(self, tmp_path, monkeypatch):
+        from core import work_order as W
+        from tools import reasoning as rs
+        monkeypatch.setenv("ATLAS_WORK_ORDER", "1")
+        monkeypatch.setenv("ATLAS_BLOCKER_ITEMS", "1")
+        inst = self._log_in_phase(tmp_path, "Collect")
+        inst.record_reason_call("reason_synthesize", True, "BLOCKERS: None", {})
+        monkeypatch.setattr(rs, "_findings_fingerprint", lambda log: "fp-new")
+        monkeypatch.setattr(rs, "moved_points", lambda log: [])
+        monkeypatch.setattr(W, "open_point_items", lambda log, case: [{"call_id": 1}])
+        inst.record_dair_call("Analyze", "", False, "", "", "stay", "")      # declared only
+        assert rs.rereview_due(inst) == ("", "phase Collect")
+        inst.record_dair_call("Collect", "", True, "Analyze", "", "push", "")
+        key, why = rs.rereview_due(inst)
+        assert key and why == ""
+
 # ── 3. input_scale repeat escalation ─────────────────────────────────────
 
 class TestInputScaleRepeatEscalation:
+    # A reader whose output enters the conversation: a parse written to
+    # disk is not held to the file count (core.input_scale.writes_to_disk).
     def _evtx_dir(self, tmp_path):
         d = tmp_path / "logs"
         d.mkdir()
@@ -127,7 +187,7 @@ class TestInputScaleRepeatEscalation:
     def test_first_refusal_names_files(self, tmp_path):
         from core import input_scale
         d = self._evtx_dir(tmp_path)
-        r = input_scale.check("ez_ez_evtxecmd", {"evtx_path": str(d)})
+        r = input_scale.check("misc_evtx_filter", {"evtx_path": str(d)})
         assert r and r["gate"] == "input_scale"
         assert "REPEATED" not in r["error"]
         # Concrete candidate files are inside the error text itself.
@@ -140,12 +200,12 @@ class TestInputScaleRepeatEscalation:
         inst = ExecutionLog()
         inst.configure("SCALE-R", str(tmp_path / "trace.json"))
         inst.record_call_abandoned(
-            "ez_ez_evtxecmd",
-            f"input_scale: ez_ez_evtxecmd refused: directory '{d}' has "
+            "misc_evtx_filter",
+            f"input_scale: misc_evtx_filter refused: directory '{d}' has "
             f"12 files; context budget",
         )
         with patch("core.execution_log.log", inst):
-            r = input_scale.check("ez_ez_evtxecmd", {"evtx_path": str(d)})
+            r = input_scale.check("misc_evtx_filter", {"evtx_path": str(d)})
         assert r and r["gate"] == "input_scale"
         assert r["error"].startswith("REPEATED REFUSAL (#2)")
         assert "STOP passing this directory" in r["error"]

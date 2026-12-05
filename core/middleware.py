@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import posixpath
 import re
 import sys
 
@@ -147,28 +148,14 @@ def _find_solution_arg(value, key: str | None = None) -> str | None:
 # Every tool call passes through this middleware, so the rewrite happens here
 # once instead of in ~40 tool wrappers.
 
-def _allowed_input_roots(case_dir: str | None) -> list[str]:
-    """Where a tool may read from: the case, attached evidence roots, the
-    tool installation itself (rules, symbols, wrappers) and the temp dir.
-    ``ATLAS_EVIDENCE_ROOTS`` (colon-separated) extends it per site."""
-    import tempfile
-    from core.paths import READ_ONLY_PREFIXES
-    roots = [os.path.realpath(r.rstrip("/")) for r in READ_ONLY_PREFIXES]
-    roots.append(os.path.realpath(tempfile.gettempdir()))
-    roots.append(os.path.realpath(os.path.join(os.path.dirname(__file__), "..")))
-    roots.append("/opt")
-    if case_dir:
-        roots.append(os.path.realpath(case_dir))
-    for extra in os.environ.get("ATLAS_EVIDENCE_ROOTS", "").split(":"):
-        if extra.strip():
-            roots.append(os.path.realpath(extra.strip()))
-    return roots
-
-
 def _find_outside_case_arg(tool_name: str, args: dict) -> str | None:
-    """The first existing absolute input path outside every allowed root."""
-    from core.paths import CASE_PATH_PARAM_NAMES, INPUT_PATH_PARAM_NAMES
-    names = set(INPUT_PATH_PARAM_NAMES) | set(CASE_PATH_PARAM_NAMES)
+    """The first existing absolute input path outside every allowed root
+    (core.paths.allowed_input_roots): an evidence-role input
+    (core.paths.INPUT_PATH_PARAMS; none of a tool whose paths are remote) or
+    a case path. A container is resolved by its reader, a resource is the
+    tool's own material: neither is checked."""
+    from core.paths import (CASE_PATH_PARAM_NAMES, EVIDENCE_PATH_PARAM_NAMES, allowed_input_roots,
+                            path_args, within_roots)
     if tool_name.endswith("start_execution_log"):
         return None
     try:
@@ -176,16 +163,12 @@ def _find_outside_case_arg(tool_name: str, args: dict) -> str | None:
         case_dir = log.case_dir()
     except Exception:
         case_dir = None
-    roots = _allowed_input_roots(case_dir if isinstance(case_dir, str) else None)
-    for k, v in (args or {}).items():
-        if k not in names or not isinstance(v, str):
-            continue
-        cand = os.path.expanduser(v.strip())
-        if not cand or not os.path.isabs(cand) or not os.path.exists(cand):
-            continue
-        real = os.path.realpath(cand)
-        if not any(real == r or real.startswith(r + "/") for r in roots):
-            return v.strip()
+    roots = allowed_input_roots(case_dir if isinstance(case_dir, str) else None)
+    # A case path is checked for every tool, a live one's too ("" = no tool).
+    for _k, v in path_args(tool_name, args, EVIDENCE_PATH_PARAM_NAMES) + path_args("", args, CASE_PATH_PARAM_NAMES):
+        cand = os.path.expanduser(v)
+        if os.path.isabs(cand) and os.path.exists(cand) and not within_roots(cand, roots):
+            return v
     return None
 
 
@@ -645,8 +628,6 @@ def _app_level_failure(result) -> tuple[str, str] | None:
                 # …) — collapsing everything to tool_error hid privilege
                 # failures from Access Stage / DAIR dampers.
                 fc = str(obj.get("failure_class") or "").strip()
-                if fc == "wrong_input_kind":
-                    return msg[:512], "gate_refusal"
                 if fc and fc not in ("tool_error",):
                     return msg[:512], fc
                 return msg[:512], "tool_error"
@@ -740,8 +721,10 @@ def _trace_success_baseline(tool_name: str, elapsed: float,
     (see _app_level_failure) so gate refusals are visible in the trace. A
     failure the tool returns that is no entry of its own (a refusal after a
     sub-command that succeeded, a wrapped failure without its stamp) gets
-    the entry too, once: a refusal never leaves the trace. The entry carries
-    the call's action id.
+    the entry too, once: a refusal never leaves the trace. A successful
+    wrapper that returns a dict of its own after its executor entries gets a
+    result record of that dict, with those entries as its inputs
+    (_result_record_inputs). The entry carries the call's action id.
     """
     if entries_before is None:
         return
@@ -780,7 +763,35 @@ def _trace_success_baseline(tool_name: str, elapsed: float,
             stamp = int(stamp) if stamp is not None else None
         except (TypeError, ValueError):
             stamp = None
-        if not added or own_reviews or executor_inputs or (failure is not None and stamp not in own):
+        if failure is not None and stamp in own:
+            # The verdict's write-back, at the one place every downgrade
+            # passes: a wrapper that found its executor's exit-0 run wrote
+            # nothing hands back the entry's own id with success False, and
+            # the entry still says success. Every reader of the trace takes
+            # the entry's word (the work order's close and recount, the
+            # read rule's attempt, the review's failure rate), so the entry
+            # gets the verdict: no second entry, the one it has flips.
+            mine_entry = next((e for e in added if e.get("call_id") == stamp), None)
+            if mine_entry is not None and mine_entry.get("success") is True:
+                log.annotate_tool_call(stamp, success=False, stderr=str(failure[0])[:512],
+                                       failure_class=failure[1])
+            elif mine_entry is not None and failure[1] == "reader_cannot_run":
+                # An entry that failed by its exit status keeps the
+                # executor's class, except for the wrapper's word that the
+                # host cannot run the program
+                # (tools.tool_capabilities.CANNOT_RUN): that class is what
+                # the availability marks and the failed-read rule read. The
+                # verdict replaces the entry's stderr: for the EZ forms its
+                # fact quotes the program's own line, for capa it is a
+                # paraphrase of the logger lines.
+                log.annotate_tool_call(stamp, stderr=str(failure[0])[:512], failure_class=failure[1])
+        # Any other wrapper that hands back a dict of its own after its
+        # executor entries (no entry's stamp on it) gets the same record:
+        # the dict is the text the model read, and no entry held it.
+        result_inputs = ([] if executor_inputs or failure is not None or stamp in own
+                         else _result_record_inputs(tool_name, added, _result_payload(result), action_id))
+        if not added or own_reviews or executor_inputs or result_inputs \
+                or (failure is not None and stamp not in own):
             # The result text itself: without it the trace held only row
             # counts for table queries, and no finding quoting an address
             # or a time from one could ever be cited.
@@ -794,7 +805,7 @@ def _trace_success_baseline(tool_name: str, elapsed: float,
                 stderr=failure[0] if failure else "",
                 elapsed_seconds=elapsed,
                 stdout_excerpt=text,
-                input_call_ids=executor_inputs or sorted(own) or _parent_cids(),
+                input_call_ids=executor_inputs or result_inputs or sorted(own) or _parent_cids(),
                 stdout_file=_spill_result_text(text, tool_name),
                 failure_class=failure[1] if failure else "",
                 # A watchdog timeout (core.timeout.with_tool_timeout) is the
@@ -818,7 +829,20 @@ def _trace_success_baseline(tool_name: str, elapsed: float,
             # Stamped first: the evidence index dates a result by the paths
             # the call names (its arguments included).
             _stamp_call(log, [cid] if cid else [], result, args, tool_name)
-            _index_evidence_result(cid, tool_name, text)
+            if result_inputs:
+                # The call's second entry (core.execution_log.is_result_record):
+                # a reader that counts entries one by one skips it. The
+                # executor entries stay the call's own entries, stamped as
+                # they are without the record. The record is not fed to the
+                # evidence index: the executor indexed its entries' output,
+                # and the dict adds the wrapper's own words to it. An
+                # allow-listed row tool's record keeps its shape (no mark,
+                # its executor entries without the arguments).
+                if cid:
+                    log.annotate_tool_call(int(cid), result_record=True)
+                _stamp_call(log, result_inputs, result, args, tool_name)
+            else:
+                _index_evidence_result(cid, tool_name, text)
             if cid and failure is not None and tool_name.endswith("record_finding"):
                 _keep_refused_finding(log, int(cid), _result_payload(result), args)
         else:
@@ -839,10 +863,43 @@ def _trace_success_baseline(tool_name: str, elapsed: float,
               f"{err!r}", file=sys.stderr)
 
 
+def _result_record_inputs(tool_name: str, added: list, payload: dict, action_id: int | None) -> list[int]:
+    """The executor entries a successful wrapper's own dict was made from,
+    when the call gets a result record of that dict (_trace_success_baseline):
+    the entries carrying this call's action id, every one an executor
+    tool_call that succeeded and read its input whole. [] (no record) when
+    the call wrote a record of another kind (a review, a DAIR step, a Python
+    entry of its own), when an input failed (the work order closes on that
+    entry and a successful record beside it would credit a read the entry
+    denies), when an input read in part, was cut or was handed to a job (the
+    record carries none of those stamps and would read as a whole read),
+    when the dict says the work is deferred, or when the tool's result is
+    the run's own state (core.forensic_citation.own_words_entry: a reasoning
+    step, a recorded finding, the graph), which no finding cites as a
+    record of the evidence."""
+    try:
+        from core.envfile import env_flag
+        from core.forensic_citation import own_words_entry
+        if not payload or action_id is None or not env_flag("ATLAS_RESULT_CALL_ID") \
+                or own_words_entry({"type": "tool_call", "cmd": f"<py>:{tool_name}"}):
+            return []
+    except Exception:  # noqa: BLE001
+        return []
+    if payload.get("deferred") is True or any(e.get("type") != "tool_call" for e in added):
+        return []
+    mine = [e for e in added if e.get("action_id") == action_id]
+    if not mine or any(not e.get("call_id") or str(e.get("cmd") or "").startswith("<py>:")
+                       or e.get("success") is not True
+                       or e.get("scan") is not None or e.get("incomplete") or e.get("deferred_to_job")
+                       for e in mine):
+        return []
+    return [int(e["call_id"]) for e in mine]
+
+
 def _keep_refused_finding(log, cid: int, payload: dict, args: dict | None) -> None:
     """A refused finding's whole description (bounded), the gates that
     objected and the sentences they named, on its refusal entry: the trace
-    cuts the arguments at 400 characters, and the open work keeps a refused
+    bounds the arguments (core.execution_log.TRACE_ARGS_CHARS), and the open work keeps a refused
     finding on the table until it is recorded or withdrawn
     (core.work_order.refused_findings)."""
     desc = str((args or {}).get("description") or payload.get("description") or "")
@@ -863,16 +920,18 @@ def _stamp_call(log, cids: list, result, args: dict | None, tool_name: str = "")
     could see (a finding that generalises over "all rows" is checked against
     these counts, tools/_gates/universal_from_truncated.py) and with its
     arguments (what a later check needs to know what the call was about; a
-    grep for "winevt" is a winevt attempt). The argument text is cut at 400
-    characters; its readers parse it leniently (core.indicators._parsed_args).
+    grep for "winevt" is a winevt attempt). The argument text is written by
+    core.execution_log.args_record (keys-sorted JSON, cut at TRACE_ARGS_CHARS);
+    its readers parse a cut text leniently (core.indicators._parsed_args).
     The names the tool's trace withholds (_TRACE_WITHHELD) are never stamped,
     on its own entry or on an entry it logged itself."""
-    meta = _result_meta(result)
+    meta = _result_meta(result, tool_name)
     args = _traced(tool_name, args)
     text = ""
     if args:
+        from core.execution_log import args_record
         try:
-            text = json.dumps(args, default=str, sort_keys=True)[:400]
+            text = args_record(args)
         except Exception:  # noqa: BLE001
             text = ""
     for cid in cids:
@@ -923,34 +982,98 @@ def _output_snapshot_safe():
         return None
 
 
-def _attribute_outputs(before, entries_before: int | None) -> None:
+def _attribute_outputs(before, entries_before: int | None) -> list[str]:
     """Record every file the call wrote under the output tree with the call
     that produced it and that call's class (core.provenance.record_outputs),
     so a later read of the file knows whether it is a parser's table or the
     run's own material. The producing calls are the tool_call entries the
-    call left in the trace (several for a batch run). Never raises."""
+    call left in the trace (several for a batch run). Returns the
+    case-relative paths recorded ([] without a snapshot). Never raises."""
     if before is None or entries_before is None:
-        return
+        return []
     try:
         from core.execution_log import log as _log
         from core.provenance import output_snapshot, record_outputs
         case = _log.case_dir()
         if not case:
-            return
-        added = [e for e in _log._entries[entries_before:] if e.get("type") == "tool_call"]
+            return []
+        # A result record (the dict a wrapper returned) wrote no file: the
+        # producing call is the entry of the program that did.
+        from core.execution_log import is_result_record
+        added = [e for e in _log._entries[entries_before:]
+                 if e.get("type") == "tool_call" and not is_result_record(e)]
         if not added:
-            return
+            return []
         after = output_snapshot(case)
-        record_outputs(case, added, before, after)
+        return list(record_outputs(case, added, before, after) or [])
     except Exception as err:  # noqa: BLE001
         print(f"[Atlas WARN] output attribution failed: {err!r}", file=sys.stderr)
+        return []
+
+
+def _register_outputs(changed: list[str], result) -> list[str]:
+    """Join the tables the call wrote to the index at result time
+    (core.contents_index.register_exports): the CSVs the attribution ledger
+    saw change (when the IOC flags keep a snapshot) and the CSVs the result
+    names as ``output_paths`` (every guarded parser wrapper, flags or not).
+    Runs after the ledger holds the producing call, so a volume listing
+    finds the volume it was parsed from (contents_index._export_volume);
+    a wrapper that registered its own table found no call there. Returns
+    the files scanned. Best-effort; never raises."""
+    try:
+        from core.contents_index import index_on, register_exports
+        from core.execution_log import log as _log
+        outs = [p for p in (_result_payload(result).get("output_paths") or []) if isinstance(p, str)]
+        if (not changed and not outs) or not index_on():
+            return []
+        case = _log.case_dir()
+        if not case:
+            return []
+        paths = ({os.path.join(case, p) for p in changed if p.lower().endswith(".csv")}
+                 | {p for p in outs if p.lower().endswith(".csv")})
+        return register_exports(case, sorted(paths)) if paths else []
+    except Exception as err:  # noqa: BLE001
+        print(f"[Atlas WARN] export registration failed: {err!r}", file=sys.stderr)
+        return []
 
 
 _RESULT_META_KEYS = ("matched_rows", "returned_rows", "hit_count", "max_hits",
                      "scanned_rows", "row_count", "truncated", "scan_capped",
-                     "matched_rows_all")
-# A windowed search's period, for the gates' "searched only ... to ..." line.
-_RESULT_META_TEXT_KEYS = ("time_start", "time_end")
+                     "matched_rows_all",
+                     # Matches a time window could not place (no readable time).
+                     "untimed_rows",
+                     # A slack search whose validity window closed in the past
+                     # (tsk.indxparse under the pinned release).
+                     "slack_window_fixed",
+                     # A wrapper that counted the whole saved output (the
+                     # executor's stdout_file) into its result.
+                     "whole_output")
+# A windowed search's period, for the gates' "searched only ... to ..." line,
+# and the upper date of a fixed slack window.
+_RESULT_META_TEXT_KEYS = ("time_start", "time_end", "slack_window_end")
+# The columns of a table call no row held a value in (tools.tabular), kept
+# in one form, ``void_sources``: {table: [columns]}, a stack's per source, a
+# one-table call's void_columns under the path it read. Names, bounded per
+# call; the sources past the bound are counted (void_sources_cut), never
+# dropped in silence. Read from the trace by core.evidence_items.void_reads.
+_VOID_NAMES = 12
+_VOID_NAME_CHARS = 80
+_VOID_SOURCES = 64
+# The tables a count (table_pivot) reports it counted, its ``sources`` rows,
+# kept whole by name (a cut name resolves to no file) under their common
+# folder, and bounded by count: the series check credits a member by them
+# (core.source_sets._credit_reads) and the work order's series line offers
+# a glob over no more members than this, a year of daily logs inside it.
+# Past the bound they are counted (sources_cut).
+COUNTED_SOURCES = 1024
+
+
+def _grouped_void(group_by, cols) -> bool:
+    """No row of a table held a value in any column a count grouped it by
+    (its void columns, tools.tabular._void_fields): the count is no
+    evidence of the table's rows (the void note's rule)."""
+    gb = [group_by] if isinstance(group_by, str) else group_by if isinstance(group_by, list) else []
+    return bool(gb) and isinstance(cols, list) and {str(c) for c in gb} <= {str(c) for c in cols}
 
 
 def _result_payload(result) -> dict:
@@ -974,8 +1097,11 @@ def _result_payload(result) -> dict:
     return {}
 
 
-def _result_meta(result) -> dict:
-    """The small structured facts about a result's completeness."""
+def _result_meta(result, tool_name: str = "") -> dict:
+    """The small structured facts about a result's completeness. A count's
+    tables (COUNTED_SOURCES) only for an aggregate tool whose ``sources``
+    are rows that name one: not the contents index or a prior call's
+    output, which are no case file, nor a table its ``errors`` list."""
     payload = _result_payload(result)
     out = {}
     for k in _RESULT_META_KEYS:
@@ -986,6 +1112,50 @@ def _result_meta(result) -> dict:
         v = payload.get(k)
         if isinstance(v, str) and v:
             out[k] = v[:40]
+    srcs = payload.get("sources")
+    from core.work_order import _AGGREGATE_TOOL_RE
+    aggregate = bool(_AGGREGATE_TOOL_RE.search(str(tool_name or "")))
+    if aggregate and isinstance(srcs, list) and srcs and all(
+            isinstance(s, dict) and isinstance(s.get("source"), str) for s in srcs):
+        left = {str(e).split(": ", 1)[0] for e in payload.get("errors") or () if isinstance(e, str)}
+        counted = [s["source"] for s in srcs
+                   if s["source"] not in left and s["source"] != "index" and not s["source"].startswith("call:")]
+        if counted:
+            kept = counted[:COUNTED_SOURCES]
+            try:
+                d = posixpath.commonpath([posixpath.dirname(n) for n in kept])
+            except ValueError:  # absolute and relative names: no common folder
+                d = ""
+            voids = payload.get("void_sources") if isinstance(payload.get("void_sources"), dict) else {}
+            void = [i for i, n in enumerate(kept) if _grouped_void(payload.get("group_by"), voids.get(n))]
+            out["sources"] = {"dir": d, "names": [posixpath.relpath(n, d) if d else n for n in kept],
+                              **({"void": void} if void else {})}
+            if len(counted) > COUNTED_SOURCES:
+                out["sources_cut"] = len(counted) - COUNTED_SOURCES
+    elif aggregate and _grouped_void(payload.get("group_by"), payload.get("void_columns")):
+        # A one-table count whose grouped columns held no value there.
+        out["group_void"] = True
+
+    def names(v) -> list[str]:
+        return [str(c)[:_VOID_NAME_CHARS] for c in v[:_VOID_NAMES]] if isinstance(v, list) else []
+    per = payload.get("void_sources")
+    if not isinstance(per, dict) and names(payload.get("void_columns")) and isinstance(payload.get("path"), str):
+        per = {payload["path"]: payload["void_columns"]}
+    if isinstance(per, dict) and per:
+        named = [(str(s), names(c)) for s, c in per.items() if names(c)]
+        if named:
+            out["void_sources"] = dict(named[:_VOID_SOURCES])
+            # The rows a void pass read before the operator's scan bound ended
+            # it, per source it ended in (tools.tabular._void_fields; a stack
+            # carries them in its ``sources`` rows): a statement of the fact
+            # then says the rows it is of, for that source and no other.
+            rows = {str(s.get("source")): s.get("void_rows_read") for s in payload["sources"] if isinstance(s, dict)} \
+                if isinstance(payload.get("sources"), list) else {named[0][0]: payload.get("void_rows_read")}
+            rows = {s: n for s, n in rows.items() if s in out["void_sources"] and type(n) is int and n > 0}
+            if rows:
+                out["void_source_rows"] = rows
+        if len(named) > _VOID_SOURCES:
+            out["void_sources_cut"] = len(named) - _VOID_SOURCES
     return out
 
 
@@ -1063,12 +1233,9 @@ class NarrationMiddleware(Middleware):
                 )
             except Exception:
                 pass
+            from core.paths import OUTSIDE_ROOTS_HINT
             raise ToolError(
-                f"Tool {tool_name} refused: {hit[:200]} is outside the case. "
-                "Evidence lives under the case directory, an attached "
-                "collection under /cases, /mnt or /media, or a root listed in "
-                "ATLAS_EVIDENCE_ROOTS — read from there."
-            )
+                f"Tool {tool_name} refused: {hit[:200]} is outside the case. {OUTSIDE_ROOTS_HINT}")
 
         # 2a. Solution-material gate — BEFORE discovery-first so answer-key /
         # Solution paths get a specific deny reason even when the file is
@@ -1473,7 +1640,17 @@ class NarrationMiddleware(Middleware):
         _trace_success_baseline(tool_name, round(time.perf_counter() - start, 2),
                                 entries_before, result, evidence_ref=_eref,
                                 args=args, action_id=_aid)
-        _attribute_outputs(_outputs_before, entries_before)
+        changed = _attribute_outputs(_outputs_before, entries_before)
+        # Awaited, so the next query sees the table's sources; in a worker
+        # thread, because a scan of a large table takes seconds to a minute
+        # and serve mode runs this middleware on its one event loop (the
+        # tool bodies run in worker threads).
+        try:
+            pending = bool(changed) or bool(_result_payload(result).get("output_paths"))
+        except Exception:  # noqa: BLE001
+            pending = False
+        if pending:
+            await asyncio.to_thread(_register_outputs, changed, result)
 
         # Proactive Brain wiki: once per forensic topic per run, append a
         # short cross-case lesson block when notes exist (token-capped).

@@ -1,8 +1,10 @@
 fastmcp>=4.0.10,<4.1   # 4.1 keeps only a docstring's text before its first section: tool texts get cut
 httpx>=0.28.1
 python-magic>=0.4.27   # tools.media_types: a file's content type by libmagic (install.sh's `file` package brings libmagic1); the name route stands in without it
-Pillow>=10.3.0         # tools.images_decode: decoding and downsizing carved pictures in a child process; 10.0.1 took the libwebp fix (CVE-2023-4863), 10.3.0 the later ones
+Pillow>=12.1.1         # tools.images_decode: decoding and downsizing carved pictures in a child process; tools.thumbcache: picture sizes; 12.1.1 is the floor Vinetto declares
+libesedb-python>=20240420  # tools.winsearch: the thumbnail-id map from an ESE Windows.edb (pyesedb)
 jsonschema>=4.0      # provider profiles: provider_profiles/schema.json (draft 2020-12); fastmcp pulls it in too
+pydantic-core>=2.21  # core.indicators: reading the whole records of a JSON result that was cut short (from_json allow_partial="trailing-strings", added in 2.21); fastmcp pulls it in through pydantic
 
 # Dashboard HTTP layer (dashboard/app.py + dashboard/serve.py). fastmcp
 # already pulls these in transitively; declared here because the dashboard
@@ -31,7 +33,7 @@ extract-msg>=0.56.1    # misc.parse_msg_ole — native OLE-format Outlook .msg
 # OneDrive sync logs: misc.onedrive_odl runs odl.py (install.sh, pinned)
 # with this interpreter, as a subprocess
 construct>=2.10.70
-pycryptodome>=3.23.0
+pycryptodome>=3.23.0     # also misc.defender_quarantine — RC4 with the quarantine format's 256-byte key
 
 # Tabular evidence (SIEM/EDR xlsx exports)
 openpyxl>=3.1.5        # table.* — typed xlsx access, streaming read-only

@@ -48,6 +48,20 @@ class NormalizedTimelineEvent:
             self.record_ref,
         )
 
+    def store_key(self) -> tuple:
+        """What makes two events the same in the store. An event read from
+        a table's row is that row's event of its type: the table (named as
+        the case names it), the sheet, the row's number in the file, the
+        event type and the time column it was mapped from. No cell text:
+        the same row read by the seed and returned by a call is one event
+        however each spelled it. Any other event (a returned row no table
+        record stands behind) keeps dedupe_key."""
+        facts = self.facts or {}
+        if facts.get("table") and facts.get("row"):
+            return ("row", str(facts["table"]), str(facts.get("sheet") or ""), int(facts["row"]),
+                    self.event_type, str(facts.get("column") or ""))
+        return self.dedupe_key()
+
     def to_json(self) -> dict:
         return asdict(self)
 

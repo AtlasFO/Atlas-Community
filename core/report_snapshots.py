@@ -146,6 +146,55 @@ def list_rerun_dirs(case_dir: str | os.PathLike) -> list[Path]:
     return [p for _, p in sorted(found)]
 
 
+def same_file(a: str | os.PathLike, b: str | os.PathLike) -> bool:
+    """Whether two paths name one file, links resolved on both sides: one
+    record holds the path the CLI resolved, the dashboard lists the same
+    file under a cases root that may be a link."""
+    return bool(a) and bool(b) and os.path.realpath(str(a)) == os.path.realpath(str(b))
+
+
+def is_snapshot_path(path: str | os.PathLike, case_dir: str | os.PathLike) -> bool:
+    """Whether ``path`` is a file of a frozen report pack: its folder
+    resolves to the case's ``reports/initial_report`` or
+    ``reports/rerun_NNNN``. Read from the resolved folder, never from the
+    path's text, so a case or a file that merely carries such a name is
+    not one, and a path through ``reports/latest`` or a linked case
+    folder is. A snapshot is history: no reader takes it for the working
+    report and no writer writes into it."""
+    if not path:
+        return False
+    folder = os.path.dirname(os.path.realpath(str(path)))
+    if os.path.dirname(folder) != os.path.realpath(os.path.join(str(case_dir), "reports")):
+        return False
+    name = os.path.basename(folder)
+    return name == "initial_report" or bool(_RERUN_DIR_RE.match(name))
+
+
+def _follow_moved_deliverable(case_dir: str | os.PathLike, moves: dict[str, Path]) -> None:
+    """The manifest's deliverable record after reports/ files moved into a
+    snapshot folder: ``last_assembled_path`` and ``report_stage_path``
+    that named a moved file name its copy, by the destination that move
+    used (``moves``: resolved source -> destination). The record keeps
+    naming the same file, whatever its name, and its time stays the time
+    of the write. A record that named none of the moved files is left."""
+    if not moves:
+        return
+    try:
+        from core.report_projection import load_manifest, save_manifest
+        man = load_manifest(case_dir)
+        changed = False
+        for key in ("last_assembled_path", "report_stage_path"):
+            cur = str(man.get(key) or "")
+            dest = moves.get(os.path.realpath(cur)) if cur else None
+            if dest is not None:
+                man[key] = str(dest)
+                changed = True
+        if changed:
+            save_manifest(case_dir, man)
+    except Exception:  # noqa: BLE001 - the snapshot itself is taken
+        pass
+
+
 def investigation_fingerprint(case_dir: str | os.PathLike) -> dict[str, Any]:
     """Structured, hashable investigation-state summary (not report prose)."""
     from core.claim_graph import load_graph
@@ -664,6 +713,7 @@ def ensure_initial_report_layout(
 
     init.mkdir(parents=True, exist_ok=True)
     moved: list[str] = []
+    moves: dict[str, Path] = {}
     for src in list_root_deliverables(case_dir):
         dest = init / src.name
         if dest.exists():
@@ -674,6 +724,8 @@ def ensure_initial_report_layout(
                 n += 1
         shutil.move(str(src), str(dest))
         moved.append(src.name)
+        moves[os.path.realpath(str(src))] = dest
+    _follow_moved_deliverable(case_dir, moves)
 
     fp = fingerprint or investigation_fingerprint(case_dir)
     save_fingerprint(init, fp)
@@ -728,7 +780,10 @@ def _format_item_list(items: list[dict[str, Any]], *, case_dir: str | os.PathLik
         elif it.get("from_status") is not None:
             extra = f" [{it.get('from_status')} → {it.get('to_status')}]"
         elif it.get("superseded_by"):
-            extra = f" → {it.get('superseded_by')}"
+            # The successor as the item itself is labelled: its number with
+            # the graph id beside it, the bare id only when it has none.
+            succ = str(it["superseded_by"])
+            extra = f" → **{f_lookup[succ]}** (`{succ}`)" if f_lookup.get(succ) else f" → {succ}"
         if fid:
             label = f"**{fid}** (`{nid}`)" if nid else f"**{fid}**"
         else:
@@ -968,10 +1023,13 @@ def promote_rerun_snapshot(
 
     dest.mkdir(parents=True, exist_ok=True)
     moved: list[str] = []
+    moves: dict[str, Path] = {}
     for src in list_root_deliverables(case_dir):
         target = dest / src.name
         shutil.move(str(src), str(target))
         moved.append(src.name)
+        moves[os.path.realpath(str(src))] = target
+    _follow_moved_deliverable(case_dir, moves)
 
     save_fingerprint(dest, after)
     try:
@@ -995,26 +1053,6 @@ def promote_rerun_snapshot(
         snapshot_dir=f"reports/{rerun_name}",
     )
     _update_latest_symlink(case_dir, dest)
-
-    try:
-        from core.report_projection import load_manifest, save_manifest
-        man = load_manifest(case_dir)
-        primary = None
-        for name in moved:
-            if name.endswith("_report.md") and "estate" not in name.lower():
-                primary = dest / name
-                break
-        if primary is None:
-            for name in moved:
-                if name.endswith(".md"):
-                    primary = dest / name
-                    break
-        if primary is not None:
-            man["last_assembled_path"] = str(primary)
-            man["last_assembled_at"] = _utcnow()
-            save_manifest(case_dir, man)
-    except Exception:
-        pass
 
     index = _load_index(case_dir)
     index.setdefault("snapshots", []).append({

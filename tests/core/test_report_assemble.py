@@ -353,4 +353,4 @@ def test_attack_timeline_rows_carry_the_records_host_not_the_claims(tmp_path: Pa
          "source": "evidence_index call_id=12", "line": 1},
     ]}}
     rows = _build_attack_timeline_rows(findings, packs, known_hosts=["CORP-FS01", "CORP-WS07"])
-    assert [r["host"] for r in rows] == ["CORP-WS07", "CORP-FS01"], rows
+    assert [r["host"] for r in rows] == ["CORP-WS07", "CORP-FS01 (finding)"], rows

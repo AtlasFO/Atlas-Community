@@ -42,6 +42,10 @@ DEFAULT_CRITICAL_EVENT_TYPES: frozenset[str] = frozenset({
     "event_chain_summary",  # never collapse summaries into each other
 })
 
+# What a chain summary's title ends with (after "~N "): how a reader of the
+# exported timeline tells the summary row from an event's row.
+CHAIN_SUMMARY_TITLE = "more events in this eventchain"
+
 # High-volume estate dumps — collapse across hosts/users within a day.
 DEFAULT_BULK_EVENT_TYPES: frozenset[str] = frozenset({
     "session_activity",
@@ -282,7 +286,7 @@ def _summary_event(
         host=first.host if key[0] != "bulk" else (hosts[0] if hosts else first.host),
         user=first.user if key[0] != "bulk" else (users[0] if users else first.user),
         event_type="event_chain_summary",
-        title=f"~{omitted} more events in this eventchain",
+        title=f"~{omitted} {CHAIN_SUMMARY_TITLE}",
         description=" ".join(desc_bits),
         source_artifact="Timeline Builder (collapsed chain)",
         source_identifier=f"chain:{etype}:{src}:{_day_bucket(first)}",

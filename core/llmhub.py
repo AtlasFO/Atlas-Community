@@ -31,6 +31,7 @@ _DEFAULT_EFFORT: dict[str, str] = {
     "reason_cite_check": "low",
     "reason_confidence_score": "low",
     "reason_evaluate_finding": "low",
+    "reason_judge_leave": "low",
 }
 # The director is deliberately absent. Its answer is a ruling on where the
 # investigation stands, and replaying recorded prompts against a live

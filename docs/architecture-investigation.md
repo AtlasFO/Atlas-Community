@@ -155,7 +155,7 @@ Written to `.atlas/rerun_brief.md`. Includes:
 - Claims requiring review  
 - Open conflicts  
 - Unresolved hypotheses  
-- Previously superseded conclusions  
+- Previously superseded or withdrawn conclusions and claims  
 - New / withdrawn **analyst context** + interpretation rule (not a blind allowlist); every standing statement is in the system prompt's PRIOR KNOWLEDGE block  
 - Claims potentially affected by analyst context  
 - Outstanding questions  
@@ -228,9 +228,11 @@ not do as plainly as what it found:
 - *Evidence not analysed*, under the gaps, comes from the coverage ledger
   (section 6): every item or content class that was left (with its kind, reason
   and the calls that prove it), partly read, parsed with no row looked at, or
-  still pending. *Evidence not decided* lists the classes a stopped run left
-  with neither a read nor a reason, for a person to decide, and *Depth of
-  analysis per host* gives each host's decided classes per cost tier.
+  still pending. *Evidence not decided* lists the classes that had neither a
+  read nor a reason when the report was written, for a person to decide, and *Depth of
+  analysis per host* says, per host and cost tier, how far the classes were
+  taken: read, partly read, parsed with no row looked at, left on the
+  model's judgement, left on a checked fact, or open.
 - *Limitations* carries the lines code states whatever a model wrote: a stop
   with the reads still due, the report gate's issues at the run's end, the
   incident window's residual risk, and every recurring value the run ruled out
@@ -352,14 +354,30 @@ code 2, and the dashboard's activity panel calls it `undecided_evidence`. The
 report lists them under *Evidence not decided*, and a resume continues on them.
 `ATLAS_EVIDENCE_DISPOSITION` (on by default) switches this rule.
 
-The depth per host counts, for each cost tier (cheap, medium, hard), the
-classes decided out of those the host holds. A tier comes from the calls and
-time a reading needs, never from a list of artefacts. The work block, the
+The depth per host says, for each cost tier (cheap, medium, hard), how far
+the host's classes were taken: read, partly read, parsed with no row looked
+at, left on the model's judgement (unlikely to help), left on a fact of the
+evidence that a check verified (outside the window or the scope, a duplicate,
+unreadable, content no reader parses, empty, no reader of its format), or
+open. A class carries depth when it was
+read or left on a checked fact. A leave on the model's judgement decides the
+class, so the run can finish, and carries no depth; a partly read class
+carries none either. A class left on the model's judgement and then read
+whole counts as read, and the leave is dropped. A tier comes from the calls
+and time a reading needs, never from a list of artefacts. The work block, the
 director's note, the pre-report check, the report (*Depth of analysis per
-host*) and the Coverage tab state it, and nothing gates on it, with one
-exception: a host-wide question (several hosts in scope, no single artefact,
-value or host of its own) stays partial until every host in its scope has its
-cheap and medium classes decided.
+host*) and the Coverage tab state the depth, and no phase waits on it, with
+one exception: a host-wide question (several hosts in scope, no single
+artefact, value or host of its own) stays partial until the cheap and medium
+classes of every host in its scope carry depth. A close of it as answered is
+refused with the classes not read named per host, each with the first of its
+files not read whole as a parser takes it (an image entry's handle, a case
+path; `coverage.ledger_status` names up to three while every class fits; both
+listings stay within what one tool result shows whole and count the rest per
+host), `partial` is its valid
+close meanwhile, and it becomes answered by itself once they are read. Its
+answer prints the counts of those tiers per host and names the hard tier's
+apart.
 
 ### The work order
 
@@ -382,11 +400,21 @@ every planned read not done. The director reviews the order rather than
 planning batches: it reads each question with its items and claims, what each
 claim rests on, and the due, failed and proposed reads, and answers with work
 items, adopted proposals and dismissals that name the call that already read
-the target. A run is `complete` when it has beliefs, the report, a synthesis,
-a ready pre-report check, no actionable question, no due read and every
-content class decided; the ledger's
-unseen units and the unmet obligations are recorded beside the label
-(`coverage_disclosure`). `ATLAS_WORK_ORDER=0` restores the earlier run.
+the target. A proposal adopted by its id keeps the target it names (a series
+its folder); a path typed with the adoption is checked against the case and
+the image's listing, and one no read can reach is refused (the end of one
+listed path is stored as that path, the end of several is refused naming
+them). A run is
+`complete` when it has beliefs, the report, a synthesis, a ready pre-report
+check, no actionable question, no read still owed (a read made before its
+item was planned is not owed), no review point on a class that still offers
+a step, no answer whose composed text the check refused and every content
+class decided. What did not hold is recorded with the label
+(`finish_reasons`); the answers are read again after the run's last report
+is written. The ledger's unseen units, the unmet obligations, the review
+points stated with no step left and what the last report left unwritten are
+recorded beside the label (`coverage_disclosure`). `ATLAS_WORK_ORDER=0`
+restores the earlier run.
 
 ### Incident map (`.atlas/incident_map.db`) and the frontier loop
 

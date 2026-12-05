@@ -8,8 +8,8 @@ path under the image's readable form, an icat argument list, a case path.
 relative path>)`` for a case file the index does not tie to an entry.
 
 ``call_reads`` is the one reader of a call: what its input tokens
-(core.provenance.input_tokens), its command line's icat form and its
-parser's own ``processed`` report name, split into what it read (content),
+(core.provenance.input_tokens), its command line's Sleuth Kit object form
+(an icat, a tsk_recover -d) and its parser's own ``processed`` report name, split into what it read (content),
 what a parser reported processing (processed) and what it only named
 (listed: a listing tool's tokens, a folder, an ambiguous handle), with the
 images it named in-image. Every site that decides "was this read" asks it;
@@ -39,24 +39,91 @@ FOLDER_BOUND = 5000
 Identity = tuple[str, Any]
 
 # The Sleuth Kit's argument order for one object: -o <offset> <image> <inode>
-# (an NTFS address carries its type and id: 1234-128-1); icat without -o
-# reads the filesystem at sector 0, the one volume of an image without a
-# partition table, with its other flags (-f/-i/-b take a value); icat is
-# the program run (a command's head, after a separator or sudo, by its
-# path), not a word of another command. Public tool syntax.
-_ICAT_RE = re.compile(r"(?:^|\s)-o\s+(?P<off>\d+)\s+(?P<img>\S+)\s+(?P<inode>\d+(?:-\d+-\d+)?)(?:\s|$)"
-                      r"|(?:^|[;&|(]|\bsudo)\s*(?:\S*/)?icat(?:\s+-[fib]\s+\S+|\s+-[hrRsvV]+)*\s+(?P<img0>(?!-)\S+)\s+"
-                      r"(?P<inode0>\d+(?:-\d+-\d+)?)(?:\s|$)")
+# (an NTFS address carries its type and id: 1234-128-1), the image never a
+# flag; icat is the program run (a command's head, after a separator or
+# sudo, by its path), not a word of another command, and takes its flags
+# in any order before the image (-f/-i/-b/-o take a value), without -o
+# the filesystem at sector 0, the one volume of an image without a
+# partition table. tsk_recover names its object by -d <directory inode>
+# among its flags and writes an output folder after the image: the
+# allocated files with -a, the deleted ones too with -e, only the deleted
+# ones with neither. -o takes a sector count; any other value names no
+# volume. Public tool syntax. The image is a single-quoted word (an
+# argument core.executor.command_line quoted: a space, a parenthesis, an
+# apostrophe in its name) before a bare run, read back by _operand; the
+# output folder stays a bare run, an anchor only, which still matches once
+# Resolver.name has stripped the quotes off the line's ends.
+_PROGRAM = r"(?:^|[;&|(]|\bsudo)\s*(?:\S*/)?"
+_WORD = r"(?:'[^']*'|\S+)"
+_ICAT_RE = re.compile(r"(?:^|\s)-o\s+(?P<off>\d+)\s+(?P<img>(?!-)" + _WORD + r")\s+(?P<inode>\d+(?:-\d+-\d+)?)(?:\s|$)"
+                      r"|" + _PROGRAM + r"icat(?P<flags0>(?:\s+-[fibo]\s+\S+|\s+-[hrRsvV]+)*)\s+(?P<img0>(?!-)"
+                      + _WORD + r")\s+(?P<inode0>\d+(?:-\d+-\d+)?)(?:\s|$)")
+_RECOVER_RE = re.compile(_PROGRAM + r"tsk_recover(?P<flags>(?:\s+-[fibod]\s+\S+|\s+-[aevV]+)*)\s+(?P<img>(?!-)"
+                         + _WORD + r")\s+(?P<out>(?!-)\S+)(?:\s|$)")
+
+
+def _operand(word: str) -> str:
+    """One operand of a recorded command line as the program received it:
+    a quoted word unquoted, a bare word as written."""
+    from core.executor import command_words
+    words = command_words(word)
+    return words[0] if len(words) == 1 else word
+
+
+_VALUE_FLAG_RE = re.compile(r"-([fibod])\s+(\S+)")
+
+
+def _tsk_object(value: str) -> Optional[tuple[int, str, str]]:
+    """The (volume offset, image, inode) a Sleuth Kit command line names
+    (an icat of one object, a tsk_recover of one directory), None for any
+    other text."""
+    text = " " + str(value or "") + " "
+    m = _RECOVER_RE.search(text)
+    if m:
+        flags = dict(_VALUE_FLAG_RE.findall(m.group("flags")))
+        inode = flags.get("d", "")
+        if not re.fullmatch(r"\d+(?:-\d+-\d+)?", inode):
+            return None
+        off = flags.get("o", "0")
+        return (int(off), _operand(m.group("img")), inode) if off.isdigit() else None
+    m = _ICAT_RE.search(text)
+    if not m:
+        return None
+    if m.group("img") is not None:
+        return int(m.group("off")), _operand(m.group("img")), m.group("inode")
+    off = dict(_VALUE_FLAG_RE.findall(m.group("flags0"))).get("o", "0")
+    return (int(off), _operand(m.group("img0")), m.group("inode0")) if off.isdigit() else None
+
+
+def _recovers_allocated_only(value: str) -> bool:
+    """Whether a command line is a tsk_recover of allocated files only: an
+    -a and no -e among its flags (a line carrying both is taken as writing
+    deleted files)."""
+    m = _RECOVER_RE.search(" " + str(value or "") + " ")
+    letters = "".join(re.findall(r"-([aevV]+)", _VALUE_FLAG_RE.sub(" ", m.group("flags")))) if m else ""
+    return "a" in letters and "e" not in letters
 
 # The entries at one path of an image, keyed by the host the image's rows
 # carry so entries_host_path (host, path NOCASE) serves the lookup.
 AT_SQL = ("SELECT id, volume FROM entries WHERE host IS ? AND path = ? COLLATE NOCASE AND image = ? "
           "AND origin = 'image' AND version_of IS NULL")
+# The copies' signature in one statement, so the three values come from one
+# read snapshot: a fresh start in another process between two statements
+# would pair the old count and rowid with the new mark, a signature a
+# later state of the new run can equal.
+COPIES_SIG_SQL = ("SELECT COUNT(*), MAX(rowid), (SELECT value FROM meta WHERE key = 'copies_generation') "
+                  "FROM copies")
 
 _LOCK = threading.Lock()
 _NAMES: dict[tuple, "Named"] = {}
 _READS: dict[tuple, dict[str, Any]] = {}
 _MEMO_MAX = 50_000
+# Moved by copies_rewritten and folded into every Resolver's generation: a
+# registered copy's path written again changes no row of the copies table
+# (no writer retires one), so the counters alone would keep the names
+# resolved from it. Process-local: a reader in another process learns of
+# the rewrite at its next uncached lookup (copy_state) or restart.
+_EPOCH = 0
 
 
 class Named(NamedTuple):
@@ -74,6 +141,11 @@ class Named(NamedTuple):
     # (what a volume file or folder the case knows by that path matches),
     # whichever volume's entry the read names.
     paths: frozenset = frozenset()
+    # {(entry id, when)}: the registered copies the name covers that the
+    # disk no longer holds as registered, each with when the disk last
+    # moved there (_left_at). The name says what is there now; a recorded
+    # call that began before ``when`` read the copy (_call_reads).
+    was: frozenset = frozenset()
 
 
 _NOTHING = Named(frozenset())
@@ -94,8 +166,36 @@ def _moved(path: str) -> str:
     return tail if tail.startswith(_CASE_SUBDIRS) and not tail.startswith("evidence//") else ""
 
 
-# {case: (the copies' count and highest rowid, {case path, case-folded:
-# the registered copies at or under it})}: Resolver.copies_at.
+def _left_at(root: Path, rel: str, state: str) -> Optional[float]:
+    """When the disk last moved at a registered copy's path that no longer
+    holds the copy (contents_index.copy_state): the mtime of the file
+    written there ("changed"), or of the folder a removed one sat in
+    ("absent": the removal moved it). None when no disk fact says: the
+    folder is gone too. An upper bound either way (a second write, another
+    file added to the folder), so a call between two changes counts as
+    before both."""
+    try:
+        return os.stat(root / rel if state == "changed" else (root / rel).parent).st_mtime
+    except OSError:
+        return None
+
+
+def _latest_start(entry: dict) -> float:
+    """The latest moment a recorded call can have begun: its record's time
+    (written when the call ended, cut to the second: up to a second early)
+    less the duration it recorded (rounded to a tenth); 0.0 for a record
+    without a time."""
+    from core.provenance import _entry_end
+    end = _entry_end(entry)
+    try:
+        took = max(float(entry.get("elapsed_seconds") or 0.0), 0.0)
+    except (TypeError, ValueError):
+        took = 0.0
+    return end + 1.1 - took if end else 0.0
+
+
+# {case: (the copies' signature (Resolver._copies_sig), {case path,
+# case-folded: the registered copies at or under it})}: Resolver.copies_at.
 _COPIES_AT: dict[str, tuple[tuple, dict[str, int]]] = {}
 
 
@@ -164,8 +264,10 @@ class Resolver:
         self._copies: Optional[tuple[dict[str, int], bool]] = None
         self.generation = self._generation()
         # The image listings alone (the generation without the copies and
-        # entries counters): what a recorded call's read set is keyed by.
+        # entries counters): what a recorded call's read set is keyed by,
+        # beside the fresh-start mark (the copies' signature's third value).
         self.listings = (self.generation[0], self.generation[2]) if len(self.generation) == 3 else self.generation
+        self.copies_mark = self.generation[1][2] if len(self.generation) == 3 else 0
 
     def close(self) -> None:
         if self._own and self.con is not None:
@@ -190,13 +292,30 @@ class Resolver:
                         self._meta[key[6:]] = {}
         return self._meta
 
+    def _copies_sig(self) -> tuple:
+        """(count, highest rowid, fresh-start mark) of the registered copies,
+        one statement. Every write but a fresh start's delete moves the
+        first two (a replaced row gets a new rowid); the delete restarts the
+        rowid and raises the mark (contents_index.reset_run_scoped). An
+        index that never saw a fresh start reads the mark as 0."""
+        if self.con is None:
+            return ()
+        row = self.con.execute(COPIES_SIG_SQL).fetchone() or (0, None, None)
+        try:
+            mark = int((json.loads(row[2]) or {}).get("n") or 0) if row[2] else 0
+        except (TypeError, ValueError, AttributeError):
+            mark = 0
+        return (row[0], row[1], mark)
+
     def _generation(self) -> tuple:
-        """What a cached name depends on: the registered copies, the entries
-        (a new listing, an export's own entries) and the image listings."""
+        """What a cached name depends on: the registered copies (their
+        signature and the process's rewrite epoch), the entries (a new
+        listing, an export's own entries) and the image listings."""
         if self.con is None:
             return (str(self.root),)
-        c = tuple(self.con.execute("SELECT COUNT(*), MAX(rowid) FROM copies").fetchone() or ())
+        c = self._copies_sig()
         c += tuple(self.con.execute("SELECT MAX(rowid) FROM entries").fetchone() or ())
+        c += (_EPOCH,)
         m = hashlib.blake2b(json.dumps(sorted(self.meta().items()), sort_keys=True, default=str).encode(),
                             digest_size=8).hexdigest()
         return (str(self.root), c, m)
@@ -276,7 +395,7 @@ class Resolver:
         a name cached under the generation lacks a later copy, so only
         such counts may be kept beside a set resolved from it."""
         if self._copies is None:
-            sig = tuple(self.generation[1][:2]) if len(self.generation) == 3 else ()
+            sig = tuple(self.generation[1][:3]) if len(self.generation) == 3 else ()
             hit = _COPIES_AT.get(str(self.root))
             if hit is None or hit[0] != sig:
                 counts: dict[str, int] = {}
@@ -285,8 +404,7 @@ class Resolver:
                     for i in range(1, len(parts) + 1):
                         k = "/".join(parts[:i])
                         counts[k] = counts.get(k, 0) + 1
-                now = tuple(self.con.execute("SELECT COUNT(*), MAX(rowid) FROM copies").fetchone() or ()) \
-                    if self.con is not None else ()
+                now = self._copies_sig()
                 hit = (now, counts)
                 if now == sig:
                     with _LOCK:
@@ -296,11 +414,38 @@ class Resolver:
 
     def copies(self) -> dict[str, int]:
         """{copy path (case-relative, case-folded): entry id} of every
-        registered copy, one query."""
+        registered copy, one query, the rows as registered (copies_at counts
+        them; a name goes through copy_rows, which checks the file)."""
         if self.con is None:
             return {}
         return {str(p).casefold(): int(e) for p, e in self.con.execute(
             "SELECT copy_path, entry_id FROM copies WHERE entry_id IS NOT NULL")}
+
+    def copy_rows(self, paths: Iterable[str]) -> dict[str, tuple[int, str]]:
+        """{case path: (entry id, state)} of the given case-relative paths
+        that are registered copies; the state is what the disk holds there
+        now (contents_index.copy_state: the row says a call once wrote the
+        entry there, the disk says whether the file is still that copy, was
+        written again or is gone). One indexed query per 500 paths, one
+        stat per copy (the sha only for a file written since its row)."""
+        out: dict[str, tuple[int, str]] = {}
+        want = list(dict.fromkeys(str(p) for p in paths if p))
+        if self.con is None or not want:
+            return out
+        for k in range(0, len(want), 500):
+            chunk = want[k:k + 500]
+            for r in self.con.execute(
+                    f"SELECT c.copy_path, c.entry_id, c.size, c.sha256, s.mtime_ns FROM {self.ci._COPIES} "
+                    f"WHERE c.entry_id IS NOT NULL AND c.copy_path IN ({','.join('?' * len(chunk))})", chunk):
+                out[str(r[0])] = (int(r[1]), self.ci.copy_state(
+                    self.root, {"size": r[2], "sha256": r[3], "mtime_ns": r[4]}, str(r[0])))
+        return out
+
+    def copy_entries(self, paths: Iterable[str]) -> dict[str, int]:
+        """{case path: entry id} of the given paths that are registered
+        copies and still are, now (copy_rows "same"). A copy written again
+        is what it is now: a case file."""
+        return {p: e for p, (e, state) in self.copy_rows(paths).items() if state == "same"}
 
     def where(self, ids: Iterable[int]) -> dict[int, tuple[Any, str, Any, str]]:
         """{entry id: (host, image, volume, path)}, in batches."""
@@ -328,7 +473,7 @@ class Resolver:
             hit = self._name(value, tool)
             # Only what the index answered is kept: a case file or folder
             # is looked at again (it may exist now, or hold more files).
-            if any(k == "entry" for k, _i in hit.ids) or "::" in value or _ICAT_RE.search(" " + value + " "):
+            if any(k == "entry" for k, _i in hit.ids) or "::" in value or _tsk_object(value) is not None:
                 with _LOCK:
                     if len(_NAMES) > _MEMO_MAX:
                         _NAMES.clear()
@@ -352,33 +497,40 @@ class Resolver:
             img = self.match_image(m.group("image").split("@", 1)[0])
             rel = img["rel"] if img else _rel(root, m.group("image").split("@", 1)[0])
             return Named(frozenset(), rel, inner=frozenset({("inner", rel, norm_inner(m.group("path")))}))
-        icat = _ICAT_RE.search(" " + value + " ")
-        if icat and con is not None:
-            token = icat.group("img") or icat.group("img0")
+        obj = _tsk_object(value)
+        if obj and con is not None:
+            offset, token, inode = obj
             hit = self.by_readable(token)
             image = hit[0] if hit else _rel(root, token)
-            inode = icat.group("inode") or icat.group("inode0")
             # The exact inode, and a bare number's dashed forms ("5" names
             # "5-128-1") as a range the (image, inode) index serves ("5-" up
             # to, not including, "5."); a LIKE scanned every row of the image.
             if "-" in inode:
                 rows = con.execute("SELECT id FROM entries WHERE image = ? AND volume IS ? AND origin = 'image' "
-                                   "AND inode = ?", (image, int(icat.group("off") or 0), inode)).fetchall()
+                                   "AND inode = ?", (image, offset, inode)).fetchall()
             else:
                 rows = con.execute("SELECT id FROM entries WHERE image = ? AND volume IS ? AND origin = 'image' "
                                    "AND (inode = ? OR (inode >= ? AND inode < ?))",
-                                   (image, int(icat.group("off") or 0), inode, inode + "-", inode + ".")).fetchall()
+                                   (image, offset, inode, inode + "-", inode + ".")).fetchall()
             return Named(frozenset(("entry", int(r[0])) for r in rows), image if image in self.meta() else "")
         rel = _rel(root, value)
         if os.path.isabs(rel):
             rel = _moved(rel)
         if not rel or rel == "." or os.path.isabs(rel) or rel.startswith(".."):
             return _NOTHING
+        was: frozenset = frozenset()
         if con is not None:
-            row = con.execute("SELECT entry_id FROM copies WHERE copy_path = ?", (rel,)).fetchone()
-            if row is not None and row[0] is not None:
-                # A copy is the entry it was extracted from, and a case file.
-                return Named(frozenset({("entry", int(row[0])), ("file", rel)}))
+            row = self.copy_rows([rel]).get(rel)
+            if row is not None:
+                when = None if row[1] == "same" else _left_at(root, rel, row[1])
+                if when is None:
+                    # A copy is the entry it was extracted from, and a case
+                    # file: one still on disk as registered, and one gone
+                    # with its folder (a case read without its copies).
+                    return Named(frozenset({("entry", row[0]), ("file", rel)}))
+                # Written again or removed: the case file it is now (below),
+                # and the entry for a call that began before then.
+                was = frozenset({(row[0], when)})
             hit = self.by_readable_form(rel)
             if hit:
                 image, inner, volume, mounted = hit
@@ -390,26 +542,45 @@ class Resolver:
                 return Named(frozenset(("entry", i) for i, _v in rows), image,
                              ambiguous=mounted and volume is None and len({v for _i, v in rows}) > 1,
                              inner=frozenset({("inner", image, norm_inner(inner))}) if inner else frozenset(),
-                             paths=frozenset({("file", rel)}) if mounted else frozenset())
+                             paths=frozenset({("file", rel)}) if mounted else frozenset(), was=was)
         path = root / rel
         image = rel if rel in self.meta() else self._plan_image(rel)
-        if path.is_dir():
+        # os.path, not pathlib: a token that cannot be a path (a free-text
+        # argument with a segment past the file-name limit) is no folder,
+        # where Path.is_dir() raises.
+        if os.path.isdir(path):
             if con is not None:
                 copies = self.ci.copies_under(root, rel, tool)
                 if copies:
-                    ids: set = set()
+                    # The copies still their entries name those (one gone
+                    # with its folder too); one written again is the case
+                    # file it is now, one removed is no file of the folder,
+                    # and each is its entry for a call that began before
+                    # then (was). A folder with no copy left standing is a
+                    # folder of files (below, its cut).
                     paths = [str(c["copy_path"]) for c in copies]
-                    for i in range(0, len(paths), 500):
-                        chunk = paths[i:i + 500]
-                        ids |= {("entry", int(r[0])) for r in con.execute(
-                            f"SELECT entry_id FROM copies WHERE copy_path IN ({','.join('?' * len(chunk))})", chunk)}
-                    return Named(frozenset(ids), image, folder=True)
+                    rows = self.copy_rows(paths)
+                    ids: set = set()
+                    gone: set = set()
+                    for p in paths:
+                        eid, state = rows.get(p, (None, "changed"))
+                        when = None if state == "same" else _left_at(root, p, state)
+                        if eid is not None and when is None:
+                            ids.add(("entry", eid))
+                            continue
+                        if eid is not None:
+                            gone.add((eid, when))
+                        if state == "changed":
+                            ids.add(("file", p))
+                    was = frozenset(gone)
+                    if any(k == "entry" for k, _i in ids):
+                        return Named(frozenset(ids), image, folder=True, was=was)
             found, total = folder_files(root, rel)
             return Named(frozenset(("file", f) for f in found), image, folder=True,
-                         cut=(len(found), total) if len(found) < total else None)
+                         cut=(len(found), total) if len(found) < total else None, was=was)
         # A case path is that file whether or not it is on this disk now (a
         # case read where its evidence was not copied, a file since removed).
-        return Named(frozenset({("file", rel)}), image)
+        return Named(frozenset({("file", rel)}), image, was=was)
 
     def _plan_images(self) -> list[tuple[str, str]]:
         """(image path, source) of the access plan's images, case-relative:
@@ -440,7 +611,7 @@ class Resolver:
                 return source or path
         # An image file of the evidence tree; a raw-device node under mnt/
         # the plan does not reach is no image of its own.
-        return image if image.startswith("evidence/") and (self.root / image).is_file() else ""
+        return image if image.startswith("evidence/") and os.path.isfile(self.root / image) else ""
 
     def source_entry(self, cell: str) -> Optional[int]:
         """The one entry an export row's source cell names (a registered
@@ -498,10 +669,14 @@ def image_path(case_dir: str | os.PathLike, token: str) -> Optional[tuple[str, s
 
 
 def listing_complete(case_dir: str | os.PathLike, image: str) -> bool:
-    """Whether the index holds the image's whole listing (meta complete)."""
+    """Whether the index holds the image's whole listing: complete, and over
+    every volume the partition table names (volumes_all; a listing of a
+    remembered volume offset alone may miss another volume). The rule under
+    which a path the listing lacks is absent, as
+    core.contents_index.input_entries reads it."""
     with Resolver(case_dir) as r:
         m = r.meta().get(image) or {}
-        return bool(m.get("listed")) and bool(m.get("complete"))
+        return bool(m.get("listed")) and bool(m.get("complete")) and bool(m.get("volumes_all"))
 
 
 def folder_files(root: Path, rel: str, bound: Optional[int] = None) -> tuple[list[str], int]:
@@ -558,7 +733,11 @@ def call_reads(case_dir: str | os.PathLike, entry: dict, args: Optional[dict] = 
     the job is collected, and its output can be read before that): each
     set keeps the copies counted at or under the call's paths, and a call
     whose count moved is resolved again. An export adds no image entry and
-    no copy, so it changes no set."""
+    no copy, so it changes no set. A fresh start empties the copies and
+    they are registered anew, with the same counts at the same paths
+    possible, so the key carries the fresh-start mark (Resolver.copies_mark)
+    as well: the agent process clears the index, the memo may live in
+    another (the dashboard's)."""
     empty = {"content": frozenset(), "processed": frozenset(), "listed": frozenset(), "folder": frozenset(),
              "folders": frozenset(), "images": frozenset(), "cut": ()}
     if not case_dir or not isinstance(entry, dict):
@@ -567,7 +746,7 @@ def call_reads(case_dir: str | os.PathLike, entry: dict, args: Optional[dict] = 
     r = resolver or Resolver(case_dir)
     try:
         digest = json.dumps(args, sort_keys=True, default=str) if args else ""
-        key = (r.listings, entry.get("call_id"), str(entry.get("ts") or ""), entry.get("_rev"),
+        key = (r.listings, r.copies_mark, entry.get("call_id"), str(entry.get("ts") or ""), entry.get("_rev"),
                str(entry.get("args") or ""), digest,
                json.dumps(entry.get("processed"), sort_keys=True, default=str) if entry.get("processed") else "",
                str(entry.get("cmd") or ""), str(entry.get("evidence_ref") or ""))
@@ -604,28 +783,40 @@ def _call_reads(r: Resolver, entry: dict, args: Optional[dict], named: Optional[
     folders: set = set()
     images: set = set()
     cut: list = []
+    resolved: list = []                    # each content token's whole resolution
     tokens = input_tokens(entry, r.root, args)
     cmd = str(entry.get("cmd") or "")
-    if _ICAT_RE.search(" " + cmd + " "):
+    if _tsk_object(cmd) is not None:
         tokens.append(cmd)
     named = set() if named is None else named
+    # A name says what its path holds now; the call read what it held when
+    # the call began. A registered copy written again or removed after that
+    # (Named.was) was the copy then: the call keeps its entry. A change the
+    # record's time cannot place after the call's start (the same second,
+    # a record without a time) leaves the name as it is now.
+    began = _latest_start(entry)
+
+    def then(n: Named) -> frozenset:
+        return n.ids | frozenset(("entry", e) for e, when in n.was if began and when >= began)
     for tok in tokens:
         n = r.name(tok, tool)
+        ids = then(n)
         if n.image:
             images.add(n.image)
         if n.cut:
             cut.append((tok, n.cut[0], n.cut[1]))
         if n.folder:
-            folder |= n.ids
+            folder |= ids
             path = _rel(r.root, tok)
             folders.add(path)
             named.add(path)
         else:
-            named.update(p for k, p in n.ids | n.paths if k == "file")
+            named.update(p for k, p in ids | n.paths if k == "file")
         if n.folder or n.ambiguous or not content_tool:
-            listed |= n.ids | n.inner
+            listed |= ids | n.inner
         else:
-            content |= n.ids | n.inner
+            content |= ids | n.inner
+            resolved.append(ids | n.inner | n.paths)
         # The mount path was read as named, whatever volume its entries are on.
         if content_tool and not n.folder:
             content |= n.paths
@@ -652,18 +843,35 @@ def _call_reads(r: Resolver, entry: dict, args: Optional[dict], named: Optional[
                     continue
                 rel = _rel(r.root, x)
                 if rel.startswith(("evidence/", "analysis/", "exports/", "mnt/", "reports/")) or \
-                        (r.root / rel).exists():
+                        os.path.exists(r.root / rel):
                     continue
                 inner = norm_inner(x)
                 if inner:
                     target = content if content_tool else listed
                     target |= {("inner", img, inner) for img in images}
     processed: set = set()
-    for f in (entry.get("processed") or {}).get("files") or []:
+    stamp = entry.get("processed") if isinstance(entry.get("processed"), dict) else {}
+    # A parser whose console is a summary (core: the stamp's ``console``,
+    # declared by its wrapper, tools.eztools._stamp_files) put no record of
+    # a file in front of the model: the files its stamp names, written to
+    # an output, are processed, not read, until a row of that output is
+    # shown (the folder rule, for one file). The token's whole resolution
+    # leaves ``content`` (its identities, its in-image path, its mount
+    # path). A file the stamp counts 0 rows for under no filter was shown
+    # whole (it holds nothing) and stays read.
+    summary = content_tool and stamp.get("console") == "summary" and bool(stamp.get("output"))
+    moved: set = set()
+    for f in stamp.get("files") or []:
         n = r.name(str((f or {}).get("path") or ""))
         if not n.folder:                   # a report names files; a folder in it credits nothing
-            processed |= n.ids | n.paths
+            processed |= then(n) | n.paths
             named.update(p for k, p in n.ids | n.paths if k == "file")
+            if summary and not ((f or {}).get("rows") == 0 and not stamp.get("filter")):
+                moved |= then(n) | n.paths
+    for res in resolved if moved else ():
+        if res & moved:
+            content -= res
+            processed |= res
     return {"content": frozenset(content), "processed": frozenset(processed),
             "listed": frozenset(listed - content), "folder": frozenset(folder), "folders": frozenset(folders),
             "images": frozenset(images), "cut": tuple(cut)}
@@ -671,15 +879,25 @@ def _call_reads(r: Resolver, entry: dict, args: Optional[dict], named: Optional[
 
 def record_extraction(case_dir: str | os.PathLike, entry: dict, args: Optional[dict],
                       reads: dict[str, Any], call_id: Any) -> bool:
-    """Register the file an icat wrote as a copy of the entry it read, so a
-    later read of the file reads that entry: the call's command is an icat
-    of one object, its reads name one entry, its one output is a file in
-    the case of the entry's size (a slack read, a cut write or a transform
-    of another size is no copy), stored with its sha256 (or, above the
-    per-file input bound, by its size alone). The caller says
-    the call succeeded. Returns whether a copy was registered."""
+    """Register what a Sleuth Kit extraction wrote as a copy of the entry it
+    read, so a later read of the copy reads that entry: the call's command
+    names one object (_tsk_object), its reads name one entry, and its one
+    output is inside the case (the case directory itself is no output: it
+    holds the evidence and the mounts). A directory entry's output is the
+    folder a recover of allocated files only wrote: every file in it is
+    tied to its entry (contents_index.record_folder_copy). The folder
+    itself is no copy: the call chose it, it can hold other files and
+    receive more, so it never names the directory and never serves a later
+    read of it. A recover that writes deleted files registers nothing: a
+    deleted file lands on the path a live one holds in the index. A file
+    entry's output is a file of the entry's size (a slack read, a cut write
+    or a transform of another size is no copy), stored with its sha256 (or,
+    above the per-file input bound, by its size alone). A folder for a file
+    entry or a file for a directory entry is no copy. The caller says the
+    call succeeded. Returns whether a copy was registered."""
     from core import contents_index as ci
-    if not case_dir or not ci.copy_provenance_on() or not _ICAT_RE.search(" " + str(entry.get("cmd") or "") + " "):
+    cmd = str(entry.get("cmd") or "")
+    if not case_dir or not ci.copy_provenance_on() or _tsk_object(cmd) is None:
         return False
     ids = [t[1] for t in reads.get("content") or () if t and t[0] == "entry"]
     from core.paths import output_paths
@@ -688,25 +906,33 @@ def record_extraction(case_dir: str | os.PathLike, entry: dict, args: Optional[d
         return False
     root = Path(case_dir)
     rel = _rel(root, outs[0])
-    if not rel or os.path.isabs(rel) or rel.startswith("..") or not (root / rel).is_file():
+    if not rel or os.path.isabs(rel) or rel.startswith(".."):
+        return False
+    # Strictly inside the case, by the real path (core.paths.is_inside's
+    # reading of an output): the case directory itself, as ".", as
+    # "analysis/.." or through a link, holds the evidence and the mounts.
+    if not os.path.realpath(root / rel).startswith(os.path.realpath(root) + os.sep):
         return False
     con = ci._connect(root)
     if con is None:
         return False
     try:
-        row = con.execute("SELECT size FROM entries WHERE id = ?", (int(ids[0]),)).fetchone()
+        row = con.execute("SELECT size, is_dir FROM entries WHERE id = ?", (int(ids[0]),)).fetchone()
     finally:
         con.close()
-    size = (root / rel).stat().st_size
-    if row is None or row[0] is None or int(row[0]) != size:
+    if row is None:
         return False
     cid = int(call_id) if str(call_id or "").isdigit() else None
-    # The hash costs a read of the whole file inside the tool call: above the
-    # per-file input bound the copy is registered by its size alone, and the
-    # record says so (ci.SIZE_ONLY).
-    from core.input_scale import MAX_FILE_BYTES
-    sha = ci.file_sha256(root / rel) if size <= MAX_FILE_BYTES else ci.SIZE_ONLY
-    ci.record_copy(root, str(root / rel), int(ids[0]), cid, size, sha)
+    if row[1]:
+        if not _recovers_allocated_only(cmd) or not (root / rel).is_dir():
+            return False
+        return ci.record_folder_copy(root, str(root / rel), int(ids[0]), cid, whole=False) > 0
+    if not (root / rel).is_file():
+        return False
+    size = (root / rel).stat().st_size
+    if row[0] is None or int(row[0]) != size:
+        return False
+    ci.record_copy(root, str(root / rel), int(ids[0]), cid, size)     # hashed there, within the per-file bound
     return True
 
 
@@ -716,3 +942,18 @@ def reset_cache() -> None:
         _NAMES.clear()
         _READS.clear()
         _COPIES_AT.clear()
+
+
+def copies_rewritten() -> None:
+    """A registered copy's path was written again in this process
+    (core.provenance.record_outputs saw the change): the copies table keeps
+    its row, so the names resolved from it stand in the memos until told.
+    The epoch moves every memo keyed by a Resolver's generation (_NAMES
+    here, work_order._TARGETS). The reads memo stands: a recorded call read
+    what the path held when it began, which a later write does not change
+    (_call_reads), and a call after the write is not in the memo yet. The
+    copy counts (_COPIES_AT) hold: no row moved."""
+    global _EPOCH
+    with _LOCK:
+        _EPOCH += 1
+        _NAMES.clear()

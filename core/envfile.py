@@ -33,6 +33,10 @@ save_secret_value()) to land as one atomic unit.
 """
 from __future__ import annotations
 
+# Standard library only at import, and no import from this package:
+# bin/atlas-secret loads this file by its path, with whatever python3 the
+# host has, to write through set_values. Anything else is imported where it
+# is used (read_values).
 import fcntl
 import io
 import os
@@ -49,14 +53,29 @@ _KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def unsafe_value(value: str) -> str | None:
-    """Why ``value`` cannot be one line of the env file, or None. A line is
-    read with str.splitlines, here and by python-dotenv's reader, which
-    breaks on more than CR and LF: every character of Unicode category Cc
-    (C0, DEL, C1, U+0085 among them), Zl (U+2028) or Zp (U+2029). A value
-    holding one would come back as a second assignment."""
-    for ch in str(value):
+    """Why ``value`` cannot be written to the env file, or None: it holds
+    something a reader of the file splits or rewrites whatever way the line
+    is spelled. The reason never repeats the value, a secret on most paths.
+
+    A line is read with str.splitlines, here and by python-dotenv's reader,
+    which breaks on more than CR and LF: every character of Unicode category
+    Cc (C0, DEL, C1, U+0085 among them), Zl (U+2028) or Zp (U+2029). A value
+    holding one would come back as a second assignment.
+
+    ``${`` is the env loader's variable syntax: python-dotenv replaces
+    ``${NAME}`` and ``${NAME:-default}`` with the variable or the default,
+    unquoted and inside either kind of quote, and has no escape for it, so
+    the process would start with another value than the one saved. This is
+    the file format's syntax, not a rule about what a value means. It is
+    matched as the two characters, so an unclosed ``${``, which the loader
+    leaves alone, is refused as well; a ``$`` with no brace after it is read
+    literally by the loader and by systemd, and stays allowed."""
+    value = str(value)
+    for ch in value:
         if unicodedata.category(ch) in ("Cc", "Zl", "Zp"):
             return f"it holds the control or line-break character U+{ord(ch):04X}"
+    if "${" in value:
+        return "it holds '${', which the env loader reads as a variable"
     return None
 
 
@@ -168,13 +187,17 @@ def _line(key: str, value: str) -> str:
     EnvironmentFile and docker compose's env_file. A value the plain form
     would change goes in double quotes: whitespace at either end (stripped:
     an auth prefix "Token " would load as "Token"), a quote at the start
-    (read as quoting), a '#' after whitespace (read as a comment). Inside,
+    (read as quoting), a '#' after whitespace (read as a comment), a
+    backslash anywhere (unquoted, systemd drops it, and joins the next line
+    onto a line that ends in one). What no spelling protects is refused
+    before this is reached (unsafe_value). Inside,
     only backslash and double quote are escaped, the two escapes all three
     readers decode alike; the escaped backslash also keeps python-dotenv from
     decoding a backslash sequence of the value (n, t) as a control character.
     Not single quotes: systemd and compose read them literally, while
     python-dotenv decodes two escapes in them."""
-    if value == value.strip() and value[:1] not in ("'", '"') and not re.search(r"\s#", value):
+    if (value == value.strip() and value[:1] not in ("'", '"') and "\\" not in value
+            and not re.search(r"\s#", value)):
         return f"{key}={value}"
     return f'{key}="' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -256,10 +279,17 @@ def save_secret_value(repo_root: str | os.PathLike, env_path: str | os.PathLike,
 
     Whitespace at either end of ``value`` is a paste's, never the key's: it
     is dropped, and a value of whitespace only stores nothing.
+
+    A value the env file cannot hold (unsafe_value) raises ValueError before
+    anything is stored, on the keyring route as well: a keyring save can
+    fall back to the env file, so a value must not be storable on one
+    machine and refused on the next, and the keyring helper reads the
+    secret as one line of its input.
     """
     value = value.strip()
     if not value:
         return {"stored": "skip"}
+    _check_updates({key_var: value})
     if store_in == "keyring":
         secret_script = str(Path(repo_root) / "bin" / "atlas-secret")
         try:

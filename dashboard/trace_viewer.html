@@ -131,16 +131,16 @@
   }
 
   /* Type pills the entry renderers emit, in the shared palette. */
-  .pill.tool { background: rgba(138,147,166,.15); color: var(--neutral); }
-  .pill.reason { background: rgba(91,157,255,.15); color: var(--accent); }
-  .pill.dair { background: rgba(180,140,255,.16); color: var(--partial); }
+  .pill.tool { background: rgba(138,147,166,.12); color: var(--neutral); }
+  .pill.reason { background: rgba(91,157,255,.14); color: var(--accent); }
+  .pill.dair { background: rgba(180,140,255,.14); color: var(--partial); }
   .pill.finding-confirmed { background: rgba(242,109,109,.15); color: var(--conf-confirmed); }
   .pill.finding-likely { background: rgba(240,160,78,.15); color: var(--conf-likely); }
   .pill.finding-suspected { background: rgba(240,210,78,.15); color: var(--conf-suspected); }
   .pill.finding-unconfirmed { background: rgba(138,147,166,.15); color: var(--conf-unconfirmed); }
   .pill.self-correction { background: rgba(240,179,78,.15); color: var(--warn); }
   .pill.curiosity { background: rgba(55,201,142,.14); color: var(--ok); }
-  .pill.narration { background: rgba(138,147,166,.10); color: var(--fg-2); }
+  .pill.narration { background: rgba(138,147,166,.10); }
   .pill.error { background: rgba(242,109,109,.15); color: var(--bad); }
   .chip-link {
     display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; border-radius: 999px;
@@ -207,9 +207,9 @@
         <div class="f-sub" id="fig-gates-sub"></div>
       </div>
       <div class="band-cell">
-        <div class="f-v" id="metric-tokens" title="Total LLM tokens for this case (agent + reason/DAIR)">—</div>
-        <div class="f-l">Tokens</div>
-        <div class="f-sub">whole case, incl. reasoning</div>
+        <div class="f-v" id="metric-tokens" title="LLM tokens of this run, every role">—</div>
+        <div class="f-l">Tokens, this run</div>
+        <div class="f-sub" id="metric-tokens-sub"></div>
       </div>
     </div>
     <details class="band-chart" id="chart-fold" open>
@@ -288,9 +288,12 @@
 const State = {
   traceUrl: null,
   caseId: '',
-  // Set once /api/tokens returns a real total; from then on the trace-only
-  // sum stops writing the metric. See the fallback in load().
+  // True while the usage ledger's last answer is shown; the loaded trace's
+  // sum (traceTokens) writes the metric only while it is false. See
+  // refreshCaseTokens.
   tokensFromApi: false,
+  tokensLast: null,       // { caseDir, data }: the ledger's last answer
+  traceTokens: null,
   entries: [],
   entriesById: new Map(),
   phaseBlocks: [],
@@ -1414,24 +1417,16 @@ function updateIrVelocityMetrics(entries) {
     el.textContent = _fmtDuration(lastTs - firstTs);
     el.classList.add('fired');
   }
-  // Trace-only placeholder, shown ONLY until /api/tokens answers once. It
-  // counts just the loaded trace; the API counts the whole case (agent
-  // transcripts + reason/DAIR), so the two legitimately disagree by an order
-  // of magnitude. Both used to write this metric on the same 2s interval,
-  // which made it flip between the two totals forever.
-  if (!State.tokensFromApi) {
-    let tin = 0, tout = 0;
-    for (const e of entries) {
-      tin += Number(e.input_tokens) || 0;
-      tout += Number(e.output_tokens) || 0;
-    }
-    if (tin + tout > 0) {
-      updateTokenMetric({ input_tokens: tin, output_tokens: tout, total_tokens: tin + tout });
-    }
+  let tin = 0, tout = 0;
+  for (const e of entries) {
+    tin += Number(e.input_tokens) || 0;
+    tout += Number(e.output_tokens) || 0;
   }
+  State.traceTokens = { input_tokens: tin, output_tokens: tout };
+  showTraceTokens('the usage ledger has not answered yet');
 }
 function _fmtTokens(n) {
-  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (!Number.isFinite(n) || n < 0) return '—';
   if (n < 1000) return String(Math.round(n));
   if (n < 1_000_000) {
     const k = n / 1000;
@@ -1440,28 +1435,58 @@ function _fmtTokens(n) {
   const m = n / 1_000_000;
   return (m < 10 ? m.toFixed(2) : m.toFixed(1)).replace(/\.?0+$/, '') + 'M';
 }
-function updateTokenMetric(tok) {
+// The Tokens figure. The usage ledger (/api/tokens) is the source: its
+// answer, a zero included, is shown from the first one on; the value is the
+// run .atlas/run_status.json names, the sub-line every command recorded in
+// this folder. An answer without `ledger` is a ledger answer; without a
+// `run` id there is no run yet. A failed poll keeps the same folder's last
+// ledger answer, marked as not updating. The loaded trace's own sum is only
+// a placeholder while the folder has no ledger answer (the API failed, or
+// the ledger could not be read): it misses the report and reviewer calls
+// and a resumed trace spans earlier runs, so it is labelled as the trace's
+// sum.
+function _tokenFigure(t) {
+  const tin = Number(t && t.input_tokens) || 0;
+  const tout = Number(t && t.output_tokens) || 0;
+  const total = Number(t && t.total_tokens) || tin + tout;
+  return { total, text: `in ${tin.toLocaleString()} · out ${tout.toLocaleString()} · total ${total.toLocaleString()}` };
+}
+function _setTokens(value, title, sub) {
   const el = document.getElementById('metric-tokens');
-  if (!el || !tok) return;
-  const total = Number(tok.total_tokens) || ((Number(tok.input_tokens) || 0) + (Number(tok.output_tokens) || 0));
-  const tin = Number(tok.input_tokens) || 0;
-  const tout = Number(tok.output_tokens) || 0;
-  if (total <= 0) {
-    el.textContent = '—';
-    el.classList.remove('fired');
-    el.title = 'Total LLM tokens for this case (agent + reason/DAIR)';
+  const subEl = document.getElementById('metric-tokens-sub');
+  if (el) {
+    el.textContent = value;
+    el.title = title;
+    if (value === '—') el.classList.remove('fired'); else el.classList.add('fired');
+  }
+  if (subEl) subEl.textContent = sub;
+}
+function showTraceTokens(why) {
+  if (State.tokensFromApi) return;
+  const t = _tokenFigure(State.traceTokens);
+  _setTokens(t.total > 0 ? _fmtTokens(t.total) : '—',
+    `Sum of the loaded trace (${why})\n${t.text}\n` +
+    `The trace holds no report or reviewer calls; a resumed trace spans earlier runs.`,
+    'trace sum, not the ledger');
+}
+function updateTokenMetric(data, failed = '') {
+  State.tokensFromApi = true;
+  const folder = _tokenFigure(data);
+  const run = data.run && typeof data.run === 'object' && data.run.run_id ? data.run : null;
+  const sub = failed ? 'last ledger answer, not updating'
+    : `all commands in this folder: ${_fmtTokens(folder.total)}`;
+  const folderLine = `All commands recorded in this folder: ${folder.text}`
+    + (failed ? `\nLast answer of the usage ledger; ${failed}` : '');
+  if (!run) {
+    _setTokens('—', `No run yet in this folder\n${folderLine}`, sub);
     return;
   }
-  el.textContent = _fmtTokens(total);
-  el.classList.add('fired');
-  el.title = `Total tokens consumed for this case\n` +
-    `in ${_fmtTokens(tin)} (${tin.toLocaleString()}) · ` +
-    `out ${_fmtTokens(tout)} (${tout.toLocaleString()}) · ` +
-    `total ${total.toLocaleString()}\n` +
-    `(agent transcripts + reason/DAIR in the execution log)`;
+  const r = _tokenFigure(run);
+  _setTokens(_fmtTokens(r.total),
+    `LLM tokens of run ${run.run_id} in this folder, every role\n${r.text}\n${folderLine}`, sub);
 }
 async function refreshCaseTokens() {
-  // Prefer case folder from picker / ?trace= so totals are case-wide, not
+  // Prefer case folder from picker / ?trace= so totals are the folder's, not
   // only the currently loaded trace file.
   const params = new URLSearchParams(window.location.search);
   const trace = params.get('trace') || State.traceUrl || '';
@@ -1470,18 +1495,26 @@ async function refreshCaseTokens() {
   if (m) caseDir = m[1];
   if (!caseDir && window.AtlasShell) caseDir = AtlasShell.activeCase() || '';
   if (!caseDir) return;
+  let data = null;
   try {
-    const data = await AtlasShell.fetchJson(
+    data = await AtlasShell.fetchJson(
       `/_dashboard/api/tokens?case=${encodeURIComponent(caseDir)}`,
       { cache: 'no-store' },
     );
-    const total = Number(data && data.total_tokens)
-      || ((Number(data && data.input_tokens) || 0) + (Number(data && data.output_tokens) || 0));
-    // An empty/zero answer is not authoritative -- keep showing the trace
-    // placeholder rather than blanking a number the analyst is watching.
-    if (total > 0) State.tokensFromApi = true;
+  } catch (_e) { data = null; /* API optional when opened via file:// */ }
+  if (data && typeof data === 'object' && data.ledger !== false) {
+    State.tokensLast = { caseDir, data };
     updateTokenMetric(data);
-  } catch (_e) { /* API optional when opened via file:// */ }
+    return;
+  }
+  const why = data ? 'the usage ledger could not be read' : 'the token API did not answer';
+  const last = State.tokensLast;
+  if (last && last.caseDir === caseDir) {
+    updateTokenMetric(last.data, why);
+    return;
+  }
+  State.tokensFromApi = false;
+  showTraceTokens(why);
 }
 // ── Data load ────────────────────────────────────────────────────────────────
 // Matches /<case>/analysis/<name>_trace.json (leading slash optional) — the

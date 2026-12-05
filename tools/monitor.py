@@ -26,12 +26,12 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 
 from core import output_safe
 from response import policy as response_policy
 
-mcp = FastMCP("monitor")
+mcp = ToolServer("monitor")
 
 CASES_ROOT = Path(os.environ.get("ATLAS_CASES_ROOT") or os.path.expanduser("~/cases"))
 

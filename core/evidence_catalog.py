@@ -98,13 +98,43 @@ def evidence_id_for(rel_path: str, content_sha256: str) -> str:
     return f"ev_{h}"
 
 
+_DIGESTS = ("md5", "sha1", "sha256")
+
+
+def file_digests(path: str | os.PathLike,
+                 names: tuple[str, ...] = _DIGESTS) -> tuple[dict[str, str], int]:
+    """The hex digest of ``path``'s bytes under each hashlib name in
+    ``names``, from one read, and the number of bytes the read got. The one
+    digest loop of the catalog and tools.hashing.hash_file. Serial: on
+    storage faster than about 150 MiB/s the three hashers, not the disk,
+    bound the read; hashers in threads would lift that limit."""
+    hashers = [hashlib.new(n) for n in names]
+    size = 0
+    with open(path, "rb") as fh:
+        while block := fh.read(1024 * 1024):
+            for h in hashers:
+                h.update(block)
+            size += len(block)
+    return {n: h.hexdigest() for n, h in zip(names, hashers)}, size
+
+
 def fingerprint_file(
     abs_path: Path,
     *,
     force_full: bool = False,
+    set_bytes: int = 0,
+    digests: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Return size/mtime/inode + content hash (full or sampled), and when the
-    hash was taken (``hashed_at_ns``, read by the reuse check)."""
+    hash was taken (``hashed_at_ns``, read by the reuse check).
+
+    The size cap is compared with ``set_bytes`` when that is larger: the
+    whole split image the file is a segment of, so every segment of an
+    over-cap set is sampled. A full read computes sha256 alone, unless
+    ``digests`` is given: then it computes md5 and sha1 in the same read and
+    fills ``digests`` with the three, the ``bytes`` it read and the stat
+    before and after it (``stat``, ``stat_after``, None when the file is
+    gone): what the scan needs to seed the hash cache."""
     hashed_at_ns = time.time_ns()
     st = abs_path.stat()
     size = int(st.st_size)
@@ -115,7 +145,7 @@ def fingerprint_file(
         max_bytes = int(_FULL_HASH_MAX_GB) * 1024 * 1024 * 1024
     mode = "full"
     digest = hashlib.sha256()
-    if (not force_full) and max_bytes and size > max_bytes:
+    if (not force_full) and max_bytes and max(size, set_bytes) > max_bytes:
         mode = "sampled"
         # Head + mid + tail samples (64 MiB total budget)
         chunk = 8 * 1024 * 1024
@@ -128,15 +158,18 @@ def fingerprint_file(
             fh.seek(tail)
             digest.update(fh.read(chunk))
             digest.update(f"|size={size}|sampled".encode())
+        content = digest.hexdigest()
     else:
-        with open(abs_path, "rb") as fh:
-            while True:
-                block = fh.read(1024 * 1024)
-                if not block:
-                    break
-                digest.update(block)
+        hexes, nread = file_digests(abs_path, _DIGESTS if digests is not None else ("sha256",))
+        content = hexes["sha256"]
+        if digests is not None:
+            try:
+                after: Optional[os.stat_result] = abs_path.stat()
+            except OSError:
+                after = None
+            digests.update(hexes, bytes=nread, stat=st, stat_after=after)
     return {
-        "content_sha256": digest.hexdigest(),
+        "content_sha256": content,
         "size": size,
         "mtime_ns": mtime_ns,
         "inode": inode,
@@ -184,14 +217,74 @@ def _reused_fingerprint(abs_path: Path, prev: dict[str, Any] | None) -> dict[str
     return out
 
 
+def _dir_identity(path: str) -> tuple[int, int] | str:
+    """What tells one directory from another on a walk (raises OSError).
+
+    ``(st_dev, st_ino)`` while the filesystem reports an inode number. A zero
+    ``st_ino`` identifies nothing (``os.stat``'s contract: unique only when
+    non-zero), and every directory of such a tree would equal its parent, so
+    there the real path stands in: still equal for a link back up the tree,
+    never equal for a plain subdirectory.
+    """
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino) if st.st_ino else os.path.realpath(path)
+
+
 def iter_evidence_files(case_dir: str | os.PathLike) -> Iterator[tuple[str, Path]]:
-    """Yield (relative_posix_path, absolute_path) under evidence/."""
+    """Yield (relative_posix_path, absolute_path) under evidence/.
+
+    Links are followed: that is how a collection of any size is attached.
+    The walk is bounded by identity on its own path, not by a global seen
+    set: a child directory whose identity (``_dir_identity``) is already that
+    of a directory on the walk path from ``evidence/`` down to it is a
+    re-entry (a link or bind mount back up the tree) and is pruned. The
+    kernel only bounds one path at 40 links, so without this a loop with
+    fan-out walks k^40 directories and a plain loop repeats every file 41
+    times. Two links to one attached collection are not a re-entry and both
+    stay catalogued under their own ``rel``; a link to a sibling inside
+    ``evidence/`` is followed, and its files collapse onto the sibling's
+    resolved ``rel``, which is yielded once. Outside the case ``rel`` is the
+    unresolved path, so aliases inside a collection attached by link are
+    each yielded under their own path.
+    """
     root = Path(case_dir).resolve()
     ev = root / "evidence"
     if not ev.is_dir():
         return
+    ev_s = str(ev)
+    keys: dict[str, tuple[int, int] | str] = {}
+    try:
+        keys[ev_s] = _dir_identity(ev_s)
+    except OSError:
+        return
+    yielded: set[str] = set()
     for dirpath, dirnames, filenames in os.walk(ev, followlinks=True):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIR_NAMES]
+        if dirpath not in keys:          # never admitted below: not descended
+            dirnames[:] = []
+            continue
+        on_path = {keys[dirpath]}
+        p = dirpath
+        while p != ev_s:
+            parent = os.path.dirname(p)
+            if parent == p:
+                break
+            p = parent
+            if p in keys:
+                on_path.add(keys[p])
+        keep = []
+        for d in dirnames:
+            if d in _SKIP_DIR_NAMES:
+                continue
+            child = os.path.join(dirpath, d)
+            try:
+                key = _dir_identity(child)
+            except OSError:
+                continue
+            if key in on_path:
+                continue
+            keys[child] = key
+            keep.append(d)
+        dirnames[:] = keep
         for name in filenames:
             if any(name.endswith(suf) for suf in _SKIP_SUFFIXES):
                 continue
@@ -208,6 +301,9 @@ def iter_evidence_files(case_dir: str | os.PathLike) -> Iterator[tuple[str, Path
             except ValueError:
                 # Symlink escaped case — still track with abs path key
                 rel = abs_p.as_posix()
+            if rel in yielded:           # an in-case alias of a yielded file
+                continue
+            yielded.add(rel)
             yield rel, abs_p
 
 
@@ -299,8 +395,20 @@ def _may_follow(path: str, case_root_real: str) -> bool:
 def iter_case_files(
     case_dir: str | os.PathLike,
     subdirs: tuple[str, ...] = ("evidence", "analysis", "exports"),
+    cut: Optional[list] = None,
+    dirs: Optional[list] = None,
 ) -> Iterator[tuple[str, Path]]:
     """Yield (relative_posix_path, absolute_path) across the case's own dirs.
+
+    ``cut``: a list the walk appends each directory to whose files it left
+    out past ``MAX_CASE_FILES``. A caller that reads an absent file as "the
+    case does not hold it" needs to know the walk was whole.
+
+    ``dirs``: a list the walk appends ``(dirpath, st_mtime_ns, listing)`` to
+    for every directory it enters, empty ones included; ``listing`` is
+    ``hash(frozenset(names))`` of all the directory's entries, the skipped
+    ones too (``os.listdir``'s names). A caller that keeps what the walk
+    found compares them to tell whether the tree changed under it.
 
     The multi-directory sibling of ``iter_evidence_files``: extracted
     artifacts under ``analysis/`` are as searchable as the originals under
@@ -314,10 +422,14 @@ def iter_case_files(
     so a check built on it reports an empty case on a symlinked KAPE
     collection.
 
-    Unlike the bare ``os.walk(followlinks=True)`` elsewhere in this module,
-    this one is cycle-safe: a symlink loop under a case dir would otherwise
-    walk forever, and a run that hangs inside a scan is indistinguishable
-    from a wedged tool call.
+    Both link-following walks in this module end on a link loop, by different
+    mechanisms. The evidence catalog walk prunes a directory whose identity
+    is already on its own walk path, so two links to one collection both stay
+    listed. This walk keeps one identity set per subdir (a second path to a
+    directory is dropped), follows only what ``_may_follow`` allows and stops
+    descending past ``MAX_CASE_FILES``, because it bounds a search, not a
+    catalogue: a run that hangs inside a scan is indistinguishable from a
+    wedged tool call.
     """
     root = Path(case_dir)
     try:
@@ -341,6 +453,8 @@ def iter_case_files(
                 dirnames[:] = []
                 continue
             seen_dirs.add(key)
+            if dirs is not None:
+                dirs.append((dirpath, st.st_mtime_ns, hash(frozenset((*dirnames, *filenames)))))
             dirnames[:] = [
                 d for d in dirnames
                 if d not in _SKIP_DIR_NAMES
@@ -353,6 +467,8 @@ def iter_case_files(
                 # A link into a multi-million-file share is not a case; stop
                 # rather than turn every scan into a wedge.
                 dirnames[:] = []
+                if cut is not None:
+                    cut.append(dirpath)
                 continue
             for name in filenames:
                 if name.startswith(".") or any(
@@ -370,6 +486,82 @@ def iter_case_files(
 _PROGRESS_SECONDS = 2.0
 
 
+def _is_media(case_dir: str | os.PathLike, rel: str, abs_p: Path, ctx: dict[str, Any]) -> bool:
+    """Whether the evidence classifier calls the file disk or memory media,
+    asked before the scan reads it: only such a file is read for the three
+    digests that seed the hash cache. For a raw-suffixed or dump name the
+    classifier reads the file's head, one small read of a file read next;
+    every other name is judged by its shape. A loose file gets sha256 alone:
+    one cache row per small file would grow the cache every Atlas process
+    shares. Never raises; False on any error."""
+    try:
+        if "kinds" not in ctx:
+            from core.evidence_profile import classify_path, known_kinds
+            ctx["classify"], ctx["kinds"] = classify_path, known_kinds(Path(case_dir).resolve())
+        return ctx["classify"](abs_p, ctx["kinds"].get(rel, "")) in ("disk", "memory")
+    except Exception:  # noqa: BLE001 - the cache is opportunistic
+        return False
+
+
+def _cache_seed(abs_p: Path, fp: dict[str, Any],
+                got: dict[str, Any]) -> Optional[tuple[str, dict[str, Any]]]:
+    """The hash-cache row (tools.hashing) of a disk or memory image the scan
+    just read in full (``_is_media``): the md5, sha1 and sha256 hash_file
+    would compute, under the key hash_file uses, so the custody preflight
+    and a later hash_file do not read the image again.
+
+    None unless the read vouches for the file as hash_file's own would: the
+    stat before and after it agree, every byte was read, and the last write
+    is well before the read (a file still being copied in is not seeded).
+    Never raises: the scan and its units stand without the cache."""
+    try:
+        before, after = got["stat"], got["stat_after"]
+
+        def ident(s: os.stat_result) -> tuple[int, ...]:
+            return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+        if (after is None or ident(before) != ident(after) or got["bytes"] != before.st_size
+                or before.st_mtime_ns >= fp["hashed_at_ns"] - _RACY_WINDOW_NS):
+            return None
+        from tools.hashing import _cache_key
+        hashed_at = datetime.fromtimestamp(fp["hashed_at_ns"] / 1e9, timezone.utc)
+        return _cache_key(before, os.path.abspath(str(abs_p))), {
+            "success": True, "size_bytes": got["bytes"],
+            **{n: got[n] for n in _DIGESTS},
+            "hashed_at": hashed_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    except Exception:  # noqa: BLE001 - the cache is opportunistic
+        return None
+
+
+def _image_set_bytes(files: list[tuple[str, Path]]) -> dict[str, int]:
+    """For each file of a split image among ``files`` (posix path), the
+    bytes of its whole set. Sets are formed as the coverage ledger forms
+    them (core.evidence_items._head: EWF, L01 and S01 continuations, raw
+    `.002` and on, VMDK extents; digit extensions only, so an EWF set past
+    `.E99` counts its first 99 segments). A split archive is left out: it
+    is a set of files, not an image. A file that cannot be statted adds 0."""
+    from core.evidence_items import _head, _kind
+    present = {abs_p.as_posix() for _rel, abs_p in files}
+    members: dict[str, list[str]] = {}
+    for name in present:
+        head = _head(name, present)
+        if head:
+            members.setdefault(head, [head]).append(name)
+    out: dict[str, int] = {}
+    for head, names in members.items():
+        if _kind(head, "", True) == "archive":
+            continue
+        total = 0
+        for name in names:
+            try:
+                total += os.stat(name).st_size
+            except OSError:
+                pass
+        out.update(dict.fromkeys(names, total))
+    return out
+
+
 def scan_evidence(
     case_dir: str | os.PathLike,
     *,
@@ -383,6 +575,13 @@ def scan_evidence(
     since (``_reused_fingerprint``) keeps that fingerprint instead of being
     read again: a rerun over a large unchanged evidence set costs a stat per
     file, not hours of hashing. ``force_full_hash`` reads every file, in full.
+
+    The size cap counts per image set: every segment of a split image whose
+    segments together exceed it gets a sampled fingerprint (the sets the
+    coverage ledger forms, core.evidence_items._head; a split archive is a
+    set of files and keeps the cap per file). A disk or memory
+    image read in full seeds the hash cache with its three digests
+    (``_cache_seed``), saved once after the walk.
 
     ``progress(done, total, done_bytes, total_bytes)``, when given, hears
     where the scan stands: before the first file, at most every
@@ -417,12 +616,20 @@ def scan_evidence(
         except Exception:  # noqa: BLE001 - a listener never stops the scan
             pass
 
+    set_bytes = {} if force_full_hash else _image_set_bytes(files)
+
     report(0)
     units: dict[str, dict[str, Any]] = {}
+    seeds: list[tuple[str, dict[str, Any]]] = []
+    seed_ctx: dict[str, Any] = {}
     for done, ((rel, abs_p), size) in enumerate(zip(files, sizes), 1):
+        got: dict[str, Any] = {}
         try:
-            fp = (_reused_fingerprint(abs_p, prev_by_path.get(rel))
-                  or fingerprint_file(abs_p, force_full=force_full_hash))
+            fp = _reused_fingerprint(abs_p, prev_by_path.get(rel))
+            if fp is None:
+                fp = fingerprint_file(abs_p, force_full=force_full_hash,
+                                      set_bytes=set_bytes.get(abs_p.as_posix(), 0),
+                                      digests=got if _is_media(case_dir, rel, abs_p, seed_ctx) else None)
         except OSError as e:
             units[f"ev_err_{hashlib.sha256(rel.encode()).hexdigest()[:12]}"] = {
                 "evidence_id": f"ev_err_{hashlib.sha256(rel.encode()).hexdigest()[:12]}",
@@ -439,8 +646,17 @@ def scan_evidence(
                 "parser_outputs": [],
                 **fp,
             }
+            row = _cache_seed(abs_p, fp, got) if got else None
+            if row:
+                seeds.append(row)
         done_bytes += size
         report(done)
+    if seeds:
+        try:
+            from tools.hashing import seed_hash_cache
+            seed_hash_cache(seeds)
+        except Exception:  # noqa: BLE001 - the scan stands without the cache
+            pass
     return units
 
 

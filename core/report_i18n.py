@@ -22,6 +22,8 @@ GLOSSARY: dict[str, dict[str, str]] = {
         'ind_frame_incident': 'Frame: incident on the owner\'s systems. Attacker rows are block and hunt items; the owner\'s own assets are listed under Scope, never as block items. Verify ownership before deploying a block item.',
         'ind_frame_subject': 'Frame: examination of the device of the person under investigation. There is no attacker side to block; the rows are the case\'s key identifiers, and provider-held resources carry a preservation request.',
         'ind_frame_neutral': 'Frame: neutral. The brief names no system owner: the rows are what the evidence shows, sided only where a finding\'s own basis states the side; values named without a side are listed for review.',
+        'ind_frame_evidence': "Frame: incident, established by the evidence (basis: {claims}, CONFIRMED with a supported evaluation and a value typed as the attacker's). The brief names no system owner: the systems the case's evidence comes from and those the brief lists are treated as the owner's, which the brief does not state. Attacker rows are block and hunt items; the owner's own assets are listed under Scope, never as block items.",
+        'ind_frame_evidence_lapsed': "Frame: incident, established by the evidence during the analysis (basis: {claims}). That basis no longer stands at CONFIRMED with a value typed as the attacker's, and the brief names no system owner: the rows and the owner-addressed measures recorded under the frame remain in this report.",
         'ind_counts': '{total} typed indicator(s) ({uses}); {affected} own asset(s) named in the findings; {review} prose-derived candidate(s) to review before use.',
         'ind_none': 'No typed indicator was recorded; {review} prose-derived candidate(s) await review before use.',
         'ind_see': 'The list with provenance is in `{md}`; the same rows for import are in `{csv}`.',
@@ -30,6 +32,7 @@ GLOSSARY: dict[str, dict[str, str]] = {
         'ind_block_none': 'No attacker indicator seen in this evidence stands for a block.',
         'ind_sighted_counts': '{hunt} hunt, {scope} scope, {review} seen elsewhere or unlocated (review), {named} named in findings without a stated role, {context} named but not seen (context, never exported{brief}); {marked} in published shared infrastructure.',
         'ind_sighted_brief': ', {n} by the brief',
+        'ind_disputed': 'Side disputed between findings, listed for review and on no block list until a finding settles it: {values}.',
         'ind_col_value': 'Value', 'ind_col_type': 'Type', 'ind_col_seen': 'Seen', 'ind_col_finding': 'Finding',
         'use_block': 'block', 'use_contain': 'contain', 'use_hunt': 'hunt', 'use_request': 'request',
         'use_identify': 'identify', 'use_scope': 'scope', 'use_review': 'review',
@@ -37,12 +40,21 @@ GLOSSARY: dict[str, dict[str, str]] = {
         'exec_next_steps': 'Next steps',
         'exec_no_step': 'no step recorded',
         'exec_more_steps': '+{n} more in Recommendations',
+        'exec_open_points': 'Not established (open review points)',
+        'exec_more_points': '+{n} more under Evidence Gaps',
         'response_none': 'No recommendations were recorded for this scope.',
-        'response_see_estate': 'Estate-wide measures are in the estate report.',
+        'response_also_covers': 'Also covers ({n})',
+        'response_steps_completed': '{n} investigative step(s) recorded during the run closed with their source (a request, a unit of evidence or a planned read that is no longer open) and are not listed.',
+        'response_see_estate': 'Steps for other hosts and for the case as a whole are in the case report{file}.',
+        'host_report_lead': ('This report covers host `{host}`: {n} finding(s) are recorded for it{tiers}. The questions '
+                             'of the case are answered from the findings of every host under "{answers}" below and in '
+                             'the case report (`{file}`).'),
         'response_prior_note': "Items marked 'from prior knowledge' rest on what the analyst told Atlas before any evidence was read, not on findings.",
         'response_examination_note': "This case is an examination after the fact. The owner's duties remain: each measure below applies to systems still in service, and only if the owner has not already taken it. A measure derived from the ATT&CK mitigation table is a lesson for the owner, not a first-hour step.",
         'response_suspect_note': "The device or image belongs to the person under investigation: no remediation is recommended to its owner. Where a measure is warranted, it is an investigative next step, a preservation or legal-process request, notification of an identified third party, or an escalation of ongoing harm.",
+        'response_subject_note': "The brief names the person under investigation and does not say whose device or image this is: it is examined as that person's, and no remediation is recommended to its owner. Where a measure is warranted, it is an investigative next step, a preservation or legal-process request, notification of an identified third party, or an escalation of ongoing harm.",
         'response_neutral_note': "The brief names no system owner: no side is assumed and no remediation is addressed to an owner; the steps say what to examine, preserve or request next.",
+        'response_evidence_note': "The brief names no system owner. The incident frame was established by the evidence during the analysis; the Indicators section names its basis and whether it still stands. The measures below address the owner of the systems the case's evidence comes from and of those the brief lists, whom the brief does not name; each applies only if that owner has not already taken it.",
         'response_state_done': 'done',
         'response_phase_contain': 'Contain',
         'response_phase_eradicate': 'Eradicate',
@@ -64,7 +76,7 @@ GLOSSARY: dict[str, dict[str, str]] = {
         'response_source_gap': 'from what is still open',
         "appendix": "8. Appendix",
         "answers": "Answers to the Investigation Questions",
-        "answer_depth": "Depth of analysis per host (decided/total)",
+        "answer_depth": "Depth of analysis per host (cheap and medium tiers, the hard tier apart)",
         "what_happened": "What happened",
         "why_it_matters": "Why it matters",
         "evidence": "Evidence",
@@ -84,11 +96,27 @@ GLOSSARY: dict[str, dict[str, str]] = {
         "relevance_answer": "Drawn from the findings that speak to this question — the task was still open when the report was written.",
         "no_questions": "No investigation questions were recorded for this case.",
         "answer_fallback": "Written from the linked findings without a model; the composed answer was not available.",
+        # What the model did not write of a narrative section (the class of
+        # why only; the provider's own text stays in the run records).
+        "narr_findings_unwritten": "No narrative from the model for {n} of {m} findings ({groups}); each is shown "
+                                   "with its recorded statement and reasoning.",
+        "narr_findings_all_unwritten": "No narrative from the model for any of the {m} findings ({why}); each is "
+                                       "shown with its recorded statement and reasoning.",
+        "narr_section_unwritten": "This section was not written by the model ({why}); it is compiled from the "
+                                  "recorded findings.",
+        "narr_why_declined": "the provider declined the request",
+        "narr_why_no_reply": "the model returned no text",
+        "narr_why_not_completed": "the reply was not completed",
+        "narr_why_unusable": "the reply could not be used",
+        "narr_why_not_asked": "not asked",
+        "narr_why_provider_unavailable": "the provider was not available",
+        "narr_why_stop_requested": "a stop was requested",
         "answer_part_unaddressed": "not addressed in the written answer",
         "answer_none_cite": "not established",
         "answer_part_cite": "analyst's note",
         "answer_value_cite": "indicator list",
         "answer_window_cite": "incident window",
+        "answer_view_cite": "incident map view",
         "ed_title": "Evidence not analysed",
         "ed_left": "left",
         "ed_partial": "partly read",
@@ -98,6 +126,8 @@ GLOSSARY: dict[str, dict[str, str]] = {
         "ed_refused": "pending, its leave did not hold: {why}",
         "ed_no_classes": "no content classes known",
         "ed_relevant": "marked to be read, not read",
+        "ed_unjudged": "reason not judged",
+        "ed_judge_none": "{n} leaves were refused because the leave judge gave no verdict",
         "ed_parsed": "{n} class(es) parsed into it, no row looked at: {labels}{filters}; query it",
         "ed_no_rows": "0 rows matched {filter}: {n} class(es): {labels}; parse without the filter, or leave it with "
                       "that reason",
@@ -116,34 +146,74 @@ GLOSSARY: dict[str, dict[str, str]] = {
         "ed_kind_empty": "every file of it appears empty (a code fact)",
         "ed_kind_no_reader": "no registered reader declares its format (a code fact)",
         "ed_depth_title": "Depth of analysis per host",
-        "ed_depth_lead": ("Per host, the content classes of each cost tier that were decided (read, partly read or "
-                          "left with a reason) out of those the host holds. Tiers come from the reading cost, not "
-                          "from a list of artefacts."),
+        "ed_depth_lead": ("Per host and cost tier, how far the content classes were taken: read, partly read, "
+                          "parsed with no row looked at, left on the model's judgement that they would not help, "
+                          "left on a fact of the evidence that was checked (outside the incident window or the "
+                          "scope, a duplicate, unreadable, content no reader parses, empty, no reader of its format), "
+                          "or open (neither read nor ruled out). Only a class that was read "
+                          "or left on a checked fact counts as analysed in depth. Tiers come from the reading "
+                          "cost, not from a list of artefacts."),
+        "ed_how_read": "{n} read", "ed_how_partly": "{n} partly read",
+        "ed_how_parsed": "{n} parsed with no row looked at",
+        "ed_how_judged": "{n} left on the model's judgement", "ed_how_fact": "{n} left on a checked fact",
+        "ed_how_open": "{n} open", "ed_how_hard": "hard tier",
+        "ed_how_more_hosts": "+{n} hosts", "ed_how_more_host": "+{n} host", "ed_how_no_host": "no host",
         "ed_tier_cheap": "cheap", "ed_tier_medium": "medium", "ed_tier_hard": "hard",
         "ed_no_host": "no host",
         "ed_undecided_title": "Evidence not decided",
-        "ed_undecided_lead": ("The run was stopped before these {n} content classes were read or ruled out; a "
-                              "person must decide."),
+        "ed_undecided_lead": ("These {n} content classes had been neither read nor ruled out when this report "
+                              "was written; a person must decide."),
         "answer_open_state": "open",
         "answer_also_cited": "Also cited, not linked to this question by the analyst:",
         "summary": "Summary",
         "assessment": "Assessment",
         "confidence": "Confidence",
         "under_review": "needs review",
+        "tier_limited_by": "limited by {fid}",
+        "tier_wording": "Wording: the text says {words}; the recorded confidence is {tier}.",
         "supporting_evidence": "Supporting Evidence",
         "trace": "Trace",
         "host": "Host",
         "mitre": "MITRE",
         "finding_id": "Finding ID",
         "statement": "Statement",
+        # Key Findings: the column that names a finding, the two groups of
+        # the table (each line says what the group is and how it is
+        # ordered), the findings a conclusion rests on, and the Host cell
+        # of a finding about more than three hosts or about none by name.
+        "finding_title": "Finding",
+        "rests_on": "Rests on",
+        "kf_conclusions": "Conclusions drawn from the findings, by number; each names the findings it rests on.",
+        "kf_findings": ("Findings, ordered by the When column: the first date and time each one states; "
+                        "those that state none come last."),
+        "hosts_n": "{n} hosts",
+        "hosts_estate": "estate-wide",
+        "hosts_line": "Hosts",
         "correlated": "correlated",
+        # An evidence line no cited call's output holds field by field: the
+        # analyst's words, never labelled as a record.
+        "analyst_note": "analyst's note",
+        # The mark of a timeline row's host no record placed: the finding's.
+        "host_of_finding": "finding",
+        # The word a reference carries when its finding is not printed in
+        # the document (core.finding_index.ref_label).
+        "ref_withdrawn": "withdrawn",
+        "ref_superseded": "superseded",
+        "ref_conflict": "in conflict",
+        "ref_case_report": "(case report)",
+        "ref_observation": "an observation",
+        "replaces_finding": "replaces",
         "unresolved": "unresolved",
         "projection_note": (
             "Projection from Current Investigation State. Not a source of truth."
         ),
         "key_findings_headers": "ID | Confidence | Host | Statement",
         "no_gaps": "No material evidence gaps recorded on current beliefs.",
-        "no_conflicts": "No open Conflict Findings in Current Investigation State.",
+        "no_conflicts": "No conflict between findings was recorded.",
+        "withdrawn_findings": "Withdrawn findings",
+        "withdrawn_word": "withdrawn",
+        "withdrawn_rows": "indicators withdrawn with it",
+        "withdrawn_more": "+{n} more",
         "stale_section": "Section stale — awaiting regeneration.",
         "missing_section": "Section not yet generated from Current Investigation State.",
     },
@@ -161,6 +231,8 @@ GLOSSARY: dict[str, dict[str, str]] = {
         'ind_frame_incident': 'Rahmen: Vorfall auf den Systemen des Eigentümers. Angreifer-Zeilen sind Sperr- und Suchpunkte; die eigenen Systeme des Eigentümers stehen unter Umfang, nie als Sperrpunkte. Vor dem Sperren die Zugehörigkeit prüfen.',
         'ind_frame_subject': 'Rahmen: Untersuchung des Geräts der beschuldigten Person. Es gibt keine Angreiferseite zum Sperren; die Zeilen sind die Schlüsselkennungen des Falls, und bei Anbietern gehaltene Ressourcen tragen ein Sicherungsersuchen.',
         'ind_frame_neutral': 'Rahmen: neutral. Der Auftrag nennt keinen Eigentümer des Systems: Die Zeilen sind, was die Beweise zeigen, einer Seite zugeordnet nur, wo die eigene Grundlage eines Befunds die Seite belegt; ohne Seite genannte Werte stehen zur Prüfung.',
+        'ind_frame_evidence': 'Rahmen: Vorfall, durch die Beweise begründet (Grundlage: {claims}, CONFIRMED mit gestützter Bewertung und einem dem Angreifer zugeordneten Wert). Der Auftrag nennt keinen Eigentümer des Systems: Die Systeme, aus denen die Beweise des Falls stammen, und die im Auftrag aufgeführten gelten als die des Eigentümers, was der Auftrag nicht aussagt. Angreifer-Zeilen sind Sperr- und Suchpunkte; die eigenen Systeme des Eigentümers stehen unter Umfang, nie als Sperrpunkte.',
+        'ind_frame_evidence_lapsed': 'Rahmen: Vorfall, während der Auswertung durch die Beweise begründet (Grundlage: {claims}). Diese Grundlage steht nicht mehr auf CONFIRMED mit einem dem Angreifer zugeordneten Wert, und der Auftrag nennt keinen Eigentümer des Systems: Die unter dem Rahmen erfassten Zeilen und an den Eigentümer gerichteten Maßnahmen bleiben in diesem Bericht.',
         'ind_counts': '{total} typisierte Indikator(en) ({uses}); {affected} eigene(s) System(e) in den Befunden benannt; {review} aus dem Wortlaut abgeleitete(r) Kandidat(en) vor Verwendung zu prüfen.',
         'ind_none': 'Kein typisierter Indikator wurde aufgezeichnet; {review} aus dem Wortlaut abgeleitete(r) Kandidat(en) warten auf Prüfung.',
         'ind_see': 'Die Liste mit Herkunft steht in `{md}`; dieselben Zeilen für den Import in `{csv}`.',
@@ -169,6 +241,7 @@ GLOSSARY: dict[str, dict[str, str]] = {
         'ind_block_none': 'Kein in diesen Beweismitteln gesehener Angreiferindikator steht für eine Sperre.',
         'ind_sighted_counts': '{hunt} Suche, {scope} Umfang, {review} anderswo oder ohne Ort gesehen (prüfen), {named} in Befunden ohne angegebene Rolle benannt, {context} benannt, aber nicht gesehen (Kontext, nie exportiert{brief}); {marked} in veröffentlichter geteilter Infrastruktur.',
         'ind_sighted_brief': ', {n} durch den Auftrag',
+        'ind_disputed': 'Seite zwischen Befunden strittig, zur Prüfung gelistet und auf keiner Sperrliste, bis ein Befund sie klärt: {values}.',
         'ind_col_value': 'Wert', 'ind_col_type': 'Typ', 'ind_col_seen': 'Gesehen', 'ind_col_finding': 'Befund',
         'use_block': 'sperren', 'use_contain': 'eindämmen', 'use_hunt': 'suchen', 'use_request': 'anfragen',
         'use_identify': 'identifizieren', 'use_scope': 'Umfang', 'use_review': 'prüfen',
@@ -176,12 +249,21 @@ GLOSSARY: dict[str, dict[str, str]] = {
         'exec_next_steps': 'Nächste Schritte',
         'exec_no_step': 'kein Schritt aufgezeichnet',
         'exec_more_steps': '+{n} weitere unter Maßnahmen',
+        'exec_open_points': 'Nicht belegt (offene Prüfpunkte)',
+        'exec_more_points': '+{n} weitere unter Beweislücken',
         'response_none': 'Für diesen Bereich wurden keine Maßnahmen aufgezeichnet.',
-        'response_see_estate': 'Estate-weite Maßnahmen stehen im Estate-Bericht.',
+        'response_also_covers': 'Umfasst außerdem ({n})',
+        'response_steps_completed': 'Im Lauf aufgezeichnete Ermittlungsschritte, die mit ihrer Quelle geschlossen wurden (eine Anfrage, eine Beweiseinheit oder ein geplanter Lesevorgang, die nicht mehr offen sind) und hier nicht aufgeführt sind: {n}.',
+        'response_see_estate': 'Schritte für andere Hosts und für den Fall als Ganzes stehen im Fallbericht{file}.',
+        'host_report_lead': ('Dieser Bericht behandelt den Host `{host}`: Für ihn sind {n} Befund(e) aufgezeichnet{tiers}. '
+                             'Die Fragen des Falls werden aus den Befunden jedes Hosts unter „{answers}“ weiter unten '
+                             'und im Fallbericht (`{file}`) beantwortet.'),
         'response_prior_note': "Mit 'aus Vorwissen' markierte Punkte beruhen auf dem, was der Analyst Atlas vor der Auswertung mitgeteilt hat, nicht auf Befunden.",
         'response_examination_note': "Dieser Fall ist eine nachträgliche Untersuchung. Die Pflichten des Eigentümers bleiben bestehen: Jede Maßnahme unten gilt für noch betriebene Systeme und nur, soweit der Eigentümer sie nicht bereits getroffen hat. Eine aus der ATT&CK-Mitigationstabelle abgeleitete Maßnahme ist eine Lehre für den Eigentümer, kein Schritt der ersten Stunde.",
         'response_suspect_note': "Das Gerät oder Abbild gehört der beschuldigten Person: Dem Eigentümer wird keine Bereinigung empfohlen. Soweit eine Maßnahme angezeigt ist, ist sie ein nächster Ermittlungsschritt, ein Sicherungs- oder Rechtshilfeersuchen, die Benachrichtigung eines identifizierten Dritten oder die Eskalation eines andauernden Schadens.",
+        'response_subject_note': "Der Auftrag nennt die beschuldigte Person und sagt nicht, wem das Gerät oder Abbild gehört: Es wird als das dieser Person untersucht, und dem Eigentümer wird keine Bereinigung empfohlen. Soweit eine Maßnahme angezeigt ist, ist sie ein nächster Ermittlungsschritt, ein Sicherungs- oder Rechtshilfeersuchen, die Benachrichtigung eines identifizierten Dritten oder die Eskalation eines andauernden Schadens.",
         'response_neutral_note': "Der Auftrag nennt keinen Eigentümer des Systems: Es wird keine Seite angenommen und keine Bereinigung an einen Eigentümer gerichtet; die Schritte sagen, was als Nächstes zu untersuchen, zu sichern oder anzufordern ist.",
+        'response_evidence_note': "Der Auftrag nennt keinen Eigentümer des Systems. Der Vorfallsrahmen wurde während der Auswertung durch die Beweise begründet; der Abschnitt Indikatoren nennt seine Grundlage und ob sie noch besteht. Die Maßnahmen unten richten sich an den Eigentümer der Systeme, aus denen die Beweise des Falls stammen, und der im Auftrag aufgeführten, den der Auftrag nicht nennt; jede gilt nur, soweit dieser Eigentümer sie nicht bereits getroffen hat.",
         'response_state_done': 'erledigt',
         'response_phase_contain': 'Eindämmen',
         'response_phase_eradicate': 'Beseitigen',
@@ -203,7 +285,7 @@ GLOSSARY: dict[str, dict[str, str]] = {
         'response_source_gap': 'aus dem, was noch offen ist',
         "appendix": "8. Anhang",
         "answers": "Antworten auf die Untersuchungsfragen",
-        "answer_depth": "Analysetiefe je Host (entschieden/gesamt)",
+        "answer_depth": "Analysetiefe je Host (günstige und mittlere Stufe, die aufwendige Stufe gesondert)",
         "what_happened": "Was geschehen ist",
         "why_it_matters": "Warum es relevant ist",
         "evidence": "Beweise",
@@ -223,11 +305,25 @@ GLOSSARY: dict[str, dict[str, str]] = {
         "relevance_answer": "Aus den Feststellungen abgeleitet, die diese Frage betreffen — die Aufgabe war beim Schreiben des Berichts noch offen.",
         "no_questions": "Für diesen Fall wurden keine Untersuchungsfragen erfasst.",
         "answer_fallback": "Aus den verknüpften Feststellungen ohne Modell geschrieben; die verfasste Antwort stand nicht zur Verfügung.",
+        "narr_findings_unwritten": "Für {n} von {m} Feststellungen liegt kein Text des Modells vor ({groups}); "
+                                   "sie erscheinen mit ihrer aufgezeichneten Aussage und Begründung.",
+        "narr_findings_all_unwritten": "Für keine der {m} Feststellungen liegt ein Text des Modells vor ({why}); "
+                                       "sie erscheinen mit ihrer aufgezeichneten Aussage und Begründung.",
+        "narr_section_unwritten": "Dieser Abschnitt wurde nicht vom Modell geschrieben ({why}); er ist aus den "
+                                  "aufgezeichneten Feststellungen zusammengestellt.",
+        "narr_why_declined": "der Anbieter hat die Anfrage abgelehnt",
+        "narr_why_no_reply": "das Modell lieferte keinen Text",
+        "narr_why_not_completed": "die Antwort wurde nicht abgeschlossen",
+        "narr_why_unusable": "die Antwort war nicht verwendbar",
+        "narr_why_not_asked": "nicht angefragt",
+        "narr_why_provider_unavailable": "der Anbieter war nicht verfügbar",
+        "narr_why_stop_requested": "ein Stopp wurde angefordert",
         "answer_part_unaddressed": "in der verfassten Antwort nicht behandelt",
         "answer_none_cite": "nicht geklärt",
         "answer_part_cite": "Anmerkung des Analysten",
         "answer_value_cite": "Indikatorliste",
         "answer_window_cite": "Vorfallszeitraum",
+        "answer_view_cite": "Ansicht der Vorfallskarte",
         "ed_title": "Nicht analysierte Beweismittel",
         "ed_left": "nicht ausgewertet",
         "ed_partial": "teilweise gelesen",
@@ -237,6 +333,8 @@ GLOSSARY: dict[str, dict[str, str]] = {
         "ed_refused": "offen, das Zurücklassen hielt nicht: {why}",
         "ed_no_classes": "keine Inhaltsklassen bekannt",
         "ed_relevant": "zum Lesen vorgesehen, nicht gelesen",
+        "ed_unjudged": "Begründung nicht geprüft",
+        "ed_judge_none": "{n} Zurücklassungen wurden abgelehnt, weil die Begründungsprüfung kein Urteil gab",
         "ed_parsed": "{n} Klasse(n) darin geparst, keine Zeile angesehen: {labels}{filters}; abfragen",
         "ed_no_rows": "0 Zeilen passten zu {filter}: {n} Klasse(n): {labels}; ohne den Filter parsen oder mit "
                       "diesem Grund zuruecklassen",
@@ -255,27 +353,59 @@ GLOSSARY: dict[str, dict[str, str]] = {
         "ed_kind_empty": "alle Dateien erscheinen leer (vom Code festgestellt)",
         "ed_kind_no_reader": "kein registrierter Leser kennt das Format (vom Code festgestellt)",
         "ed_depth_title": "Analysetiefe je Host",
-        "ed_depth_lead": ("Je Host die Inhaltsklassen jeder Kostenstufe, die entschieden wurden (gelesen, teilweise "
-                          "gelesen oder mit Grund zurückgelassen), von denen, die der Host hält. Die Stufen folgen "
-                          "den Lesekosten, keiner Artefaktliste."),
+        "ed_depth_lead": ("Je Host und Kostenstufe, wie weit die Inhaltsklassen bearbeitet wurden: gelesen, "
+                          "teilweise gelesen, geparst ohne angesehene Zeile, nach Einschätzung des Modells "
+                          "zurückgelassen (würde nicht helfen), nach einer geprüften Tatsache der Beweismittel "
+                          "zurückgelassen (außerhalb des Vorfallszeitraums oder des Umfangs, ein Duplikat, nicht "
+                          "lesbar, Inhalt, den kein Parser liest, leer, kein Leser für das Format) oder offen "
+                          "(weder gelesen noch mit Grund ausgeschlossen). "
+                          "Nur eine gelesene oder nach geprüfter Tatsache "
+                          "zurückgelassene Klasse gilt als in der Tiefe analysiert. Die Stufen folgen den "
+                          "Lesekosten, keiner Artefaktliste."),
+        "ed_how_read": "{n} gelesen", "ed_how_partly": "{n} teilweise gelesen",
+        "ed_how_parsed": "{n} geparst ohne angesehene Zeile",
+        "ed_how_judged": "{n} nach Einschätzung des Modells zurückgelassen",
+        "ed_how_fact": "{n} nach geprüfter Tatsache zurückgelassen",
+        "ed_how_open": "{n} offen", "ed_how_hard": "aufwendige Stufe",
+        "ed_how_more_hosts": "+{n} weitere Hosts", "ed_how_more_host": "+{n} weiterer Host",
+        "ed_how_no_host": "kein Host",
         "ed_tier_cheap": "günstig", "ed_tier_medium": "mittel", "ed_tier_hard": "aufwendig",
         "ed_no_host": "kein Host",
         "ed_undecided_title": "Nicht entschiedene Beweismittel",
-        "ed_undecided_lead": ("Der Lauf wurde beendet, bevor diese {n} Inhaltsklassen gelesen oder mit Grund "
-                              "ausgeschlossen wurden; ein Mensch muss entscheiden."),
+        "ed_undecided_lead": ("Diese {n} Inhaltsklassen waren beim Schreiben dieses Berichts weder gelesen noch "
+                              "mit Grund ausgeschlossen; ein Mensch muss entscheiden."),
         "answer_open_state": "offen",
         "answer_also_cited": "Ebenfalls zitiert, vom Analysten dieser Frage nicht zugeordnet:",
         "summary": "Zusammenfassung",
         "assessment": "Bewertung",
         "confidence": "Konfidenz",
         "under_review": "in Prüfung",
+        "tier_limited_by": "begrenzt durch {fid}",
+        "tier_wording": "Wortlaut: der Text sagt {words}; die erfasste Konfidenz ist {tier}.",
         "supporting_evidence": "Unterstützende Beweise",
         "trace": "Nachweispfad",
         "host": "Host",
         "mitre": "MITRE",
         "finding_id": "Erkenntnis-ID",
         "statement": "Aussage",
+        "finding_title": "Befund",
+        "rests_on": "Beruht auf",
+        "kf_conclusions": ("Schlussfolgerungen aus den Befunden, nach Nummer; jede nennt die Befunde, "
+                           "auf denen sie beruht."),
+        "kf_findings": ("Befunde, geordnet nach der Spalte Wann: dem ersten Datum und der ersten Uhrzeit, die "
+                        "der jeweilige Befund nennt; Befunde ohne Zeitangabe stehen am Ende."),
+        "hosts_n": "{n} Hosts",
+        "hosts_estate": "gesamte Umgebung",
+        "hosts_line": "Hosts",
         "correlated": "korreliert",
+        "analyst_note": "Anmerkung des Analysten",
+        "host_of_finding": "Befund",
+        "ref_withdrawn": "zurückgezogen",
+        "ref_superseded": "ersetzt",
+        "ref_conflict": "im Konflikt",
+        "ref_case_report": "(Fallbericht)",
+        "ref_observation": "eine Beobachtung",
+        "replaces_finding": "ersetzt",
         "unresolved": "nicht aufgelöst",
         "projection_note": (
             "Projektion aus dem aktuellen Untersuchungszustand. "
@@ -283,7 +413,11 @@ GLOSSARY: dict[str, dict[str, str]] = {
         ),
         "key_findings_headers": "ID | Konfidenz | Host | Aussage",
         "no_gaps": "Keine wesentlichen Beweislücken bei aktuellen Erkenntnissen.",
-        "no_conflicts": "Keine offenen Konflikte im aktuellen Untersuchungszustand.",
+        "no_conflicts": "Es wurde kein Konflikt zwischen Befunden erfasst.",
+        "withdrawn_findings": "Zurückgezogene Befunde",
+        "withdrawn_word": "zurückgezogen",
+        "withdrawn_rows": "mit ihm zurückgezogene Indikatoren",
+        "withdrawn_more": "+{n} weitere",
         "stale_section": "Abschnitt veraltet — Regenerierung ausstehend.",
         "missing_section": (
             "Abschnitt noch nicht aus dem aktuellen Untersuchungszustand erzeugt."

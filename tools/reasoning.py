@@ -6,7 +6,7 @@ import json
 import threading
 from pathlib import Path
 
-from fastmcp import FastMCP
+from core.tool_server import ToolServer
 from core.envfile import env_int
 from core.paths import REASON_TIMEOUT
 from core.timeout import with_tool_timeout
@@ -28,7 +28,7 @@ _REASON_WATCHDOG = REASON_TIMEOUT + 30
 # One number for both makes the choice between them impossible.
 REASON_CONNECT_TIMEOUT = 15.0
 
-mcp = FastMCP("reasoning")
+mcp = ToolServer("reasoning")
 
 # ── Backend configuration ────────────────────────────────────────────────────
 # Supported: llmhub (when selected), openai-compat, and any provider
@@ -138,7 +138,7 @@ Tool names must use Atlas MCP format: namespace.tool and must come from the \
 Tool Capability Manifest. \
 Do not invent tool names outside this list.
 
-""" + format_tool_manifest_for_prompt(max_tools_per_capability=6)
+""" + format_tool_manifest_for_prompt()
 
 
 _EVIDENCE_AUDIT_INSTRUCTION = """\
@@ -165,16 +165,41 @@ Claims with 2+ NOT PROVIDED fields are hallucination candidates."""
 
 # ── Text utilities ────────────────────────────────────────────────────────────
 
+# A block marker heading a line, after list, number, quote, heading or bold marks.
+_LINE_HEAD = r"^[ \t>#*-]*(?:\d+[.)][ \t]*)?\**"
+# How each block's JSON opens: the DIRECTIVES object with a key, the
+# EVIDENCE_AUDIT array with an object (a // comment allowed first), so
+# "DIRECTIVES: [see the end]" or "{none}" in prose opens no block.
+_BLOCK_OPENER = {"DIRECTIVES": r"\{\s*[\"}/]", "EVIDENCE_AUDIT": r"\[\s*[{\]/]"}
+
+
+def _block_json_start(marker: str) -> str:
+    """Where a block's JSON starts, as a pattern that ends just before it:
+    the marker (bold allowed, colon optional) with the JSON or a code fence
+    after it on its line or a following one, or the marker heading a line
+    with words after it ("## DIRECTIVES block", "DIRECTIVES (JSON):") and
+    the JSON on that line or a following one. The parser reads the JSON
+    there and the strip cuts there at the latest, so a parsed block never
+    stays in the conclusion."""
+    m = rf"\b{re.escape(marker)}\b"
+    return (rf"(?:{_LINE_HEAD}{m}[^\n]*?|\**{m}\**[ \t]*:?\**)\s*(?:```(?:json)?\s*)?"
+            rf"(?={_BLOCK_OPENER[marker]})")
+
+
 def _strip_block(text: str, marker: str) -> str:
-    """Remove a named block marker and everything after it."""
+    """Remove a named block: from where it opens to the end. It opens where
+    its JSON starts (_block_json_start), or where its marker heads a line
+    with a colon or alone (a block without JSON; a reply that is only the
+    block strips to nothing). The word in prose ("only the BLOCKERS section
+    and DIRECTIVES are emitted", "Note on DIRECTIVES: `x` stays empty")
+    opens nothing, so the analysis after it stays in the conclusion.
+    Limit: a code fence opened before the marker stays as the last line."""
     if not text:
         return text
-    return re.sub(
-        rf"\*{{0,2}}{re.escape(marker)}\*{{0,2}}\s*:?\*{{0,2}}.*",
-        "",
-        text,
-        flags=re.DOTALL | re.IGNORECASE,
-    ).rstrip()
+    m = rf"\b{re.escape(marker)}\b"
+    opens = re.search(rf"{_LINE_HEAD}{m}\**[ \t]*(?::|\**[ \t]*$)|{_block_json_start(marker)}",
+                      text, re.IGNORECASE | re.MULTILINE)
+    return (text[:opens.start()] if opens else text).rstrip()
 
 
 def _strip_directives(text: str) -> str:
@@ -185,23 +210,22 @@ def _strip_evidence_audit(text: str) -> str:
     return _strip_block(text, "EVIDENCE_AUDIT")
 
 
+def _block_json(text: str, marker: str):
+    """The JSON value of a named block, read from where _block_json_start
+    finds it to the value's own end (// comments dropped), or None."""
+    start = re.search(_block_json_start(marker), text or "", re.IGNORECASE | re.MULTILINE)
+    if not start:
+        return None
+    try:
+        return json.JSONDecoder().raw_decode(re.sub(r"\s*//[^\n]*", "", text[start.end():]))[0]
+    except ValueError:
+        return None
+
+
 def _parse_evidence_audit(text: str) -> list:
     """Extract the EVIDENCE_AUDIT JSON array from model output. Returns [] on failure."""
-    if not text:
-        return []
-    match = re.search(
-        r"EVIDENCE_AUDIT:\s*(\[.*?\])\s*(?:DIRECTIVES:|$)",
-        text,
-        re.DOTALL | re.IGNORECASE,
-    )
-    if not match:
-        return []
-    raw = re.sub(r"\s*//[^\n]*", "", match.group(1))
-    try:
-        result = json.loads(raw)
-        return result if isinstance(result, list) else []
-    except (json.JSONDecodeError, ValueError):
-        return []
+    result = _block_json(text, "EVIDENCE_AUDIT")
+    return result if isinstance(result, list) else []
 
 
 def _parse_directives(text: str) -> dict:
@@ -211,21 +235,10 @@ def _parse_directives(text: str) -> dict:
     have the expected keys and can check priority_tools without KeyError.
     On successful parse, missing keys are filled from the template.
     """
-    if not text:
+    raw = _block_json(text, "DIRECTIVES")
+    if not isinstance(raw, dict):
         return annotate_directives_with_manifest(_EMPTY_DIRECTIVES.copy())
-    match = re.search(
-        r"\*{0,2}DIRECTIVES\*{0,2}\s*:?\*{0,2}\s*(?:```json\s*)?(\{.*?\})\s*(?:```)?",
-        text,
-        re.DOTALL | re.IGNORECASE,
-    )
-    if not match:
-        return annotate_directives_with_manifest(_EMPTY_DIRECTIVES.copy())
-    raw = match.group(1)
-    raw = re.sub(r"\s*//[^\n]*", "", raw)  # strip // comments
-    try:
-        return annotate_directives_with_manifest({**_EMPTY_DIRECTIVES, **json.loads(raw)})
-    except (json.JSONDecodeError, ValueError):
-        return annotate_directives_with_manifest(_EMPTY_DIRECTIVES.copy())
+    return annotate_directives_with_manifest({**_EMPTY_DIRECTIVES, **raw})
 
 
 def _cap_lines(text: str, max_lines: int) -> str:
@@ -724,6 +737,39 @@ _HYPOTHESIZE_ABSENCE_SYS = (
     + _DIRECTIVES_INSTRUCTION
 )
 
+# The evidence tier standard of the confidence scorer (_CONFIDENCE_SCORE_SYS)
+# and the final review (_SYNTHESIZE_SYS), one text so the two cannot drift
+# apart. One axis: what a statement says against what its cited rows show;
+# no artifact types and no counts (one row suffices for what it literally
+# shows). The classes it and the review's item 3 name (capability against
+# act, account against person, signature or pattern against mechanism) are
+# universal forensic knowledge, mirrored from the evaluator's CAPABILITY VS
+# ACT and OBSERVATION VS INFERENCE checks and from the class gates of
+# tools/_gates/contracts.py, never a case's. The record gates only tighten
+# it: a gate refuses a tier for a class it holds to its own record.
+# The host and the source a cited call read are its provenance, not row
+# text: the presence gate checks entities without hosts
+# (citation_support.claim_terms) and binds the host by where the call
+# read (host_ok), so the standard asks no row to print them.
+_OBSERVABLE_CORE = ("the observable core, narrowed to exactly what the output shows, is "
+                    "CONFIRMED-eligible on its own")
+TIER_STANDARD = (
+    "A tier says how far a statement goes beyond what its cited rows (the output of the tool calls it "
+    "cites) show. Judge every statement on that one axis:\n"
+    "  CONFIRMED   - the statement says only what the cited rows show: every entity, time and quotation in "
+    "it stands in a cited row (the host and the source a cited call read are that call's own, not values "
+    "its rows must print). One row suffices for what it literally shows. Where a statement adds a "
+    "reading, " + _OBSERVABLE_CORE + ".\n"
+    "  LIKELY      - the cited rows show the observable core; the statement adds a reading the rows admit "
+    "but do not show (an act, an actor, a meaning), and the benign alternatives are weak.\n"
+    "  SUSPECTED   - the added reading has a plausible benign alternative, or rests on indirect evidence "
+    "alone (a rule match, a pattern, timing).\n"
+    "  UNCONFIRMED - no direct artifact: an inference or an expectation, or a negative (X was not found) "
+    "without a cited exhaustive search.\n"
+    "Rules: a value no cited row shows, other than that host and source, is the analyst's word, never "
+    "CONFIRMED. An added reading is CONFIRMED only when its own artifact is cited.\n\n"
+)
+
 _EVALUATE_SYS = (
     "You are a DFIR peer reviewer with two roles: adversarial challenger AND "
     "technical fact-checker.\n\n"
@@ -783,8 +829,12 @@ _EVALUATE_SYS = (
     "configured, or an account was bound proves capability, never the act. "
     "A finding claiming data was exfiltrated, transferred, or executed that "
     "cites only installation/configuration evidence is overclaimed — flag "
-    "CHALLENGED and recommend LIKELY until an act artifact (transfer log, "
-    "sync journal, execution trace with timestamps) is cited.\n"
+    "CHALLENGED and recommend the tier the alternatives leave: LIKELY while "
+    "they are weak, SUSPECTED while one is plausible, and SUSPECTED where the "
+    "act is a transfer off the host or a named person's act (Atlas's record "
+    "gates hold those to their own record: a transfer record, a logon or "
+    "session row), until an act artifact (transfer log, sync journal, "
+    "execution trace with timestamps) is cited.\n"
     "   - NEGATIVE FINDING SCRUTINY: if the finding states that something was NOT "
     "found (no persistence, no injection, identity unknown, no C2 traffic), verify "
     "that the absence claim was reached by exhaustive collection — not by a single "
@@ -797,8 +847,7 @@ _EVALUATE_SYS = (
     "means (attacker action, success, attribution — the inference). Never flag "
     "CHALLENGED because the inference is weak when the observable core is "
     "accurately quoted from cited output — say which component fails, and "
-    "state explicitly that the observable core, narrowed to exactly what the "
-    "output shows, is CONFIRMED-eligible on its own. Challenge the whole "
+    "state explicitly that " + _OBSERVABLE_CORE + ". Challenge the whole "
     "finding only when the observable core itself is misquoted, fabricated, "
     "or uncited.\n"
     "   - EXTERNAL / UNCHECKED FACTS: flag CHALLENGED any CONFIRMED/LIKELY "
@@ -964,17 +1013,17 @@ def challenge_reason(conclusion: str, verdict: str = "", limit: int = 600) -> st
 _SYNTHESIZE_SYS = (
     "You are a DFIR lead analyst doing a final logic and confidence check before "
     "a report is written. Apply this evidence tier standard to every finding:\n\n"
-    "  CONFIRMED   → physical artifact (file/key/log) + corroborating context\n"
-    "  LIKELY      → live memory structure, active connection, or registry key "
-    "with supporting context\n"
-    "  SUSPECTED   → YARA match, behavioral indicator, or single corroborating "
-    "point — never write CONFIRMED for a SUSPECTED-tier finding\n"
-    "  UNCONFIRMED → inference or pattern-match without a direct artifact\n\n"
+    + TIER_STANDARD
+    + "You see statements, not rows: judge a tier only by the basis a statement's own words name; naming none is no "
+    "violation by itself.\n\n"
     "Identify:\n"
     "1. LOGICAL GAPS — steps in the attack chain that aren't evidenced\n"
     "2. CONTRADICTIONS — findings that conflict with each other\n"
-    "3. TIER VIOLATIONS — findings written as CONFIRMED/HIGH where the evidence "
-    "is SUSPECTED or UNCONFIRMED tier; list each with the correct tier\n"
+    # The classes named here are TIER_STANDARD's universal ones (see there).
+    "3. TIER VIOLATIONS — a statement whose own words name an evidence basis "
+    "below its tier (an act stated from an installation or a presence, an "
+    "actor from an account name, a mechanism from a rule match or a pattern); "
+    "list each with the correct tier\n"
     "4. TIER CONTRADICTIONS — any two findings that make the same mechanistic "
     "claim (same attacker action, same host, same credential) at different "
     "confidence tiers; list each pair as TIER_CONTRADICTION with the correct tier\n"
@@ -1004,6 +1053,111 @@ _SYNTHESIZE_SYS = (
     "emit: BLOCKERS: None"
     + _DIRECTIVES_INSTRUCTION
 )
+
+# The review point contract (ATLAS_BLOCKER_ITEMS, a swap of the canonical
+# line's sentence and of the logical-gaps line; the rest of _SYNTHESIZE_SYS
+# and _BLOCKERS_SECTION_RE stay as they are). The review rules each
+# statement of the analyst by its id (core.review_rulings), and each
+# blocker names, from the lists the input carries (_review_input): one
+# evidence class on one host or one claim's wording; a blocker is what
+# must be fixed before the report is written. A step the claims leave
+# unexplained is no line the review writes on its own: the input lists
+# the spans between each host's consecutive dated claims (SPANS) and the
+# review rules each by its id, shown or a gap, so an omitted
+# ruling is visible to code and a gap is tied to a span (a GAP line of an
+# earlier contract still parses, review_points). A span is shown only on a
+# ground code checks (core.review_rulings.rule_spans): a shown ruling that
+# rests on the review's word that the later claim follows the earlier one
+# would be stored like any other and hide a span of any length. The text
+# gives the review its own part of that ground, the value its two claims
+# name, and says code checks it: the bar on a value the host's other dated
+# claims state too (span_tie) is no rule the review is given, because a
+# reader applies it without code's host rule (a claim of another host that
+# names this one) and a stated exclusion is read as a kind of value that
+# never ties, which rules out the pair's own account code stores. A shared
+# value shows a short span only: a review names the account two claims
+# share on a span of hours as readily as on one of a minute, so which span
+# is long is code's measure of the case's own spans (long_from) and the
+# text names no length, only that a long span needs a claim inside it or
+# a reference time and that a value alone on it is filed. The forms
+# alone dropped the base prompt's blocker/advisory split: a model wrote every
+# check that would only add confidence to a standing claim as a blocker
+# line, so a case with nothing open still got points. Each
+# open point of the input is ruled by its id in a POINTS section of its own,
+# as the statements are: a closed point is no blocker, so a close line under
+# BLOCKERS read as a contradiction and models put it in prose instead. A
+# point stays open until a line closes it by the claim that settles it; one
+# the review does not name stays open (review_points).
+_SYNTHESIZE_POINTS_SWAP = (
+    "a single canonical line in EXACTLY this form, on its own line:\n"
+    "  BLOCKERS: None        (when there are no blockers)\n"
+    "  BLOCKERS: <1-line summary of each blocker>   (when there are)\n"
+    "This line is machine-parsed.",
+    "a STATEMENTS section (only when the input lists STATEMENTS), a POINTS section (only when the input lists "
+    "OPEN REVIEW POINTS), a SPANS section (only when the input lists SPANS) and then a BLOCKERS section, all "
+    "machine-parsed, in EXACTLY these forms.\n"
+    "The line STATEMENTS: and then one line per statement of the input's STATEMENTS list, by its id:\n"
+    "  - <statement id> | supported | <claim ids from CLAIMS>\n"
+    "  - <statement id> | contradicted | <claim ids from CLAIMS>\n"
+    "  - <statement id> | not determined | -\n"
+    "  - <statement id> | context | -\n"
+    "Rule every statement by its id: supported or contradicted with the claim ids that do it; not determined "
+    "when it is a suspicion about this incident that no claim settles; context when it describes the "
+    "environment and no claim bears on it. A statement shown with a standing ruling keeps that ruling unless "
+    "a claim listed since bears on it.\n"
+    "The line POINTS: and then one line per OPEN REVIEW POINT of the input, by its id:\n"
+    "  - P<id> | open | -\n"
+    "  - P<id> | closed | <claim id from CLAIMS that settles it>   (a point on a class also by that class's "
+    "L-id, once the class is read or left)\n"
+    "Rule every listed point by its id: closed with the claim id that settles it, open while no claim does; a "
+    "point you leave out stays open. A listed point is ruled only here, never written again under BLOCKERS.\n"
+    "The line SPANS: and then one line per span of the input's SPANS list, by its id:\n"
+    "  - S<id> | shown | <its two claim ids> | <one value both of those claims name, copied from them>\n"
+    "  - S<id> | shown | <the id of another claim from CLAIMS that states a moment inside the span>\n"
+    "  - S<id> | reference | <the one of its two claims whose time is a reference time>\n"
+    "  - S<id> | gap | <the step that happened between its two moments and that no claim states>\n"
+    "  - S<id> | gap | P<id>   (when that step is already an OPEN REVIEW POINT: name the point, add nothing)\n"
+    "A span is the time between two consecutive dated claims on one host. Rule every listed span by its id. "
+    "shown needs a ground the claims themselves hold: a value that both of its claims name (the account, "
+    "session, process, file, task or other object the two events share, written as a name, an id or a path; "
+    "never the host, a time, a bare number or an ordinary word), which shows a short span only; or another "
+    "claim that states a moment inside the span, which a long span needs. reference: "
+    "one of the two is a reference time (a moment such as an install or an account creation that is no step of "
+    "the incident). gap: anything else: a step happened in it that no claim states, or nothing the two claims "
+    "name ties the later one to the earlier one (that it plausibly follows is no ground). Code checks the "
+    "ground of every shown line against the dated claims of that host and the lengths of the case's spans: a "
+    "line that names no ground, a value that does not hold there, or a value alone on a span that is long "
+    "beside the case's other spans, is filed as a gap with the span's window. A span shown with a standing ruling "
+    "keeps that ruling unless a claim listed since bears on it. A span is ruled only here, never also under "
+    "BLOCKERS.\n"
+    "Then:\n"
+    "  BLOCKERS: None        (when there is no new blocker)\n"
+    "or the line BLOCKERS: and then one line per new blocker, each in one of these forms:\n"
+    "  - EVIDENCE | <host from HOSTS> | <L-id from EVIDENCE CLASSES> | <what is not established>\n"
+    "  - WORDING | <claim id from CLAIMS> | <what to correct>\n"
+    "A blocker is what must be fixed before the report is written: one evidence class on one host that could "
+    "still show what is not established (EVIDENCE), or one claim whose wording states more than its evidence "
+    "(WORDING), never a question. A step the claims leave unexplained is ruled in SPANS when it lies in a "
+    "listed span; one outside every listed span is an EVIDENCE line on the class that could show it, and an "
+    "ADVISORY when no class of the case could. A check that would only add confidence to a claim that stands "
+    "as written is an ADVISORY, never a blocker line. An open case question is already work; never write it as "
+    "a blocker. A blocking logical gap (1) is a gap ruling in SPANS or an EVIDENCE line and a blocking artifact "
+    "category not exhausted (6) an EVIDENCE line, each written once, not also as prose.",
+)
+_SYNTHESIZE_GAP_SWAP = (
+    "1. LOGICAL GAPS — steps in the attack chain that aren't evidenced\n",
+    "1. LOGICAL GAPS — steps in the attack chain that aren't evidenced: one that must be explained before the "
+    "report is written is a gap ruling of the SPANS section or an EVIDENCE line of the BLOCKERS section, not "
+    "prose here\n",
+)
+
+
+def _synthesize_sys() -> str:
+    """The review's system prompt: the point contract with blocker items on."""
+    from core.deferred_intents import blocker_items_on
+    if not blocker_items_on():
+        return _SYNTHESIZE_SYS
+    return _SYNTHESIZE_SYS.replace(*_SYNTHESIZE_GAP_SWAP).replace(*_SYNTHESIZE_POINTS_SWAP)
 
 
 # ── MCP tools ─────────────────────────────────────────────────────────────────
@@ -1045,16 +1199,31 @@ def _default_evidence_available() -> tuple[str, list[int], str]:
         case = _elog.case_dir()
         if case:
             try:
+                from core.evidence_access import (
+                    media_entries,
+                    open_call,
+                    pending_media_open,
+                )
                 from core.mount_plan import load_mount_plan
                 plan = load_mount_plan(case)
                 images = plan.get("images") or []
                 if images:
+                    # A disk medium shows its access stage and, while it is
+                    # pending, the step that opens it (the plan's first tool
+                    # alone reads as the open, and a partition-table read
+                    # opens nothing); any other row its plan's next tool.
+                    media = {str(e.get("path") or ""): e for e in media_entries(case)}
+                    waiting = {str(e.get("path") or "") for e in pending_media_open(case)}
                     summary = []
                     for img in images[:12]:
+                        path = str(img.get("path") or "")
+                        row = media.get(path)
+                        step = (f"next={img.get('recommended_tool')} " if row is None
+                                else f"stage={row.get('access_stage')} "
+                                + (f"open: {open_call(case, row)} " if path in waiting else ""))
                         summary.append(
                             f"- {img.get('basename') or img.get('path')}: "
-                            f"type={img.get('image_type')} "
-                            f"next={img.get('recommended_tool')} "
+                            f"type={img.get('image_type')} {step}"
                             f"({img.get('reason') or ''})"
                         )
                     parts.append(
@@ -1463,27 +1632,22 @@ def reason_evaluate_finding(
             prior = _prior_challenges(finding)
             if prior >= 2:
                 result["repeated_challenges"] = prior + 1
-                from core.envfile import env_flag
-                if env_flag("ATLAS_EXTERNAL_LOOKUP_FIRST"):
-                    # The tier standard stays the evaluator's: the observable core
-                    # at its cited tier, the challenged inference parked with the
-                    # read that would settle it.
-                    more = additional_investigation(conclusion) or "the read the evaluation names"
-                    result["guidance"] = (
-                        f"This finding has been CHALLENGED {prior + 1} times with the same "
-                        "wording. Record the observable core (what the cited output shows) "
-                        "at the tier its citations support, and the challenged inference "
-                        "separately at SUSPECTED, naming the read that would settle it: "
-                        f"{more} Do not evaluate the same wording again."
-                    )
-                else:
-                    result["guidance"] = (
-                        f"This finding has now been CHALLENGED {prior + 1} times, each "
-                        "time with a further demand. Do not evaluate it again: record "
-                        "it at the tier its cited evidence supports (LIKELY when the "
-                        "observable core is cited) and state the open point as a "
-                        "limitation. CONFIRMED is not required for the report."
-                    )
+                # The tier standard stays the evaluator's: the observable core
+                # at its cited tier, the challenged inference parked at the
+                # tier the evaluation recommends, with the read that would
+                # settle it. The read comes last: the record path cuts the
+                # guidance (misc._auto_evaluate) and carries the read whole
+                # in additional_investigation.
+                more = additional_investigation(conclusion).rstrip(" .")
+                result["guidance"] = (
+                    f"This finding has been CHALLENGED {prior + 1} times. Record the "
+                    "observable core (what the cited output shows) at the tier its "
+                    "citations support, and the challenged inference separately at the "
+                    "tier the evaluation recommends for it (SUSPECTED when it names "
+                    "none). Do not evaluate the same wording again. "
+                    + (f"The read that would settle it: {more}." if more
+                       else "Name the read that would settle it.")
+                )
                 result["conclusion"] = conclusion + "\n\nREPEATED CHALLENGE: " + result["guidance"]
         except Exception:  # noqa: BLE001
             pass
@@ -1660,22 +1824,21 @@ def _settled_cite_check(finding: str, supporting_evidence: str,
 
 _CONFIDENCE_SCORE_SYS = (
     "You are a forensic confidence-tier scorer. Given a finding and its "
-    "supporting evidence, decide the appropriate confidence tier:\n\n"
-    "  CONFIRMED — multiple independent forensic artifacts directly support "
-    "the claim (several artifacts of different kinds agreeing); the "
-    "claim is technically verified and the alternative explanations are ruled out.\n"
-    "  LIKELY    — a single high-quality artifact supports the claim "
-    "(e.g. a definitive EVTX entry, an authoritative VT detection ratio); "
-    "alternative explanations are weak but not eliminated.\n"
-    "  SUSPECTED — indirect or pattern-based evidence (e.g. anomalous timing, "
-    "YARA hit alone, suspicious filename); plausible alternatives remain.\n"
-    "  UNCONFIRMED — inference or expectation only; no direct artifact.\n\n"
+    "supporting evidence, decide the appropriate confidence tier by this standard:\n\n"
+    + TIER_STANDARD
+    + "SUPPORTING_EVIDENCE holds the analyst's excerpts of the rows it cites: judge the statement "
+    "against them. The adversarial evaluation is Atlas's separate check at record time: never "
+    "lower a tier because none is shown.\n\n"
     "Apply hard rules:\n"
-    "  - YARA hit ALONE is NEVER above SUSPECTED.\n"
-    "  - A claim that the supporting evidence does not literally contain is "
-    "UNCONFIRMED.\n"
-    "  - Mechanism claims (how something happened) need direct artifact "
-    "support or drop to SUSPECTED.\n"
+    "  - A YARA or rule hit alone never puts the tool, technique, family or actor "
+    "it names above SUSPECTED; the match itself is what its row shows "
+    "(CONFIRMED-eligible).\n"
+    "  - An entity, time or quotation the excerpts do not contain, other than the "
+    "host and the source a cited call read, is the analyst's word: the statement "
+    "is never CONFIRMED.\n"
+    "  - A reading added to the shown core (an act, an actor, a mechanism) is "
+    "CONFIRMED only with its own artifact in the excerpts; LIKELY while the "
+    "alternatives are weak, SUSPECTED while one is plausible.\n"
     "  - Negative findings (we didn't see X) are UNCONFIRMED unless an "
     "exhaustive search method is cited.\n\n"
     "Output format (strict, no markdown bolding, no code fences):\n"
@@ -1916,11 +2079,19 @@ def reason_audit_findings(narration_window: int = 60,
          "input_call_ids": e.get("input_call_ids") or []}
         for e in narrations
     ]
+    # Standing findings whole, to the composer's bound (a later clause is
+    # often the one that revises an earlier finding); a finding the run no
+    # longer asserts (superseded or withdrawn on the graph) by its id only.
+    from core.answer_synthesis import COMPOSE_STATEMENT_CHARS
+    from core.claim_graph import asserted_finding_entries
+    asserted = {a.get("call_id"): a for a in asserted_finding_entries(findings_entries, case_dir)}
     finds_payload = [
         {"call_id": e.get("call_id"),
-         "description": (e.get("description") or "")[:300],
-         "confidence": e.get("confidence", ""),
-         "linked_call_id": e.get("linked_call_id", 0)}
+         "description": (a.get("description") or "")[:COMPOSE_STATEMENT_CHARS],
+         "confidence": a.get("confidence", ""),
+         "linked_call_id": a.get("linked_call_id", 0)}
+        if (a := asserted.get(e.get("call_id"))) is not None else
+        {"call_id": e.get("call_id"), "confidence": e.get("confidence", ""), "replaced": True}
         for e in findings_entries
     ]
     user = (
@@ -1969,31 +2140,32 @@ def reason_synthesize(findings: str, investigation_summary: str = "",
     input_call_ids: REQUIRED — typically the call_ids of every CONFIRMED/LIKELY
         finding entry in the trace (the synthesis aggregates them all).
 
-    Only callable in the Report phase. Requires that the most recent dair_assess
-    call returned current_phase="Report"; otherwise refused.
+    Callable from the Analyze phase on: the DAIR phase the log holds after
+    the most recent dair_assess call's transition is Analyze, Scan or
+    Report; refused before.
     """
     from core.execution_log import log
-    recent_dair = None
-    for e in reversed(log._entries):
-        if e.get("type") == "dair_call":
-            recent_dair = e
-            break
-    if recent_dair is None:
+    from core.investigation_exit import phase_reached
+    from core.runtime_capabilities import current_dair_phase
+    if not any(e.get("type") == "dair_call" for e in log._entries):
         return {
             "success": False,
+            "gate": "wrong_phase",
             "error": (
                 "No dair_assess call found in execution trace. Call dair_assess "
                 "to establish phase state before reason.synthesize."
             ),
         }
-    phase = recent_dair.get("current_phase", "")
+    # The log's phase, never the assessment's own current_phase: that field
+    # is the phase before its push or pop.
+    phase = current_dair_phase()
     # Synthesis is legitimate from Analyze onward. Report-exclusivity created
     # a structural deadlock: pre_report_check's
     # only blocker demanded a fresh reason.synthesize, synthesize refused
     # outside Report, and DAIR stayed in Collect — six wrong_phase refusals
     # per cycle until the refuse latch force-advanced the phase. Triage and
     # Collect still refuse (synthesizing before analysis is premature).
-    if phase not in ("Analyze", "Scan", "Report"):
+    if not phase_reached(phase, "Analyze"):
         from core.investigation_exit import (
             record_wrong_phase_refuse, refuse_latch_tripped,
         )
@@ -2042,6 +2214,7 @@ def reason_synthesize(findings: str, investigation_summary: str = "",
     # The punch list scales with its input; an unbounded findings block
     # produced an unbounded reasoning pass. Keep the head (the findings the
     # agent listed first are the ones it considers primary) and say so.
+    given = findings
     if len(findings) > _SYNTHESIZE_INPUT_CHARS:
         findings = (findings[:_SYNTHESIZE_INPUT_CHARS]
                     + f"\n[… findings list truncated at {_SYNTHESIZE_INPUT_CHARS} "
@@ -2049,22 +2222,63 @@ def reason_synthesize(findings: str, investigation_summary: str = "",
     pointer = _synthesis_stands(log)
     if pointer is not None:
         return pointer
-    user = f"FINDINGS:\n{findings}"
-    if investigation_summary:
-        user += f"\n\nINVESTIGATION COVERAGE:\n{investigation_summary[:6000]}"
+    from core.deferred_intents import blocker_items_on
+    from core.same_object import same_object_on
+    lists, shown = ("", None)
+    claims, rulings, listed, same, count = "", "", None, "", ""
+    if blocker_items_on():
+        # The point contract's blocks, code-built, each inside its share of
+        # the one input bound (_SYNTHESIZE_BLOCKS): the claims (the id
+        # space of every review line), the analyst's statements with their
+        # standing rulings, and the review's lists; the findings the caller
+        # gave fill what they leave.
+        # The spans are picked once, with the claims (a span is listed only
+        # with both its bounding claims); a review whose blocks or lists
+        # failed is shown no span and its record holds none, so a span
+        # ruling in its reply makes nothing.
+        stated, spans = None, ([], 0)
+        try:
+            claims, rulings, stated, listed, spans, count = _ruling_blocks(log)
+        except Exception:  # noqa: BLE001 - a review without the blocks still runs
+            claims, rulings, listed = "", "", None
+        try:
+            lists, shown = _review_input(log, spans)
+        except Exception:  # noqa: BLE001 - a review without its lists still runs
+            lists, shown = "", None
+        if stated is not None:
+            shown = {**(shown or {"points": [], "labels": {}}), "statements": stated}
+    if same_object_on():
+        # Beliefs naming one object that say different things about it,
+        # grouped by code: the pre-report net for a pair the author let
+        # stand. One bound for the whole message (_SYNTHESIZE_BLOCKS). With
+        # every grouped belief in CLAIMS the groups are ids only.
+        try:
+            from core.claim_graph import load_graph
+            _case = log.case_dir()
+            same = _same_object_text(load_graph(_case).get("nodes") or {}, listed) if _case else ""
+        except Exception:  # noqa: BLE001 - a review without the groups still runs
+            same = ""
+        # COUNT SCOPES (_ruling_blocks) shares the same-object share, after the groups.
+        same = "\n\n".join(b for b in (same, count) if b)
+    if blocker_items_on() or same_object_on():
+        user = _fit_synthesis([claims, rulings, same, lists], given, investigation_summary)
+    else:
+        user = (lists + "\n\n" if lists else "") + f"FINDINGS:\n{findings}"
+        if investigation_summary:
+            user += f"\n\nINVESTIGATION COVERAGE:\n{investigation_summary[:6000]}"
     # Auto-derive lineage from every finding cid if not supplied
     derived_ids = input_call_ids or [
         e.get("call_id") for e in log._entries
         if e.get("type") == "finding" and e.get("call_id")
     ]
-    result = _ask(_SYNTHESIZE_SYS, user, _tool_name="reason_synthesize",
+    result = _ask(_synthesize_sys(), user, _tool_name="reason_synthesize",
                   input_call_ids=derived_ids)
     if isinstance(result, dict) and result.get("success") and result.get("_atlas_call_id"):
         try:
-            log.update_reason_call(result["_atlas_call_id"], findings_fingerprint=_findings_fingerprint(log))
+            log.update_reason_call(result["_atlas_call_id"], findings_fingerprint=_findings_fingerprint(log),
+                                   review_input=shown)
         except Exception:  # noqa: BLE001 - without it the next synthesis is a new call
             pass
-    from core.deferred_intents import blocker_items_on
     if blocker_items_on() and isinstance(result, dict) and result.get("success"):
         try:
             made = blocker_work_items(str(result.get("conclusion") or ""), result.get("_atlas_call_id"))
@@ -2219,13 +2433,37 @@ def _task_disposition_for_report(case_dir) -> "tuple[str | None, str | None]":
         return None, warning
     from core.work_order import open_question_parts
     _open = {str(t.get("id")): ps for t, ps in open_question_parts(case_dir) if ps and ps[0].get("id")}
+    # A host-wide question held for depth with every part closed is no work
+    # a close can do: the hold refuses 'answered', and only reads of its
+    # hosts' classes lift it. As a blocker it would gate the report on how
+    # far the classes were read, which nothing does (depth is stated, never
+    # forced): it is named in the warning as held, with 'partial' as its
+    # close, and never asked for 'answered'.
+    from core.evidence_depth import DEPTH_LABEL
+    from core.investigation_tasks import depth_hold
+    held: list[str] = []
+    for t in list(pending):
+        if t.get("status") == "partial" and t.get("parts") and not _open.get(str(t.get("id"))):
+            on, depth = depth_hold(case_dir, t)
+            if on:
+                # A long line is cut at a host's end, never inside one.
+                shown = depth if len(depth) <= 200 else depth[:200].rsplit("; ", 1)[0] + "; ..."
+                held.append(f"{t.get('id')} {str(t.get('text') or '')[:70]} ({shown})")
+                pending.remove(t)
+    if held:
+        note = (f"{len(held)} host-wide question(s) held for depth: every part is closed, and 'partial' is the "
+                "valid close until the cheap and medium classes of the hosts are read; state this depth with "
+                f"the answer. {DEPTH_LABEL}: " + "; ".join(held[:6]))
+        warning = f"{warning} {note}" if warning else note
+    if not pending:
+        return None, warning
 
     def _line(t: dict) -> str:
         head = f"{t.get('id')} [{t.get('status')}] {str(t.get('text') or '')[:70]}"
         pending_parts = _open.get(str(t.get("id"))) or []
         if pending_parts:
             head += " (open parts: " + ", ".join(
-                f"{p['id']} {p['text'][:40]} needs a {p['type']}" for p in pending_parts[:5]) + ")"
+                f"{p['id']} {p['text'][:40]} ({p['type']})" for p in pending_parts[:5]) + ")"
         return head
     listing = "; ".join(_line(t) for t in pending[:6])
     if len(pending) > 6:
@@ -2405,21 +2643,1172 @@ def synthesis_blockers(conclusion: str) -> list[str]:
     return [ln for ln in lines if not _PLACEHOLDER_BLOCKER_RE.match(ln.strip())]
 
 
-def blocker_work_items(conclusion: str, synth_call_id) -> list[dict]:
-    """Each reviewer blocker of a synthesis as a proposed work item (origin
-    blocker), the one creation site: fingerprinted by origin and its
-    case-folded line, so a blocker the previous synthesis listed is the same
-    item. Its questions are those whose text shares a case host or an entity
-    with the line; the director adopts it with a target or keeps it."""
+def blocker_work_items(conclusion: str, synth_call_id, force: bool = True) -> list[dict]:
+    """Each reviewer blocker of a synthesis as a review point (a proposed
+    blocker item with no target, core.work_order review points), the one
+    creation site. A point is identified by what it names, never by its
+    words: EVIDENCE by host and class label, WORDING by finding id, a line
+    that names neither by its case-folded text; so a reworded repeat, or
+    its ``P<id>``, is the same point. Host and label are resolved against
+    the lists the review was shown (the ``review_input`` stored on its
+    entry: an L-id only from its stored map) and the ledger; a WORDING line
+    whose id names no finding is the review's note, untracked. Its
+    questions are those whose text shares a case host or an entity with
+    the line. A gap is a point on its host with no class, made by a span
+    ruling (``S<id> | gap | <step>``, the span's window from the record of
+    the review) or by a GAP line: with the two claims it names (current,
+    dated, on that host) it carries their window and what the index held
+    inside it when the review ran (_gap_window, counted once, here). What
+    a reply makes is one admission (admitted): a line no evidence present
+    could still answer is the review's note, a line or a ruling naming
+    nothing, a P-id or an S-id the review was not shown make nothing. The
+    span rulings are stored on the review's entry (``span_rulings``,
+    core.review_rulings.span_states). With ``force`` (the review's own
+    hook, never the report check's backfill): one close rule, a point the
+    review was shown closes only by its ``P<id> | closed | <id>`` line
+    naming a current claim (an EVIDENCE point also its class, once read or
+    left: _point_closer); a point the review leaves out, or closes with an
+    id that names neither, stays open, and ``BLOCKERS: None`` by itself
+    closes none (its close lines still close, review_points).
+    The review's statement rulings are stored on its entry and a "not
+    determined" one is a point until a later ruling says otherwise
+    (_statement_points). Each class a model's reason left that a new point
+    names is reopened (core.evidence_leave.review_reopen)."""
     from core.execution_log import log
-    lines = synthesis_blockers(conclusion)
-    if not lines:
+    from core import work_order as W
+    case = log.case_dir()
+    entry = next((e for e in reversed(log._entries) if e.get("type") == "reason_call"
+                  and e.get("call_id") == synth_call_id), None) or {}
+    shown = entry.get("review_input") if isinstance(entry.get("review_input"), dict) else {}
+    ctx = _point_context(case, shown)
+    tasks = _blocker_tasks(case)
+    # A point's state is open_point_items' (one closed by a claim that left
+    # is open again), never its stored status alone.
+    open_by_id = {i["call_id"]: i for i in W.open_point_items(log, case)}
+    ctx["wording_live"] = _wording_live(ctx["graph"], open_by_id.values())
+    listed = {int(x) for x in shown.get("points") or [] if str(x).isdigit()}
+    adm = admitted(conclusion, ctx, shown)
+    made: list[dict] = []
+    repeated: set[int] = set()
+    closes: dict[int, dict] = {}
+    notes: list[str] = adm["notes"]
+    for p in adm["refs"]:
+        i = open_by_id.get(p["ref"])
+        if i is None:
+            continue
+        by = _point_closer(p["closed"], i, ctx) if force and "closed" in p else None
+        if by is not None:
+            closes[i["call_id"]] = by
+        elif i["call_id"] not in repeated:
+            repeated.add(i["call_id"])
+            made.append(i)
+    # A ``gap | P<id>`` ruling stands on that point: only while it is open.
+    spans = [r for r in adm["spans"] if r["verdict"] != "point" or r["point"] in open_by_id]
+    if spans:
+        log.update_reason_call(synth_call_id, span_rulings=spans)
+    for p, ref in adm["points"]:
+        key = _point_key(log, ref.pop("key"))
+        if ref.get("window") and case and not any(i["source_ref"].get("key") == key for i in open_by_id.values()):
+            _count_window(case, ref)
+        basis = _point_basis(log, ctx["ledger"], ref)
+        item = log.add_work_item("blocker", _tasks_for_line(p["text"], tasks), "", None, p["text"][:400],
+                                 status="proposed", extra_key="point:" + key,
+                                 source_ref={"kind": "reason_call", "call_id": synth_call_id, **ref, "key": key,
+                                             "seen_by": synth_call_id, "basis": basis})
+        if item["call_id"] in open_by_id:
+            repeated.add(item["call_id"])
+            if ref.get("point") == "wording" and p["text"].strip():
+                # The newest WORDING line on the claim is what the point asks
+                # now (its row, the review input and the report print it).
+                W.update_point(log, item["call_id"], reopened=True,
+                               ref={"said": {"text": p["text"][:400], "call_id": synth_call_id}})
+        if item not in made:
+            made.append(item)
+    for pid in repeated - set(closes):
+        W.update_point(log, pid, reopened=True,
+                       ref={"seen_by": synth_call_id,
+                            "basis": _point_basis(log, ctx["ledger"], open_by_id[pid]["source_ref"])})
+    if notes:
+        log.update_reason_call(synth_call_id, review_notes=notes)
+    if not force:
+        return made
+    for pid, by in closes.items():
+        W.update_point(log, pid, status="resolved", basis_call_id=synth_call_id, reopened=True,
+                       ref={"closed_by": by["claims"]},
+                       outcome=f"review call {synth_call_id} closed it by {by['by']}")
+    made = [i for i in made if i["call_id"] not in closes]
+    # A windowed gap an output was read whole in, no row of which names a
+    # value a finding or question names (core.work_order.gap_state), closes
+    # here by those reads, a generation this review raised included. Its
+    # closed_by stays empty: no claim leaving reopens it.
+    settled = set()
+    for p in W.open_points(log, case):
+        g = p.get("gap") or {}
+        if p["kind"] == "gap" and g.get("state") == "settled":
+            W.update_point(log, p["id"], status="resolved", basis_call_id=synth_call_id, reopened=True,
+                           ref={"closed_by": [], "closed_reads": list(g["reads"]), "closed_whole": list(g["whole"]),
+                                "closed_rest": list(g.get("rest") or [])},
+                           outcome=f"review call {synth_call_id} closed it, settled by {W.settled_by(g)}")
+            settled.add(p["id"])
+    made = [i for i in made if i["call_id"] not in settled]
+    # A point the review was shown and neither named nor closed stays open
+    # on the state that review read: its basis is that state from here on
+    # (what moved since is measured from the newest review shown it).
+    for pid in listed & set(open_by_id) - repeated - set(closes):
+        W.update_point(log, pid, reopened=True,
+                       ref={"basis": _point_basis(log, ctx["ledger"], open_by_id[pid]["source_ref"])})
+    if isinstance(shown.get("statements"), dict):
+        made += [i for i in _statement_points(log, case, conclusion, synth_call_id, shown["statements"], ctx, tasks)
+                 if i not in made]
+    evidence = [{"classes": (i.get("source_ref") or {}).get("classes") or [], "text": i.get("why")}
+                for i in made if (i.get("source_ref") or {}).get("classes")]
+    if evidence and case:
+        from core.evidence_leave import review_reopen
+        if review_reopen(log, case, evidence, synth_call_id):
+            # The reopen moved those classes itself: a point's basis is the
+            # state this review left, or its own reopen would read as a
+            # change since it (moved_points).
+            from core.coverage_ledger import load_ledger
+            fresh = load_ledger(case)
+            for i in made:
+                if (i.get("source_ref") or {}).get("classes"):
+                    W.update_point(log, i["call_id"], reopened=True,
+                                   ref={"basis": _point_basis(log, fresh, i["source_ref"])})
+    return made
+
+
+# One bound table for the whole reason_synthesize user message, written
+# once: each block's share of _SYNTHESIZE_INPUT_CHARS, in placement order
+# (read at call time, so the bound is one number). Code-built blocks never
+# pass their own share (each cuts itself at a line and says how much it
+# left out). The caller's two texts fill what the blocks and headers leave,
+# cut in _SYNTHESIZE_CUT_ORDER: FINDINGS first, down to its floor, then
+# INVESTIGATION COVERAGE. A block another source adds joins this table.
+# The shares and the findings floor sum to under 1 (at the default bound
+# 6000 + 3000 + 3000 + 4800 + 3000 and the floor 4000 = 23800 of 24000),
+# so with every block full only FINDINGS is cut, to its floor; COVERAGE
+# gives way only for what headers and separators add.
+_SYNTHESIZE_BLOCKS = (
+    ("claims", 0.25),          # core.review_rulings.claims_block
+    ("statements", 0.125),     # core.review_rulings.statements_block
+    ("same_object", 0.125),    # core.same_object.synthesis_block
+    ("review_lists", 0.2),     # _review_input: open points, hosts, classes, spans
+    ("coverage", 0.125),       # the caller's investigation_summary
+)
+_SYNTHESIZE_CUT_ORDER = ("findings", "coverage")
+_SYNTHESIZE_FINDINGS_FLOOR = 1 / 6
+# The review's own lists' share (kept by name for its readers).
+_REVIEW_LISTS_SHARE = dict(_SYNTHESIZE_BLOCKS)["review_lists"]
+
+
+# With blocker items off the message holds the same-object groups and the
+# caller's two texts alone: their shares as they were.
+_SYNTHESIZE_BLOCKS_HATCH = (("same_object", 0.25), ("review_lists", 0.5), ("coverage", 0.25))
+
+
+def _synth_bound(block: str) -> int:
+    from core.deferred_intents import blocker_items_on
+    table = _SYNTHESIZE_BLOCKS if blocker_items_on() else _SYNTHESIZE_BLOCKS_HATCH
+    return int(_SYNTHESIZE_INPUT_CHARS * dict(table)[block])
+
+
+def _fit_synthesis(blocks: list[str], findings: str, summary: str) -> str:
+    """The synthesis user message inside _SYNTHESIZE_INPUT_CHARS: the code
+    blocks first, as given (each within its own share), then FINDINGS and
+    INVESTIGATION COVERAGE, cut in _SYNTHESIZE_CUT_ORDER."""
+    head = "".join(b + "\n\n" for b in blocks if b)
+    cov = (summary or "")[:_synth_bound("coverage")]
+    c_head = "\n\nINVESTIGATION COVERAGE:\n"
+    floor = int(_SYNTHESIZE_INPUT_CHARS * _SYNTHESIZE_FINDINGS_FLOOR)
+
+    def size(f: str, c: str) -> int:
+        return len(head) + len("FINDINGS:\n") + len(f) + (len(c_head) + len(c) if c else 0)
+    over = size(findings, cov) - _SYNTHESIZE_INPUT_CHARS
+    for part in _SYNTHESIZE_CUT_ORDER:
+        if over <= 0:
+            break
+        if part == "findings":
+            keep = max(min(len(findings), floor), len(findings) - over - 120)
+            if keep < len(findings):
+                findings = (findings[:keep] + f"\n[… findings list truncated at {keep} characters; remaining "
+                                              "findings are in the trace …]")
+        else:
+            cov = cov[:max(0, len(cov) - over)]
+        over = size(findings, cov) - _SYNTHESIZE_INPUT_CHARS
+    return head + "FINDINGS:\n" + findings + (c_head + cov if cov else "")
+# The BLOCKERS header: with its colon, or alone on its line as the review's
+# other section headings are written ("BLOCKERS", "**BLOCKERS**", "7. BLOCKERS").
+_POINT_HEAD_RE = re.compile(r"(?im)^[ \t>#*-]*(?:\d+[.)]\s*)?BLOCKERS?\**(?:\s*\([^)]*\))?\s*(?::|\**[ \t]*$)")
+# A line that ends the point section: a capitalised header (with or
+# without text after its colon, the review's own section form), and in any
+# case a header alone on its line (words and a colon, one bold run, a
+# markdown heading). A mixed-case "Word: text" line is prose, not a header:
+# it ends nothing and is no point beside typed lines (review_points).
+_POINT_END_RE = re.compile(
+    r"^\**[A-Z][A-Z _-]{2,}\**(?:\s*\([^)]*\))?\s*\**:"
+    r"|^(?:#{1,6}\s+\S.*|(?:\*\*|__)[^|]+?(?:\*\*|__)\s*:?"
+    r"|[A-Za-z][A-Za-z _/-]{2,}(?:\s*\([^)]*\))?\s*:)\s*$")
+_POINT_BULLET_RE = re.compile(r"^(?:[-\u2022]|\*(?!\*)|\d+[.)])\s*")
+_POINT_KIND_RE = re.compile(r"^(EVIDENCE|WORDING|GAP)\b\**\s*[|:]\s*(.*)$", re.IGNORECASE)
+_POINT_REF_RE = re.compile(r"^P(\d+)\b", re.IGNORECASE)
+_POINT_CLOSED_RE = re.compile(r"^P\d+\s*[|:]\s*closed\b\s*(?:by\b)?\s*[|:]?\s*(.*)$", re.IGNORECASE)
+_LABEL_ID_RE = re.compile(r"^L(\d+)\b", re.IGNORECASE)
+# A point's ruling line (the POINTS section's form), after a bullet, bold
+# marks or a short lead such as "Closed:". Outside the BLOCKERS section only
+# the piped form counts (P<id> | closed | <id>, P<id> | open | -): prose such
+# as "P9: closed? no, C0003 shows only the write" closes nothing.
+_POINT_STATE_RE = re.compile(r"^(?:[A-Za-z][A-Za-z ]{0,24}:\s*)?(P\d+\s*([|:])\s*(?:closed|open)\b.*)$",
+                             re.IGNORECASE)
+
+
+def _point_state(raw: str, piped: bool) -> dict | None:
+    """A point ruling line as review_points gives it ({"ref", "text"},
+    "closed" for a close line), or None; ``piped``: only with ``|`` after
+    the id."""
+    s = re.sub(r"[`*]", "", raw).strip()
+    bullet = _POINT_BULLET_RE.match(s)
+    m = _POINT_STATE_RE.match(s[bullet.end() if bullet else 0:].strip())
+    if not m or (piped and m.group(2) != "|"):
+        return None
+    s = m.group(1).strip()
+    closed = _POINT_CLOSED_RE.match(s)
+    return {"ref": int(_POINT_REF_RE.match(s).group(1)), "text": s,
+            **({"closed": closed.group(1).strip()} if closed else {})}
+
+
+# The POINTS section: its header (the colon optional on a line of its own)
+# to the next header, a capitalised line with or without its colon. In it a
+# point may also be ruled in the words a model writes ("P6 is settled by
+# C0001"): a close needs "closed by" or "settled by" in the id's sentence
+# with no negation or hedge before it ("P9 would be closed by C0003 once"
+# closes nothing); any other line naming the id leaves it open.
+_POINTS_HEAD_RE = re.compile(r"(?im)^[ \t>#*-]*(?:OPEN\s+REVIEW\s+)?POINTS\**(?:\s*\([^)]*\))?\s*\**(?::|[ \t]*$)")
+_POINTS_END_RE = re.compile(r"^[#*\s]*(?:\d+[.)]\s*)?[A-Z][A-Z _-]{2,}\**\s*:?\s*$")
+_POINT_WORDS_CLOSED_RE = re.compile(
+    r"^P(\d+)\b(?:(?!\b(?:not|never|no|cannot|can't|would|could|should|might|only|once|if|until|unless|when)\b)"
+    r"[^.;])*?\b(?:closed|settled)\s+by\s+(.+)$", re.IGNORECASE)
+
+
+def _points_section(text: str) -> list[dict]:
+    """The point ruling lines of a review's last POINTS section, in the
+    forms review_points gives them."""
+    heads = list(_POINTS_HEAD_RE.finditer(text))
+    if not heads:
         return []
-    tasks = _blocker_tasks(log.case_dir())
-    return [log.add_work_item("blocker", _tasks_for_line(line, tasks), "", None, line[:400],
-                              status="proposed",
-                              source_ref={"kind": "reason_call", "call_id": synth_call_id})
-            for line in lines]
+    out: list[dict] = []
+    for n, raw in enumerate(text[heads[-1].end():].splitlines()):
+        s = re.sub(r"[`*]", "", raw).strip()
+        if not s:
+            continue
+        if n and (_POINT_HEAD_RE.match(raw) or _POINTS_END_RE.match(raw) or _POINT_END_RE.match(raw.strip())):
+            break
+        bullet = _POINT_BULLET_RE.match(s)
+        s = s[bullet.end() if bullet else 0:].strip()
+        state = _point_state(raw, False)
+        words = None if state else _POINT_WORDS_CLOSED_RE.match(s)
+        ref = _POINT_REF_RE.match(s)
+        if state:
+            out.append(state)
+        elif words:
+            out.append({"ref": int(words.group(1)), "text": s, "closed": words.group(2).strip()})
+        elif ref:
+            out.append({"ref": int(ref.group(1)), "text": s})
+    return out
+
+
+def review_points(conclusion: str) -> list[dict]:
+    """The point lines of a review (the point contract): from the last
+    BLOCKERS: header to the next header (_POINT_END_RE; a typed line never
+    ends it), one per line, with or without a bullet, ``|`` or ``:`` after
+    the kind; the point ruling lines of the POINTS section
+    (_points_section); and of the rest of the reply the piped ones
+    (``P<id> | open | -``, ``P<id> | closed | <id>``). Each is {"ref": id} for a named ``P<id>`` (with "closed":
+    what the line names as settling it, for ``P<id> | closed | <id>``),
+    else {"kind" evidence | wording | gap, "host", "label", "finding",
+    "text"} (a gap with "pair": the two claims it lies between, as
+    written). A section whose first item is "None" (or a placeholder) holds
+    no point but its ``P<id> | closed | <id>`` lines (a review that settles
+    every open point writes None beside its closes); a typed, untyped or
+    bare ``P<id>`` line after it is dropped. A line in no form is prose
+    beside typed lines and dropped; only a section with no typed line at all (the
+    one-line form) gives it as an evidence point with only its text, and
+    then only its first item and its bulleted lines. A typed line whose
+    subject names nothing (empty, a dash, a ``<...>`` placeholder copied
+    from the form) is dropped, and a line that leads with an S-id is a span
+    ruling (core.review_rulings.parse_spans), never a blocker.
+    Limit: a blocker written as an unbulleted second line of a section
+    with no typed line is not a point; the contract's forms are."""
+    from core.review_rulings import SPAN_REF_RE, no_subject
+    text = str(conclusion or "")
+    heads = list(_POINT_HEAD_RE.finditer(text))
+    if not heads:
+        found = _points_section(text)
+        return found + [p for p in (_point_state(ln, True) for ln in text.splitlines()) if p and p not in found]
+    lines = text[heads[-1].end():].splitlines()
+    end = len(lines)
+    out: list[dict] = []
+    plain: list[dict] = []
+    first = True
+    none = False
+    for n, line in enumerate(lines):
+        raw = line.strip()
+        if not raw or SPAN_REF_RE.match(raw):
+            continue
+        bullet = _POINT_BULLET_RE.match(raw)
+        s = raw[bullet.end() if bullet else 0:].strip().strip("*").strip()
+        m = _POINT_REF_RE.match(s)
+        state = None if m else _point_state(raw, False)
+        if m or state:
+            first = False
+            closed = _POINT_CLOSED_RE.match(s) if m else None
+            out.append(state or {"ref": int(m.group(1)), "text": s,
+                                 **({"closed": closed.group(1).strip()} if closed else {})})
+            continue
+        m = _POINT_KIND_RE.match(s)
+        if not m:
+            if n and _POINT_END_RE.match(raw):
+                end = n
+                break
+            if not s:
+                continue
+            if re.match(r"(?i)^none\b", s) or _PLACEHOLDER_BLOCKER_RE.match(s):
+                none = none or first
+                continue
+            if len(s) >= 12 and (first or bullet):
+                plain.append({"kind": "evidence", "host": "", "label": "", "finding": "", "text": s})
+            first = False
+            continue
+        first = False
+        fields = [f.strip() for f in m.group(2).split("|")]
+        if no_subject(fields[-1]) or _PLACEHOLDER_BLOCKER_RE.match(fields[-1]):
+            continue
+        if m.group(1).lower() == "gap":
+            out.append({"kind": "gap", "host": fields[0] if len(fields) >= 2 else "", "label": "", "finding": "",
+                        "pair": fields[1] if len(fields) >= 3 else "",
+                        "text": " | ".join(fields[2:]) if len(fields) >= 3 else fields[-1]})
+        elif m.group(1).lower() == "wording":
+            out.append({"kind": "wording", "host": "", "label": "", "finding": fields[0].split()[0] if fields[0] else "",
+                        "text": " | ".join(fields[1:]) or fields[0]})
+        elif len(fields) >= 3:
+            out.append({"kind": "evidence", "host": fields[0], "label": fields[1], "finding": "",
+                        "text": " | ".join(fields[2:])})
+        else:
+            out.append({"kind": "evidence", "host": fields[0] if len(fields) == 2 else "", "label": "",
+                        "finding": "", "text": fields[-1]})
+    found = [p for p in out if "closed" in p] if none else (out or plain)
+    # The ruling lines outside the section (the POINTS section, a close line
+    # the model put after its blockers), each once.
+    rest = text[:heads[-1].start()].splitlines() + lines[end:]
+    for p in _points_section(text) + [_point_state(ln, True) for ln in rest]:
+        if p and p not in found:
+            found.append(p)
+    return found
+
+
+def _point_context(case, shown: dict) -> dict:
+    """What a review's points resolve against: the ledger's classes and
+    hosts, the label map the review was shown (L-ids from it only; with no
+    stored map, labels by their text), the standing findings' ids."""
+    from core.coverage_ledger import load_ledger
+    ledger = load_ledger(case) if case else {}
+    items = ledger.get("items") or {}
+    classes = [c for c in (ledger.get("classes") or {}).values() if isinstance(c, dict)]
+    known = _case_hosts(case, ledger)
+    labels = dict(shown.get("labels") or {}) or {str(c.get("label")): str(c.get("label")) for c in classes}
+    try:
+        from core.claim_graph import load_graph
+        from core.review_rulings import claim_rows
+        graph = load_graph(case) if case else {}
+        claims = claim_rows(graph) if case else []
+    except Exception:  # noqa: BLE001
+        graph, claims = {}, []
+    # A claim's host under the case host it names (a claim on the FQDN of
+    # a host the ledger lists by its short name is on that host: a gap's
+    # window and its close read both through this list); a host no class
+    # stands under by the claim's own string.
+    return {"ledger": ledger, "items": items, "classes": classes, "hosts": _claim_hosts(known, claims),
+            "case_hosts": known, "labels": labels, "findings": _standing_findings(case), "claims": claims, "graph": graph,
+            "wording_live": {}}
+
+
+def _wording_live(graph: dict, items) -> dict[str, str]:
+    """{live claim id, case-folded: pointed claim id} of the open wording
+    points whose claim stands now as another claim (claim_now): a WORDING
+    line on the live claim is that point again, never a twin."""
+    from core.review_rulings import claim_now
+    out: dict[str, str] = {}
+    for i in items:
+        ref = i.get("source_ref") or {}
+        if ref.get("point") == "wording":
+            live = claim_now(graph, str(ref.get("finding") or ""))[0]
+            if live and live.casefold() != str(ref.get("finding") or "").casefold():
+                out[live.casefold()] = str(ref["finding"])
+    return out
+
+
+def _claim_hosts(known: list[str], claims: list[dict]) -> list[str]:
+    """The hosts a claim's host string resolves against in a review's
+    context (_on_host): the case's hosts (_case_hosts) and, for a claim
+    on none of them, its own host string. One list for a review's rulings
+    (_point_context) and the standing of its span rulings (_span_view)."""
+    hosts = set(known) | {_resolve_host(c["host"], known) or c["host"] for c in claims}
+    return sorted(hosts - {""}, key=str.casefold)
+
+
+def _case_hosts(case, ledger: dict) -> list[str]:
+    """The case's hosts by the names its ledger and its evidence table give
+    them: what a claim's or a review's host string resolves against
+    (_resolve_host), so two forms of one host are one host."""
+    items = ledger.get("items") or {}
+    hosts = {_class_host(c, items) for c in (ledger.get("classes") or {}).values() if isinstance(c, dict)}
+    try:
+        from core.forensic_citation import known_case_hosts
+        hosts |= set(known_case_hosts(case)) if case else set()
+    except Exception:  # noqa: BLE001
+        pass
+    return sorted(hosts - {""}, key=str.casefold)
+
+
+_GAP_PAIR_RE = re.compile(r"^\s*(\S+?)\s*(?:\.{2,}|…|->|→|\s+to\s+|\s+and\s+)\s*(\S+?)\s*$")
+
+
+def _gap_window(pair: str, host: str, ctx: dict) -> dict:
+    """The window a GAP line's claim pair gives: {"a", "b", "from", "to"},
+    the earlier claim first, when both are current claims on the line's
+    host that lead with a time and the two times differ; {} otherwise (no
+    window is offered for a pair code cannot check)."""
+    from core.review_rulings import claim_ref
+    m = _GAP_PAIR_RE.match(str(pair or ""))
+    if not m or not host:
+        return {}
+    by_id = {r["id"]: r for r in ctx["claims"]}
+    rows = [by_id.get(claim_ref(x, ctx["claims"])) for x in m.groups()]
+    if None in rows or rows[0]["id"] == rows[1]["id"] or any(
+            not r["time"] or _resolve_host(r["host"], ctx["hosts"]).casefold() != host.casefold() for r in rows):
+        return {}
+    a, b = sorted(rows, key=lambda r: r["time"])
+    return {} if a["time"] == b["time"] else {"a": a["id"], "b": b["id"], "from": a["time"], "to": b["time"]}
+
+
+def _count_window(case, ref: dict) -> None:
+    """What the contents index holds of a gap's host inside its window,
+    counted once when the point is made (one scan of the index; the point's
+    line then shows the numbers as of the review, never a count per
+    render), with the call that lists them. A host the index lists no file
+    of (logs or memory only) gets the window alone."""
+    try:
+        from core.contents_index import window_counts
+        w = ref["window"]
+        lo, hi = (w[k].replace(" ", "T") + "Z" for k in ("from", "to"))
+        counts = window_counts(case, ref["host"], lo, hi)
+        if counts is not None:
+            w.update(counts, call=(f'tsk.index_find(host="{ref["host"]}", changed_from="{lo}", '
+                                   f'changed_to="{hi}", state="unread")'))
+    except Exception:  # noqa: BLE001 - the window stands without its counts
+        pass
+
+
+# The class states that close an EVIDENCE point by its class: the content
+# was read, or the class was left with a reason.
+_POINT_CLASS_CLOSED = frozenset({"read", "left"})
+
+
+def _wording_closer(text: str, ref: dict, graph: dict, claims: list | None = None) -> dict | None:
+    """The live claim a WORDING point's close line names through its chain
+    (_point_closer), or None. A line that also names a current claim off
+    the chain (claim_refs over ``claims``) closes nothing: "C0009 corrects
+    C0001" names a correction recorded beside, and C0001 still states what
+    the review flagged. Erring open costs one review; erring closed loses
+    the correction."""
+    from core.review_rulings import claim_chain, claim_now, claim_refs
+    live = claim_now(graph, str(ref.get("finding") or ""))[0]
+    if not live:
+        return None
+    chain = claim_chain(graph, str(ref.get("finding") or ""))
+    ids = {str(n.get("id")).casefold() for n in chain}
+    calls = {int(f) for n in chain for f in [n.get("source_finding_call_id"), *(n.get("merged_finding_call_ids") or [])]
+             if str(f or "").isdigit()}
+    named = False
+    for tok in re.findall(r"[#\w-]+", str(text or "")):
+        t = tok.strip("#-").casefold()
+        m = re.fullmatch(r"(?:f-?|finding)?(\d+)", t)
+        if t in ids or (m and int(m.group(1)) in calls):
+            named = True
+            break
+    if not named or any(c.casefold() not in ids for c in claim_refs(text, claims or [])):
+        return None
+    return {"claims": [live], "by": live}
+
+
+def _point_closer(text: str, item: dict, ctx: dict) -> dict | None:
+    """What a ``P<id> | closed | <id>`` line closes its point by, or None
+    (the point stays open): the current claims it names (by claim id, or by
+    the trace id of a finding behind one); for an EVIDENCE point also its
+    own class label (an L-id of the map the review was shown) when every
+    class the point stands on is read or left. A statement point closes
+    only by a ruling (_statement_points). A gap never closes by the two
+    claims that bound its window: they were in the input that raised it;
+    a gap on a host closes only by a claim on that host, one with a window
+    only by a claim that states a moment between its two bounds (_in_gap).
+    A WORDING point closes only by its own claim as it stands now: a line
+    naming any node of the claim's chain (a claim id, or the trace id of a
+    finding behind one) closes it by the live claim (claim_now); a line
+    naming another current claim, a correction recorded beside, leaves it
+    open, also when it names the chain as well."""
+    from core.review_rulings import claim_refs
+    ref = item.get("source_ref") or {}
+    if ref.get("point") == "statement":
+        return None
+    if ref.get("point") == "wording":
+        return _wording_closer(text, ref, ctx.get("graph") or {}, ctx.get("claims"))
+    bounds = {(ref.get("window") or {}).get(k) for k in ("a", "b")} - {None}
+    claims = [c for c in claim_refs(text, ctx["claims"]) if c not in bounds]
+    if ref.get("point") == "gap" and ref.get("host"):
+        rows = {r["id"]: r for r in ctx["claims"]}
+        claims = [c for c in claims if _in_gap(rows[c], ref, ctx)]
+    if claims:
+        return {"claims": claims, "by": ", ".join(claims)}
+    if ref.get("point") == "evidence" and ref.get("classes") and ref.get("label") \
+            and _resolve_label(str(text).split("|")[0].strip(), ctx["labels"]) == ref["label"]:
+        units = ctx["ledger"].get("classes") or {}
+        states = {str((units.get(c) or {}).get("state")) for c in ref["classes"]}
+        if states <= _POINT_CLASS_CLOSED:
+            return {"claims": [], "by": f"its class {ref['label']} ({', '.join(sorted(states))})"}
+    return None
+
+
+def _on_host(row: dict, host: str, ctx: dict) -> bool:
+    """Whether a claim is on a case host (``host`` by its case name, as a
+    point's or a span's record holds it): the claim's own host resolves to
+    it (two forms of one host are one, _resolve_host) or its statement
+    names it. The one host rule of a gap's close (_in_gap) and of a span
+    ruled shown (admitted)."""
+    from core.forensic_citation import host_mentioned
+    host = str(host or "")
+    return bool(host) and (_resolve_host(row["host"], ctx["hosts"]).casefold() == host.casefold()
+                           or host_mentioned(host, row["statement"]))
+
+
+def _in_gap(row: dict, ref: dict, ctx: dict) -> bool:
+    """Whether a claim can close a gap on a host: it is on that host
+    (_on_host) and, for a gap with a window, states a moment strictly
+    between its two bounds: a moment equal to a bound restates that bound
+    and says nothing of the time between them. A claim on another host or
+    at another time explains another step. Ceiling: a claim that explains
+    the window and states no moment in it does not close it; the report
+    then states the gap beside that claim."""
+    from core.review_rulings import moment_inside
+    if not _on_host(row, ref["host"], ctx):
+        return False
+    w = ref.get("window") or {}
+    return not w or moment_inside(row["statement"], w.get("from"), w.get("to"))
+
+
+def gap_inside_context(case, ledger: dict, graph: dict) -> dict:
+    """What gap_inside reads, built once per list of points: the current
+    claims (claim_rows), the hosts they resolve against (_claim_hosts) and
+    each claim's stated moments, parsed once per claim."""
+    from core.incident_window import stated_times
+    from core.review_rulings import claim_rows
+    claims = claim_rows(graph or {})
+    return {"claims": claims, "hosts": _claim_hosts(_case_hosts(case, ledger), claims),
+            "moments": {r["id"]: stated_times(r["statement"]) for r in claims}}
+
+
+def gap_inside(ref: dict, ctx: dict) -> list[tuple[str, str, bool]]:
+    """Every moment a current claim on a gap's host (_on_host) states in
+    its window, the bounds' own moments included, as (claim, moment, at a
+    bound), sorted by moment and at a bound the window's own claim first
+    (from: a, to: b): what the gap's line shows so that an event a claim
+    already states is not recorded again. A read of the window returns the
+    rows at its bounds too, and the bound claims state them, so those
+    moments are listed beside the ones strictly inside (the line shows one
+    claim per bound, the report only the inner moments:
+    core.work_order._inside_text). Data only: it closes nothing
+    (moment_inside, the close test, stays strict; _point_closer keeps its
+    bound bar). [] for a gap with no host or no window."""
+    from core.incident_window import _iso
+    w = ref.get("window") or {}
+    lo, hi = (_iso(w.get(k)) or str(w.get(k) or "").replace("T", " ") for k in ("from", "to"))
+    if not ref.get("host") or not lo or not hi:
+        return []
+    own = {lo: w.get("a"), hi: w.get("b")}
+    out = []
+    for r in ctx.get("claims") or []:
+        ts = [t for t in dict.fromkeys((ctx.get("moments") or {}).get(r["id"]) or []) if lo <= t <= hi]
+        if ts and _on_host(r, ref["host"], ctx):
+            out += [(r["id"], t, t in (lo, hi)) for t in ts]
+    return sorted(out, key=lambda p: (p[1], p[0] != own.get(p[1]), p[0]))
+
+
+def _statement_points(log, case, conclusion: str, cid, shown: dict, ctx: dict, tasks: list) -> list[dict]:
+    """Store a review's statement rulings on its entry (core.review_rulings
+    .rule: only statements it was shown, claims validated) and carry each
+    "not determined" one as a point of kind statement, identified by the
+    statement's id and text digest; a later ruling of that statement with
+    another verdict closes the point, by its claims. Returns the points
+    this review made or named again."""
+    from core import review_rulings as RR
+    from core import work_order as W
+    rulings = RR.rule(conclusion, shown, ctx["claims"])
+    log.update_reason_call(cid, statement_rulings=rulings)
+    stmts = {s["id"]: s for s in RR.statements(case)}
+    open_by = {(i["source_ref"].get("statement"), i["source_ref"].get("digest")): i
+               for i in W.open_point_items(log, case) if i["source_ref"].get("point") == "statement"}
+    out: list[dict] = []
+    for r in rulings:
+        s = stmts.get(r["id"])
+        if s is None or s["digest"] != r["digest"]:
+            continue
+        cur = open_by.get((r["id"], r["digest"]))
+        if r["verdict"] == "not determined":
+            if cur is None:
+                key = _point_key(log, f"stmt|{r['id']}|{r['digest']}")
+                cur = log.add_work_item(
+                    "blocker", _tasks_for_line(s["text"], tasks), "", None, s["text"][:400], status="proposed",
+                    extra_key="point:" + key,
+                    source_ref={"kind": "reason_call", "call_id": cid, "point": "statement", "statement": r["id"],
+                                "digest": r["digest"], "host": s["host"], "key": key, "seen_by": cid})
+            else:
+                W.update_point(log, cur["call_id"], ref={"seen_by": cid}, reopened=True)
+            out.append(cur)
+        elif cur is not None:
+            W.update_point(log, cur["call_id"], status="resolved", basis_call_id=cid, reopened=True,
+                           ref={"closed_by": r["claims"]},
+                           outcome=(f"review call {cid} ruled it {r['verdict']}"
+                                    + (f" by {', '.join(r['claims'])}" if r["claims"] else "")))
+    return out
+
+
+def _class_host(c: dict, items: dict) -> str:
+    """The host a class stands under: its own, its item's, else the name
+    the depth gives an item no host is tied to (core.evidence_depth)."""
+    from core.evidence_depth import unit_host
+    return str(c.get("host") or (items.get(str(c.get("item") or "")) or {}).get("host") or unit_host(c, items))
+
+
+def _standing_findings(case) -> dict[str, str]:
+    """{claim id: statement} of the standing claims (not superseded or
+    withdrawn), oldest first."""
+    try:
+        from core.claim_graph import load_graph
+        nodes = (load_graph(case).get("nodes") or {}).values() if case else []
+    except Exception:  # noqa: BLE001
+        return {}
+    return {str(n.get("id")): str(n.get("statement") or "") for n in nodes
+            if isinstance(n, dict) and n.get("kind", "claim") == "claim" and n.get("id")
+            and n.get("status") not in ("superseded", "withdrawn")}
+
+
+def _resolve_host(text: str, hosts: list[str]) -> str:
+    """A host as a review wrote it: case-folded exact; else the one host
+    whose first dot label it is (or whose name is its first dot label); else
+    the one host ending in it at a "-" or "." boundary; "" when none or
+    several."""
+    t = " ".join(str(text or "").split()).casefold()
+    if not t:
+        return ""
+    exact = [h for h in hosts if h.casefold() == t]
+    if exact:
+        return exact[0]
+    for found in ([h for h in hosts if h.casefold().split(".")[0] in (t, t.split(".")[0])],
+                  [h for h in hosts if h.casefold().endswith(t) and h.casefold()[-len(t) - 1:-len(t)] in ("-", ".")]):
+        if found:
+            return found[0] if len(found) == 1 else ""
+    return ""
+
+
+def _resolve_label(text: str, labels: dict[str, str]) -> str:
+    """A class label as a review wrote it: an L-id from the map it was
+    shown; else a label by its text or its handle (case-folded), else the
+    one label whose handle starts with it; "" when none or several."""
+    from core.evidence_leave import label_handle
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    m = _LABEL_ID_RE.match(t)
+    if m and f"L{int(m.group(1))}" in labels:
+        return labels[f"L{int(m.group(1))}"]
+    values = list(dict.fromkeys(labels.values()))
+    h = label_handle(t)
+    exact = [lab for lab in values if lab.casefold() == t.casefold() or label_handle(lab) == h]
+    if exact:
+        return exact[0]
+    prefix = [lab for lab in values if h and label_handle(lab).startswith(h)]
+    return prefix[0] if len(prefix) == 1 else ""
+
+
+def admitted(conclusion: str, ctx: dict, shown: dict) -> dict:
+    """What a review's reply makes, the one admission its hook
+    (blocker_work_items) and the live probe's judges read: {"refs": the
+    rulings of the points it was shown (a P-id it was not shown makes
+    nothing), "points": [(line, source_ref with its key)], "notes": the
+    lines that are the review's note (_point_ref), "spans": its span
+    rulings (core.review_rulings.rule_spans over the spans its record
+    lists; a shown ruling stands only on a ground that function checks, a
+    claim by the host rule _on_host, a shared value under the measure of
+    the case's spans (_long_from), and a shown line with none is a gap
+    ruling)}. A gap ruling is also in "points": a gap point on the span's
+    host with the span's window as the record holds it, under the key a
+    GAP line naming that pair has."""
+    from core import review_rulings as RR
+    listed = {int(x) for x in shown.get("points") or [] if str(x).isdigit()}
+    spans = shown.get("spans") if isinstance(shown.get("spans"), dict) else {}
+    out: dict = {"refs": [], "points": [], "notes": [],
+                 "spans": RR.rule_spans(conclusion, spans, ctx["claims"],
+                                        lambda row, host: _on_host(row, host, ctx), _long_from(ctx), listed)}
+    for p in review_points(conclusion):
+        if "ref" in p:
+            if p["ref"] in listed:
+                out["refs"].append(p)
+            continue
+        ref = _point_ref(p, ctx)
+        if ref is None:
+            out["notes"].append(_point_note(p, ctx))
+        else:
+            out["points"].append((p, ref))
+    for r in out["spans"]:
+        if r["verdict"] == "gap":
+            host = _resolve_host(r["host"], ctx["hosts"]) or str(r["host"])
+            out["points"].append((
+                {"kind": "gap", "host": host, "label": "", "finding": "", "text": r["text"]},
+                {"point": "gap", "host": host, "window": {k: r[k] for k in ("a", "b", "from", "to")},
+                 "key": f"gap|{host.casefold()}|{r['a']}..{r['b']}"}))
+    return out
+
+
+def _read_whole(host: str, label: str, classes: list[str], ctx: dict) -> bool:
+    """Whether an EVIDENCE line names only evidence no read is left on:
+    every class it names is read whole; or it names no class on a host
+    every class of which is read whole. A class parsed, read in part or
+    left still offers a step or a reopen, and a host with no class, an
+    unresolved host, or a label no class of that host carries is not
+    judged here: those lines stay points."""
+    units = ctx["ledger"].get("classes") or {}
+    if classes:
+        return all(str((units.get(c) or {}).get("state")) == "read" for c in classes)
+    if not host or label:
+        return False
+    own = [c for c in ctx["classes"] if _class_host(c, ctx["items"]).casefold() == host.casefold()]
+    return bool(own) and all(str(c.get("state")) == "read" for c in own)
+
+
+def _point_note(p: dict, ctx: dict) -> str:
+    """A line that is the review's note, as the report quotes it: what it
+    named and its text."""
+    if p["kind"] == "wording":
+        return f"{p.get('finding') or '?'}: {p['text']}"[:400]
+    host = _resolve_host(p["host"], ctx["hosts"])
+    label = _resolve_label(p["label"], ctx["labels"])
+    return (f"{host}, {label} (read whole): " if label else f"{host} (every class read whole): ") + p["text"][:320]
+
+
+def _point_ref(p: dict, ctx: dict) -> dict | None:
+    """A parsed point's fields as its source_ref, with its identity key;
+    None for a line that is the review's note: a WORDING line whose id
+    names no standing finding, an EVIDENCE line on evidence read whole
+    (_read_whole). A WORDING line on the live claim of an open wording
+    point (_wording_live) is that point again, keyed by its pointed claim."""
+    if p["kind"] == "wording":
+        fid = next((f for f in ctx["findings"] if f.casefold() == p["finding"].casefold()), "")
+        if not fid:
+            return None
+        fid = (ctx.get("wording_live") or {}).get(fid.casefold(), fid)
+        return {"point": "wording", "finding": fid, "key": f"wording|{fid.casefold()}"}
+    if p["kind"] == "gap":
+        # A gap is identified by its host and the claim pair it lies
+        # between (a reworded repeat is the same point); with no pair code
+        # can check, by its host and its words.
+        from core.investigation_tasks import fingerprint_text
+        host = _resolve_host(p["host"], ctx["hosts"])
+        window = _gap_window(p.get("pair") or "", host, ctx)
+        named = host.casefold() or " ".join(p["host"].casefold().split()).strip("-")
+        return {"point": "gap", "host": host, **({"window": window} if window else {}),
+                "key": f"gap|{named}|" + (f"{window['a']}..{window['b']}" if window
+                                          else fingerprint_text(p["text"])[:12])}
+    host = _resolve_host(p["host"], ctx["hosts"])
+    label = _resolve_label(p["label"], ctx["labels"])
+    classes = [str(c["id"]) for c in ctx["classes"] if host and label and c.get("label") == label
+               and _class_host(c, ctx["items"]).casefold() == host.casefold()]
+    if _read_whole(host, label, classes, ctx):
+        return None
+    named = tuple(x if x.strip(" -") else "" for x in (host or p["host"], label or p["label"]))  # "-" names nothing
+    key = ("evidence|" + "|".join(" ".join(x.split()).casefold() for x in named) if any(named)
+           else "evidence|text|" + " ".join(p["text"].casefold().split()))
+    return {"point": "evidence", "host": host, "label": label, "classes": classes, "key": key}
+
+
+def _point_key(log, key: str) -> str:
+    """The identity a point is stored under: its key, or, after a point of
+    that key was settled, the next generation of it (a settled point is
+    never reopened; the same blocker raised again is a new point)."""
+    from core import work_order as W
+    same = [i for i in log.work_items() if W.is_point(i)
+            and re.sub(r"#r\d+$", "", str((i.get("source_ref") or {}).get("key") or "")) == key]
+    live = next((i for i in same if i.get("status") in W.OPEN), None)
+    if live is not None:
+        return str(live["source_ref"]["key"])
+    return f"{key}#r{len(same)}" if same else key
+
+
+def _point_basis(log, ledger: dict, ref: dict) -> str:
+    """What a point's settling is judged against: the findings on its host
+    (the trace's finding entries and the claims, as _findings_fingerprint
+    reads them, that name the host) and its classes' state and reason; for a
+    WORDING point what its claim's chain states (each distinct confidence
+    and wording in order, core.review_rulings.claim_chain, and the live
+    claim's status) and the analyst's decline: a re-record in other words,
+    or a decline, is due a review; an identical re-record or a fold of the
+    same words changes nothing a review would read. With no host the whole
+    findings fingerprint."""
+    import hashlib
+    if not ref.get("host") and ref.get("point") != "wording":
+        return _findings_fingerprint(log)
+    from core.forensic_citation import host_mentioned
+    case = log.case_dir()
+    try:
+        from core.claim_graph import load_graph
+        graph = load_graph(case) if case else {}
+        nodes = [n for n in (graph.get("nodes") or {}).values()
+                 if isinstance(n, dict) and n.get("kind", "claim") == "claim"]
+    except Exception:  # noqa: BLE001
+        graph, nodes = {}, []
+    row = lambda n: f"{n.get('id')}|{n.get('confidence')}|{n.get('status')}|{n.get('superseded_by') or ''}"  # noqa: E731
+    if ref.get("point") == "wording":
+        from core.review_rulings import _fold, claim_chain
+        chain = claim_chain(graph, str(ref.get("finding") or ""))
+        rows = []
+        for n in chain:
+            said = f"{str(n.get('confidence') or '').upper()}|{_fold(n.get('statement')).casefold()}"
+            if not rows or rows[-1] != said:
+                rows.append(said)
+        rows.append(f"end|{(chain[-1].get('status') if chain else '')}")
+        if isinstance(ref.get("declined"), dict):
+            rows.append("declined|" + json.dumps(ref["declined"], sort_keys=True, default=str))
+    else:
+        host = str(ref["host"])
+        rows = sorted(row(n) for n in nodes if str(n.get("host") or "").casefold() == host.casefold()
+                      or host_mentioned(host, str(n.get("statement") or "")))
+        rows += sorted(f"F{e.get('call_id')}|{e.get('confidence')}" for e in log._entries or []
+                       if e.get("type") == "finding" and (str(e.get("host") or "").casefold() == host.casefold()
+                                                          or host_mentioned(host, str(e.get("description") or ""))))
+        units = ledger.get("classes") or {}
+        rows += [f"{c}|{(units.get(c) or {}).get('state')}|{(units.get(c) or {}).get('reason') or ''}"
+                 for c in ref.get("classes") or []]
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+
+
+# The part of the review lists' room SPANS keeps ahead of the EVIDENCE
+# CLASSES rows (_review_input).
+_SPANS_FLOOR = 0.2
+
+
+def _review_input(log, spans: tuple[list[dict], int] = ((), 0)) -> tuple[str, dict]:
+    """The review's code-built lists under the point contract, in this
+    order inside the one input bound (_SYNTHESIZE_INPUT_CHARS; the code
+    blocks of other sources, the claims, the statements and the same-object
+    groups, go before them): OPEN REVIEW POINTS (the reviewer closes one by
+    a claim, or repeats it by its id; a statement point is not here, its
+    statement is ruled in STATEMENTS), HOSTS (the names an EVIDENCE line
+    takes its host from), EVIDENCE CLASSES (L<n> | label | its classes'
+    states, counted over hosts), SPANS (``spans``: the spans _ruling_blocks
+    picked, each S<n> | host | its two bounding claims and times |
+    duration, with a standing ruling, and how many more it left out: the
+    review rules each by its id). The claim ids are the CLAIMS block's
+    (_ruling_blocks). The lists, headers and cut notices included, stay
+    inside their share of the bound (_synth_bound); a list cut says how
+    many it left out, and a point cut is not shown (only a point the
+    review was shown can be closed by it). SPANS keeps _SPANS_FLOOR of the
+    room ahead of the class rows: a span cut is listed first by the next
+    review once the listed ones are ruled, a class row has no such turn,
+    so the classes keep the larger part and the spans are never left with
+    none. Moved points (moved_points) are listed first: a cut point is
+    never restamped, so a moved one the bound cut would stay moved for
+    good. Returns (text, record): the record, stored on the review's
+    entry, holds the point ids, the L-id map and the spans by S-id it
+    showed, for the reply's parser (blocker_work_items)."""
+    from core import work_order as W
+    from core.coverage_ledger import load_ledger
+    case = log.case_dir()
+    ledger = load_ledger(case) if case else {}
+    items = ledger.get("items") or {}
+    classes = [c for c in (ledger.get("classes") or {}).values() if isinstance(c, dict)]
+    states: dict[str, dict[str, int]] = {}
+    for c in classes:
+        if c.get("label"):
+            per = states.setdefault(str(c["label"]), {})
+            per[str(c.get("state") or "pending")] = per.get(str(c.get("state") or "pending"), 0) + 1
+    labels = {f"L{n}": lab for n, lab in enumerate(sorted(states, key=str.casefold), 1)}
+    hosts = {_class_host(c, items) for c in classes} - {""}
+    try:
+        from core.claim_graph import load_graph
+        from core.review_rulings import claim_rows
+        dated = {r["host"] for r in claim_rows(load_graph(case)) if r["host"] and r["time"]} if case else set()
+    except Exception:  # noqa: BLE001 - the hosts of the classes alone
+        dated = set()
+    # A dated claim's host under the case host it names (_case_hosts); one
+    # no class stands under (logs or memory only) is listed by its own name.
+    known = _case_hosts(case, ledger)
+    hosts = sorted(hosts | {_resolve_host(h, known) or h for h in dated}, key=str.casefold)
+    from core.review_rulings import span_line
+    span_by = {f"S{n}": s for n, s in enumerate(spans[0], 1)}
+    points = [p for p in W.open_points(log, case) if p["kind"] != "statement"]
+    moved = set(moved_points(log))
+    points.sort(key=lambda p: p["id"] not in moved)
+
+    def where(p: dict) -> str:
+        if p["kind"] == "wording":
+            live = p.get("live") or p["finding"]
+            return f"WORDING | {live}" + (f" (re-record of {p['finding']})" if live != p["finding"] else "")
+        if p["kind"] == "gap":
+            w = p["window"]
+            return f"GAP | {p['host'] or '-'} | " + (f"{w['a']}..{w['b']}" if w else "-")
+        return f"EVIDENCE | {p['host'] or '-'} | {p['label'] or '-'}"
+
+    def said(p: dict) -> str:
+        """A declined wording point carries the analyst's reason: the review rules it."""
+        d = p.get("declined") or {}
+        return (f" | declined (calls {', '.join(str(c) for c in d.get('calls') or [])}): "
+                f"{json.dumps(' '.join(str(d.get('note') or '').split())[:200], ensure_ascii=False)}" if d else "")
+
+    def words(p: dict) -> str:
+        """A point's words, with what changed under them since: a claim they
+        name replaced or withdrawn (work_order.over_note), its live end in
+        CLAIMS (_ruling_blocks). The words keep the ask a replacing claim
+        must answer to close the point."""
+        return " ".join(p["text"].split())[:240] + W.over_note(p.get("over") or [])
+    sections = [
+        ("OPEN REVIEW POINTS (rule each by its id in the POINTS section: - P<id> | closed | <claim id> once a "
+         "claim settles it, else - P<id> | open | -)",
+         "points", [(str(p["id"]), f"P{p['id']} | {where(p)} | {words(p)}{said(p)}") for p in points]),
+        ("HOSTS", "hosts", [(h, h) for h in hosts]),
+        ("EVIDENCE CLASSES (L-id | class label | its classes by state, over hosts)", "labels",
+         [(k, f"{k} | {lab} | " + ", ".join(f"{s} {n}" for s, n in sorted(states[lab].items())))
+          for k, lab in labels.items()]),
+        ("SPANS (the time between two consecutive dated claims on one host; rule each by its id in the SPANS "
+         "section: S-id | host | earlier claim and its time .. later claim and its time | duration [standing "
+         "ruling])", "spans", [(k, span_line(k, s)) for k, s in span_by.items()]),
+    ]
+    room = _synth_bound("review_lists")
+    head_cost = lambda head: len(head) + 3 + 60    # noqa: E731 - its header, the separator, room for its cut notice
+    floor = min(head_cost(sections[-1][0]) + sum(len(line) + 1 for _k, line in sections[-1][2]),
+                int(room * _SPANS_FLOOR)) if span_by else 0
+    used = 0
+    blocks: list[str] = []
+    record: dict = {"points": [], "labels": {}, "spans": {}}
+    for head, kind, rows in sections:
+        left_out = spans[1] if kind == "spans" else 0     # those _ruling_blocks did not pass on
+        if not rows and not left_out:
+            continue
+        lines = [f"{head}:"]
+        kept = 0
+        used += head_cost(head)
+        for key, line in rows:
+            if used + len(line) + 1 > (room - floor if kind == "labels" else room):
+                break
+            lines.append(line)
+            used += len(line) + 1
+            kept += 1
+            if kind == "points":
+                record["points"].append(int(key))
+            elif kind == "labels":
+                record["labels"][key] = labels[key]
+            elif kind == "spans":
+                record["spans"][key] = {f: span_by[key][f] for f in ("host", "a", "b", "from", "to")}
+                # A standing shown ruling's claims and ground: a shown line
+                # that names no new ground keeps it. A closed point's
+                # claims are no ground of a shown ruling: the record marks
+                # the close, and such a line rules nothing (rule_spans).
+                st = span_by[key].get("standing") or {}
+                if st.get("verdict") == "shown" and st.get("claims"):
+                    record["spans"][key]["standing"] = {"claims": list(st["claims"]), **{
+                        f: st[f] for f in ("ground", "tie") if st.get(f)}}
+                elif st:
+                    record["spans"][key]["standing"] = {"closed": st.get("point")}
+        if kept < len(rows) or left_out:
+            lines.append(f"[… {len(rows) - kept + left_out} more not listed: the input bound …]")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks), record
+
+
+def _case_spans(rows: list[dict], known: list[str]) -> dict:
+    """The case's spans (core.review_rulings.span_rows), a claim's host
+    under the case host it names: the one population a review's listing,
+    the standing of its rulings (_span_view) and their admission
+    (_long_from) read, so a shared value is judged by one measure where it
+    is stored and where it is read again."""
+    from core import review_rulings as RR
+    return RR.span_rows(rows, lambda h: _resolve_host(h, known) or h)
+
+
+def _long_from(ctx: dict) -> int:
+    """The length from which a span is long among the case's spans
+    (core.review_rulings.long_from) over a review context's claims."""
+    from core import review_rulings as RR
+    return RR.long_from(_case_spans(ctx["claims"], ctx["case_hosts"]))
+
+
+def _span_view(log, case, graph: dict | None = None, rows: list[dict] | None = None) -> dict:
+    """The run's spans as a review reads them (core.review_rulings
+    .review_spans): the spans between each host's consecutive dated
+    claims, a claim's host under the case host it names (_case_hosts),
+    with their standing rulings, each read over the current claims by the
+    host rule a review's rulings are admitted by (_on_host) and the
+    measure of the same spans (_case_spans)."""
+    from core import review_rulings as RR
+    from core.coverage_ledger import load_ledger
+    if graph is None:
+        from core.claim_graph import load_graph
+        graph = load_graph(case)
+    known = _case_hosts(case, load_ledger(case))
+    rows = RR.claim_rows(graph) if rows is None else rows
+    by_host = _case_spans(rows, known)
+    ctx = {"hosts": _claim_hosts(known, rows)}
+    return RR.review_spans(by_host, RR.span_states(log, case, graph, by_host, rows,
+                                                   lambda row, host: _on_host(row, host, ctx)))
+
+
+def unruled_spans(log) -> list[dict]:
+    """The spans between dated claims a review still owes a ruling
+    (review_spans' "unruled"); none with blocker items off, with no case,
+    or when the spans cannot be read."""
+    from core.deferred_intents import blocker_items_on
+    case = log.case_dir() if log is not None else None
+    if not case or not blocker_items_on():
+        return []
+    try:
+        return _span_view(log, case)["unruled"]
+    except Exception:  # noqa: BLE001 - no span is owed on a graph that cannot be read
+        return []
+
+
+def _same_object_text(nodes: dict, listed) -> str:
+    """SAME OBJECT as the synthesis sends it: the groups ids only when
+    CLAIMS lists every grouped belief (``listed``), with their statements
+    otherwise."""
+    from core.same_object import groups, synthesis_block
+    in_claims = bool(listed) and all(m["id"] in listed for _k, ms in groups(nodes) for m in ms)
+    return synthesis_block(nodes, _synth_bound("same_object"), statements=not in_claims)
+
+
+def _ruling_blocks(log) -> tuple[str, str, dict, list[str], tuple[list[dict], int], str]:
+    """The CLAIMS and STATEMENTS blocks of the review input, each inside
+    its share of the bound (core.review_rulings): the current claims as
+    the one id space the review's lines name, and the analyst's statements
+    with their standing rulings. When the bound cuts the claims, those an
+    open point, a standing ruling or a same-object group names are kept
+    first; the rest of the room is shared in turns by the bounds of the
+    spans the review is to rule, in the spans' listing order, and the
+    stronger claims (claims_block). Only the spans the lists' bound has
+    room for bid for it (one dry build of the lists with every span: a
+    bound pair of a span SPANS cannot list would cost two claims and rule
+    nothing). With same-object groups on, COUNT SCOPES (core.count_scope)
+    sets the counts claims state on one table beside the selections they
+    count: its claims follow ``first`` in CLAIMS (claims_block's
+    ``second``), a claim CLAIMS leaves out is named with its finding (the
+    id FINDINGS carries), and it takes what
+    SAME OBJECT as sent leaves of their share, at most half. Returns
+    (claims, statements, {statement id: digest} shown, the claim ids
+    listed, (the spans to list: those with both bounds in CLAIMS, how many
+    more are left out), COUNT SCOPES or "")."""
+    from core import review_rulings as RR
+    from core import work_order as W
+    from core.claim_graph import load_graph
+    case = log.case_dir()
+    if not case:
+        return "", "", {}, [], ([], 0)
+    graph = load_graph(case)
+    rows = RR.claim_rows(graph)
+    stmts = RR.statements(case)
+    rulings = RR.standing(log, case, stmts, graph)
+    first = {c for r in rulings.values() for c in r["claims"]}
+    for p in W.open_points(log, case):
+        # A point's note names the claims that replaced the ones its words name.
+        first |= {p["finding"], p["window"].get("a"), p["window"].get("b")} | {now for _c, now in p["over"] if now}
+    try:
+        from core.same_object import groups, same_object_on
+        if same_object_on():
+            first |= {m["id"] for _k, ms in groups(graph.get("nodes") or {}) for m in ms}
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        view = _span_view(log, case, graph, rows)
+        # The lists cut SPANS at a line, so what fits is a prefix of the
+        # listing order; fewer spans never number or cost more.
+        fit = view["list"][:len(_review_input(log, (view["list"], 0))[1]["spans"])]
+    except Exception:  # noqa: BLE001 - a review without its spans still runs
+        view, fit = {"list": [], "more": 0}, []
+    nodes = graph.get("nodes") or {}
+    counted: tuple[list[dict], list[str]] | None = None
+    share = _synth_bound("same_object")
+    try:
+        from core import count_scope
+        from core.same_object import same_object_on
+        if same_object_on():
+            by_id = {str(n.get("id")): n for n in nodes.values() if isinstance(n, dict)}
+            current = [by_id[r["id"]] for r in rows if r["id"] in by_id]
+            counted = (current, count_scope.block(log, current, share // 2)[1])
+    except Exception:  # noqa: BLE001 - a review without the count scopes still runs
+        counted = None
+    claims, listed = RR.claims_block(rows, _synth_bound("claims"), first, [(s["a"], s["b"]) for s in fit],
+                                     **({"second": counted[1]} if counted and counted[1] else {}))
+    text, shown = RR.statements_block(stmts, rulings, _synth_bound("statements"))
+    spans = [s for s in fit if s["a"] in listed and s["b"] in listed]
+    count = ""
+    if counted and counted[1]:
+        try:
+            sent = len(_same_object_text(nodes, listed))
+        except Exception:  # noqa: BLE001 - no groups sent, the count scopes keep their half
+            sent = 0
+        try:
+            from core import count_scope
+            room = min(share // 2, share - sent - 2)
+            count = count_scope.block(log, counted[0], room, listed=set(listed))[0] if room > 0 else ""
+        except Exception:  # noqa: BLE001
+            count = ""
+    return claims, text, shown, listed, (spans, view["more"] + len(view["list"]) - len(spans)), count
+
+
+def rereview_due(log) -> tuple[str, str]:
+    """Whether the finish owes a review (the loop runs it in-process, once
+    per findings fingerprint): ``(fingerprint, "")`` when review points are
+    open, a standing statement has no ruling or a span between dated
+    claims has none (unruled_spans), and the findings are other
+    than the newest review read or an open point moved since its review
+    (moved_points; the key is review_key) (a point closes only by a review
+    line, so without this a finding recorded after a point, or a read of
+    its class, is never set against it). ``("", reason)`` when one is owed in a phase reason.synthesize
+    refuses (the caller logs the skip; a refused call would count toward
+    the refuse latch); ``("", "")`` when none is owed. The first review of
+    a run is the Report entry gate's and the close-out's, never this
+    one's. A behaviour guard: no finding, no call."""
+    from core.deferred_intents import blocker_items_on
+    if not blocker_items_on():
+        return "", ""
+    entries = list(log._entries or [])
+    last = next((e for e in reversed(entries) if e.get("type") == "reason_call"
+                 and e.get("tool") == "reason_synthesize" and e.get("success")
+                 and (e.get("conclusion") or "").strip()), None)
+    if last is None:
+        return "", ""
+    fp = _findings_fingerprint(log)
+    moved = moved_points(log)
+    if last.get("findings_fingerprint") == fp and not moved:
+        return "", ""
+    fp = review_key(fp, moved)
+    from core import review_rulings as RR
+    from core import work_order as W
+    case = log.case_dir()
+    if not W.open_point_items(log, case) and not RR.unruled(log, case) and not unruled_spans(log):
+        return "", ""
+    # The phase reason.synthesize reads (the log's, after the last
+    # transition), through the same test, so a review is never owed where
+    # the call would be refused.
+    from core.investigation_exit import phase_reached
+    phase = str(getattr(log, "_current_phase", "") or "")
+    if not phase_reached(phase, "Analyze"):
+        return "", f"phase {phase or 'not set'}"
+    return fp, ""
 
 
 def _blocker_tasks(case_dir) -> list[tuple[str, str]]:
@@ -2447,18 +3836,70 @@ def _tasks_for_line(line: str, tasks: list[tuple[str, str]]) -> list[str]:
 
 def _findings_fingerprint(log) -> str:
     """The run's findings as a synthesis reads them: each finding entry of
-    the trace and each claim of the graph with its confidence and status."""
+    the trace and each claim of the graph with its confidence and status;
+    with blocker items on also the analyst's standing statements by id and
+    text digest (a statement added or changed is one no review ruled)."""
     import hashlib
     rows = sorted(str(e.get("call_id")) for e in log._entries or [] if e.get("type") == "finding")
+    try:
+        from core.deferred_intents import blocker_items_on
+        if blocker_items_on() and log.case_dir():
+            from core.review_rulings import statements
+            rows += sorted(f"S|{st['id']}|{st['digest']}" for st in statements(log.case_dir()))
+    except Exception:  # noqa: BLE001
+        pass
     try:
         from core.claim_graph import load_graph
         case = log.case_dir()
         nodes = (load_graph(case).get("nodes") or {}).values() if case else []
+        nodes = list(nodes)
         rows += sorted(f"{n.get('id')}|{n.get('confidence')}|{n.get('status')}|{n.get('superseded_by') or ''}"
                        for n in nodes if isinstance(n, dict) and n.get("kind", "claim") == "claim")
+        from core.same_object import same_object_on
+        if same_object_on():
+            # A conflict or a revised conclusion changes the SAME OBJECT
+            # groups the synthesis read: a new one is due.
+            rows += sorted(f"{n.get('id')}|{n.get('confidence')}|{n.get('status')}|{n.get('superseded_by') or ''}"
+                           for n in nodes if isinstance(n, dict) and n.get("kind") == "conclusion")
+            rows += sorted(f"{n.get('id')}|{n.get('status')}|{n.get('reconciliation_status') or ''}"
+                           for n in nodes if isinstance(n, dict) and n.get("kind") == "conflict")
     except Exception:  # noqa: BLE001
         pass
     return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+
+
+def moved_points(log) -> list[int]:
+    """The open review points whose basis (_point_basis: the claims and
+    findings on the point's host, its classes' state and reason) is other
+    than the one stamped by the newest review that made, named or was shown
+    it. Only a review closes a point, so a class read or left with no
+    finding recorded makes one due: every reader that asks "does the last
+    review stand" asks this too (_synthesis_stands, rereview_due, the
+    Report entry gate). A point with no stamp (a statement point) never
+    counts."""
+    from core import work_order as W
+    case = log.case_dir()
+    points = [i for i in W.open_point_items(log, case) if (i.get("source_ref") or {}).get("basis")]
+    if not points:
+        return []
+    from core.coverage_ledger import load_ledger
+    ledger = load_ledger(case) if case else {}
+    return [int(i["call_id"]) for i in points
+            if _point_basis(log, ledger, i["source_ref"]) != i["source_ref"]["basis"]]
+
+
+def review_key(fingerprint: str, moved: list[int]) -> str:
+    """What a "once per" review memo is keyed by: the findings fingerprint
+    and the points that moved since their review (moved_points)."""
+    return fingerprint + ("|" + ",".join(str(n) for n in moved) if moved else "")
+
+
+def moved_note(moved: list[int]) -> str:
+    """The sentence that says a review of moved points is due."""
+    ids = ", ".join(f"P{n}" for n in moved[:8]) + (f" and {len(moved) - 8} more" if len(moved) > 8 else "")
+    it = "it" if len(moved) == 1 else "them"
+    return (f"The class of {ids} or the findings on its host changed since the review that last read {it}: "
+            f"reason.synthesize reads {it} again and closes each point that is settled.")
 
 
 def _synthesis_stands(log) -> dict | None:
@@ -2466,7 +3907,8 @@ def _synthesis_stands(log) -> dict | None:
     is answered by a pointer to that one instead of a new call (a behaviour
     guard, ATLAS_SYNTHESIS_STANDS): the same findings give the same punch
     list, and its blockers are already work items. None when a new call is
-    due."""
+    due: also when an open review point moved since its review
+    (moved_points), which only a review can close."""
     from core.envfile import env_flag
     if not env_flag("ATLAS_SYNTHESIS_STANDS"):
         return None
@@ -2484,9 +3926,12 @@ def _synthesis_stands(log) -> dict | None:
     # synthesis due. A synthesis with no fingerprint (an older run) does too.
     if not last.get("findings_fingerprint") or last["findings_fingerprint"] != _findings_fingerprint(log):
         return None
-    items = [i for i in log.work_items() if i.get("origin") == "blocker"
-             and (i.get("source_ref") or {}).get("call_id") == cid]
-    open_items = [i for i in items if i.get("status") in ("due", "proposed")]
+    if moved_points(log):
+        return None
+    from core.work_order import is_point, open_point_items
+    items = _review_items(log, cid)
+    open_items = [i for i in items if i.get("status") in ("due", "proposed") and not is_point(i)]
+    points = open_point_items(log, log.case_dir())      # every review's, by the one rule of a point's state
     return {
         "success": True, "synthesis_stands": cid,
         "conclusion": str(last.get("conclusion") or "")[:1500],
@@ -2494,13 +3939,57 @@ def _synthesis_stands(log) -> dict | None:
                  "second one is not needed."
                  + (" Its blockers are work items: " + ", ".join(f"#{i['call_id']} {i.get('status')}"
                                                                    for i in open_items[:8])
-                    + "; read each one or let the read fail." if open_items else "")),
+                    + "; read each one or let the read fail." if open_items else "")
+                 + (" Its review points stay open: " + _points_state(points[:8])
+                    + ". " + POINT_SETTLES if points else "")),
     }
 
 
-def _blocker_state(i: dict) -> str:
-    """A blocker work item's state as the report check names it."""
+# How a review point settles, the same words wherever one is named.
+POINT_SETTLES = ("A later reason.synthesize closes each by the claim that settles it (a point on a class also "
+                 "once that class is read, or left with a same-host reason, coverage.set_evidence_disposition); "
+                 "a point no review closes stays open and is stated in the report; a point takes no ruling.")
+
+
+def _review_items(log, cid) -> list[dict]:
+    """The blocker items a review made or repeated: its own, and the review
+    points it named again (``seen_by``)."""
+    return [i for i in log.work_items() if i.get("origin") == "blocker"
+            and cid in ((i.get("source_ref") or {}).get("call_id"), (i.get("source_ref") or {}).get("seen_by"))]
+
+
+def _with_open_points(log, points: list[dict]) -> list[dict]:
+    """A review's points and every other point still open, whichever
+    review raised it (one a review left out stays open and is named)."""
+    from core.work_order import open_point_items
+    seen = {i["call_id"] for i in points}
+    return points + [i for i in open_point_items(log, log.case_dir()) if i["call_id"] not in seen]
+
+
+def _points_state(points: list[dict]) -> str:
+    """Each item's _blocker_state, "; "-joined, from one open_points pass
+    (a pass loads the claim graph while a gap with a window is open)."""
+    from core import work_order as W
+    from core.execution_log import log
+    rows = {p["id"]: p for p in W.open_points(log, log.case_dir())}
+    return "; ".join(_blocker_state(i, rows) for i in points)
+
+
+def _blocker_state(i: dict, rows: dict | None = None) -> str:
+    """A blocker work item's state as the report check names it; a review
+    point by its id, what it names, its class's state and the next step.
+    ``rows``: the open points by id (_points_state), read here if not given."""
+    from core import work_order as W
     st = i.get("status")
+    if W.is_point(i):
+        if rows is None:
+            from core.execution_log import log
+            rows = {p["id"]: p for p in W.open_points(log, log.case_dir())}
+        if i["call_id"] in rows:
+            return W.point_line(rows[i["call_id"]])
+        if st == "resolved":
+            return f"P{i['call_id']} settled by review call {i.get('basis_call_id')}"
+        return f"P{i['call_id']} {st}"
     if st == "proposed":
         return "proposed (the director decides)"
     if st == "due":
@@ -2528,17 +4017,27 @@ def _blocker_items_warning(entries: list) -> str:
     if synth is None:
         return ""
     cid = synth.get("call_id")
-    items = [i for i in log.work_items() if i.get("origin") == "blocker"
-             and (i.get("source_ref") or {}).get("call_id") == cid]
+    items = _review_items(log, cid)
     if not items:
-        items = blocker_work_items(str(synth.get("conclusion") or ""), cid)
-    if not items:
+        # The backfill creates points, never reopens or settles one (force).
+        items = blocker_work_items(str(synth.get("conclusion") or ""), cid, force=False)
+    from core.work_order import is_point
+    legacy = [i for i in items if not is_point(i)]
+    points = _with_open_points(log, [i for i in items if is_point(i)])
+    if not legacy and not points:
         return ""
-
-    return (f"Reviewer blockers from reason.synthesize call {cid}: "
-            + "; ".join(f"#{i['call_id']} {_blocker_state(i)}" for i in items)
-            + ". Read each open item or let the read fail; the report lists every item not read. "
-            f"The synthesis of call {cid} stands: a second reason.synthesize is not needed.")
+    text = ""
+    if legacy:
+        text = (f"Reviewer blockers from reason.synthesize call {cid}: "
+                + "; ".join(f"#{i['call_id']} {_blocker_state(i)}" for i in legacy)
+                + ". Read each open item or let the read fail; the report lists every item not read. ")
+    if points:
+        text += (f"Review points from reason.synthesize call {cid}, not established (the report states each "
+                 "open one): " + _points_state(points) + ". " + POINT_SETTLES + " ")
+    moved = moved_points(log) if points else []
+    if moved:
+        return text + moved_note(moved)
+    return text + f"The synthesis of call {cid} stands: a second reason.synthesize is not needed."
 
 
 def _composer_on() -> bool:
@@ -2902,8 +4401,14 @@ def _split_case_questions(blob: str) -> list[str]:
         - task-0002: Was there lateral movement?
 
     Those must not be truncated at the first ``?``.
+
+    The answers to confirm that follow the questions
+    (``investigation_tasks.weak_answer_block``) are tracked requests, never
+    questions of their own: the blob is cut at their header first, whatever
+    the punctuation of the request before it.
     """
-    text = (blob or "").strip()
+    from core.investigation_tasks import strip_weak_block
+    text = strip_weak_block(blob)
     if not text:
         return []
     lines = text.splitlines()
@@ -3229,6 +4734,136 @@ def _withdrawn_since_last_check(trace: list[dict], case_dir) -> list[str]:
     return sorted(out)
 
 
+def _review_withdrawals(ids: list[str], trace: list[dict], case_dir) -> tuple[list[str], list[str]]:
+    """Of the withdrawn claims ``ids``, those withdrawn while under review
+    (the node keeps the review's ``invalidated_at``, which a re-validation
+    drops), split by structure: withdrawn after a call read evidence the
+    review named, made after the review was raised and before the
+    withdrawal (the review's last exit: a read that contradicted the
+    finding), and withdrawn with no such read. A review that names no
+    evidence at all (an analyst-context change) has no such read. One
+    whose evidence was only removed is in neither list: no read could
+    precede its withdrawal, which the gate names as that row's way
+    (_review_blocker), so it is named as any withdrawal is and not held to
+    a read."""
+    if not ids or not case_dir:
+        return [], []
+    from core.claim_graph import load_graph
+    from core.coverage_ledger import image_reads
+    from tools._gates.citation_support import evidence_calls, has_output
+    from tools._gates.lineage_relevance import entry_text
+    from tools.claim_tools import _iso, _names_any
+    nodes = load_graph(case_dir).get("nodes") or {}
+    calls = evidence_calls(trace or [])
+    read_first: list[str] = []
+    unread: list[str] = []
+    for nid in ids:
+        node = nodes.get(nid) or {}
+        raised, gone = _iso(node.get("invalidated_at")), _iso(node.get("updated_at"))
+        if raised is None or gone is None:
+            continue
+        window = [e for e in calls
+                  if (at := _iso(e.get("ts"))) is not None and raised <= at <= gone]
+        by = node.get("invalidated_by") or {}
+        changed = [*(by.get("added") or []), *(by.get("changed") or [])]
+        recounted = list(by.get("recounted") or [])
+        if by.get("removed") and not (changed or recounted):
+            continue
+        read = bool(
+            (changed and any(has_output(e) and _names_any(entry_text(e, include_file=True), changed)
+                             for e in window))
+            or (recounted and window and image_reads(case_dir, window, recounted)[0]))
+        (read_first if read else unread).append(nid)
+    return read_first, unread
+
+
+def _review_blocker(rows: list[dict], followers: list[str]) -> str:
+    """The report gate's issue for the findings and conclusions under
+    review (core.dependency_index.reviews_open): each named with its host,
+    its words, why and what a settling read reads, a conclusion whose basis is gone or
+    reworded with the call that records it again, then the ways to settle
+    one in the order to try them. The text depends only on which reviews
+    stand (ids and paths sorted), so the verdict repeats while they do."""
+    from core.conclusion_door import repromote_call
+
+    def _row(r: dict) -> str:
+        nid = r["id"]
+        if r["basis"]:
+            was = "; ".join(f"basis {b} withdrawn" if to == "withdrawn"
+                            else f"basis {b} revised, now {to}" for b, to in r["basis"])
+            return f"{nid}: {was}; record it again: {repromote_call(nid, r['standing'])}"
+        why = " ".join(r["reason"].split())
+        if len(why) > 160:
+            # Cut at the end of a clause, so the head reads as a sentence.
+            head = why[:160]
+            at = max(head.rfind("; "), head.rfind(". "))
+            why = head[:at] if at > 40 else head.rsplit(" ", 1)[0] + " ..."
+        # What the finding states and its host: the read is compared with
+        # the one and a re-record names the other, and a review is often
+        # of a belief this conversation never recorded (an earlier run's).
+        # A basis row has neither: its call re-derives the words.
+        # " | " separates the rows, so a quoted table row in the words is
+        # printed with "/" between its cells.
+        said = (r.get("statement") or "").replace(" | ", " / ")
+        if len(said) > 200:
+            said = said[:200].rsplit(" ", 1)[0] + " ..."
+        host = f" on {r['host']}" if r.get("host") else ""
+        text = f"{nid}{host}" + (f' "{said}"' if said else "") + f": {why}"
+        paths = r["recounted"] + r["changed"]
+        if paths:
+            text += f"; to read ({len(paths)}): " + ", ".join(paths[:2])
+        elif r["removed"]:
+            text += f"; its evidence was removed ({len(r['removed'])}): {r['removed'][0]}"
+        return text
+
+    shown, rest = rows[:8], rows[8:]
+    text = (f"Findings under review ({len(rows)}), which the report would print with a "
+            "review mark: " + " | ".join(_row(r) for r in shown))
+    if rest:
+        text += (f" | and {len(rest)} more: " + ", ".join(r["id"] for r in rest[:30])
+                 + (", ..." if len(rest) > 30 else ""))
+    if followers:
+        text += f". {len(followers)} more rest on these and return with them"
+    text += "."
+    # The ways out a row can take, and no other: a conclusion whose basis
+    # moved is offered no re-validation, so a verdict that lists only such
+    # rows never names that call.
+    by_read = [r for r in rows if not r["basis"]]
+    by_basis = len(by_read) < len(rows)
+    # A row whose evidence was only removed names nothing a read could
+    # open: it has its own way, and the read-then-revalidate way is printed
+    # only when a row can take it.
+    gone = [r for r in by_read if r["removed"] and not (r["recounted"] or r["changed"])]
+    # The exits split as claim.revalidate's refusals and supersedes_target
+    # split a read (core.claim_graph.review_exits); a row names its host.
+    from core.claim_graph import rerecord_call, review_exits
+    host = "<its host>" if any(r.get("host") for r in by_read) else ""
+    if len(gone) < len(by_read):
+        text += (" Settle each" + (" whose row names no basis" if by_basis else "")
+                 + ": read the evidence its row names (where it names none, the evidence "
+                 "the finding cites) as it is now, then claim.revalidate(claim_id=<id>, "
+                 "call_ids=[<that read>]) when the read still shows the finding. "
+                 + review_exits("<id>", host, "call <that read>"))
+    if any(r["recounted"] for r in by_read):
+        text += (" A review raised by a coverage correction whose read of the image fails: "
+                 "mark the image blocked naming the failure (coverage.mark_blocked), then "
+                 f"record the limitation again with {rerecord_call('<id>', host)} "
+                 "citing the failed call.")
+    if gone:
+        text += (" A finding whose row says its evidence was removed is settled from the "
+                 "evidence that carries it now: read that (what the removed file was made "
+                 "from, or another record of the same fact) and, when it shows the finding's "
+                 f"identifiers, record the finding again with {rerecord_call('<id>', host)} "
+                 "citing the read; withdraw it (claim.supersede(old_id=<id>, reason=...)) when "
+                 "nothing in the case carries it any more.")
+    if by_basis:
+        text += (" A conclusion whose row names its basis is settled by recording it again "
+                 "with the call in its row, or by withdrawing it (claim.supersede("
+                 "old_id=<id>, reason=...)) when nothing current carries it; a re-read does "
+                 "not settle it.")
+    return text
+
+
 def _findings_with_unsupported_citations(finding_entries, entries) -> list[str]:
     """Descriptions of the findings :func:`_miscited_finding_entries` flags."""
     return [str(f.get("description") or "")[:80]
@@ -3330,22 +4965,49 @@ def _hv_places(groups, limit: int = 3) -> str:
     return "; ".join(out)
 
 
+# How this gate settles an artifact with a reason, in a read-in-part step
+# (core.coverage_ledger.next_step): the UNRESOLVABLE line its closing
+# sentence spells out. The ledger's leave does not settle it here.
+_HV_LEAVE = "settle it with an UNRESOLVABLE line (below)"
+
+
 def _hv_blocker(open_items: list[dict], short_waivers: list[str],
                 unmatched: list[str] = ()) -> str:
     """The report gate's issue for high-value artifacts nobody read, tried
-    to read or explained: where each is, and the three ways to settle it."""
+    to read or explained, and for those a call read only in part (a page or
+    a cut, each with how far it got and what makes it whole), counted and
+    listed apart: where each is, and the three ways to settle it."""
     from core.artifact_value import group_unread
-    groups = group_unread(open_items)
+    never = [i for i in open_items if not i.get("read_in_part")]
+    partly = [i for i in open_items if i.get("read_in_part")]
+    groups = group_unread(never)
     shown, rest = groups[:8], groups[8:]
-    text = ("High-value artifacts the case lists that nobody has read, tried to read or "
-            f"explained ({len(open_items)}): "
-            + "; ".join(f"{_hv_places([g])} ({g[0]['why']})" for g in shown))
-    if rest:
-        text += "; also " + ", ".join(
-            f"{item['name']}" + (f" ({len(hosts)} hosts)" if len(hosts) > 1 else "")
-            for item, hosts in rest[:30]) + ("; and more" if len(rest) > 30 else "")
-    text += (". For each: read it (parse it on a mounted volume, or extract it and "
-             "parse the copy); a read that fails is recorded by the failed call itself. "
+    text = ""
+    if never:
+        text = ("High-value artifacts the case lists that nobody has read, tried to read or "
+                f"explained ({len(never)}): "
+                + "; ".join(f"{_hv_places([g])} ({g[0]['why']})" for g in shown))
+        if rest:
+            text += "; also " + ", ".join(
+                f"{item['name']}" + (f" ({len(hosts)} hosts)" if len(hosts) > 1 else "")
+                for item, hosts in rest[:30]) + ("; and more" if len(rest) > 30 else "")
+        text += ". "
+    if partly:
+        from core.coverage_ledger import extent_text, next_step
+        part = group_unread(partly)
+        text += (("High-value artifacts the case lists that" if not never else "High-value artifacts")
+                 + f" a call read only in part ({len(partly)}): "
+                 + "; ".join(f"{_hv_places([g])}: {extent_text(g[0]['read_in_part'])}; "
+                             f"{next_step(g[0]['read_in_part'], leave=_HV_LEAVE)}" for g in part[:4])
+                 + (f"; and {len(part) - 4} more" if len(part) > 4 else "") + ". ")
+    # The way to read one never read; one read in part has its own step
+    # above, whose leave is this gate's UNRESOLVABLE line (a parse of a log
+    # a filter scanned leaves it in part, so no parse is offered for it).
+    parse = "read it (parse it on a mounted volume, or extract it and parse the copy)"
+    step = "read it or settle it as its step says"
+    text += ("For each" + (f" never read: {parse}; for each read in part: {step}" if never and partly
+                           else f": {parse}" if never else f": {step}")
+             + "; a read that fails is recorded by the failed call itself. "
              "One that cannot or need not be read: state 'UNRESOLVABLE: <artifact> "
              "[<host>] — <why it is not read>' in reason.synthesize (a line that names "
              "no host covers that artifact on every host). The report lists every "
@@ -3362,26 +5024,29 @@ def _hv_blocker(open_items: list[dict], short_waivers: list[str],
 
 
 def _disclose_citations(finding_entries, entries, case_dir, *, restore: bool,
-                        all_findings=None) -> tuple[list[str], list[str]]:
+                        all_findings=None) -> tuple[list[str], list[str], list[str]]:
     """The citation status of every asserted finding over the whole trace,
-    written back on its claim node, and the labels (finding id or claim id)
-    of those not shown and those resting on the run's own words; findings
+    written back on its claim node with its detail and records
+    (citation_support.citation_result), and the labels (finding id or claim
+    id) of those not shown, those resting on the run's own words and those
+    whose values are each shown but in no one record (shown_apart); findings
     not checkable get no line. With ``restore`` the claims an earlier gate
     lowered are restored first (core.claim_graph.restore_lowered_claims),
     and a restored CONFIRMED claim shown only by located calls goes to
     LIKELY, as a new record would."""
     from core.forensic_citation import known_case_hosts
-    from tools._gates.citation_support import citation_status, cited_ids
+    from tools._gates.citation_support import citation_result, cited_ids
     unshown: list[str] = []
     own: list[str] = []
+    apart: list[str] = []
     if not case_dir:
-        return unshown, own
+        return unshown, own, apart
     try:
         from core.claim_graph import (find_claim_by_finding_call_id, load_graph,
                                       restore_lowered_claims, set_citation_status)
         from core.finding_index import f_id_for
     except Exception:  # noqa: BLE001
-        return unshown, own
+        return unshown, own, apart
     restored: set[str] = set()
     if restore:
         try:
@@ -3394,7 +5059,7 @@ def _disclose_citations(finding_entries, entries, case_dir, *, restore: bool,
     try:
         graph = load_graph(case_dir)
     except Exception:  # noqa: BLE001
-        return unshown, own
+        return unshown, own, apart
     for f in finding_entries:
         cid = int(f.get("call_id") or 0)
         node = find_claim_by_finding_call_id(graph, cid) if cid else None
@@ -3406,13 +5071,14 @@ def _disclose_citations(finding_entries, entries, case_dir, *, restore: bool,
         cited = [by_id[c] for c in analyst if c in by_id]
         located = [int(c) for c in (node.get("located_call_ids") or f.get("located_call_ids") or []) if c]
         try:
-            status, located_ids, detail = citation_status(str(f.get("description") or ""), cited, located,
-                                                  str(f.get("host") or node.get("host") or ""), tool_calls,
-                                                  hosts=hosts, case_dir=case_dir, finding_call_id=cid)
+            res = citation_result(str(f.get("description") or ""), cited, located,
+                                  str(f.get("host") or node.get("host") or ""), tool_calls,
+                                  hosts=hosts, case_dir=case_dir, finding_call_id=cid)
         except Exception:  # noqa: BLE001
             continue
+        status, located_ids, detail = res["status"], res["located"], res["detail"]
         stored = located_ids if status == "located" else (located if status == "cited" else [])
-        set_citation_status(case_dir, str(node["id"]), status, stored, detail=detail)
+        set_citation_status(case_dir, str(node["id"]), status, stored, detail=detail, records=res["records"])
         if str(node["id"]) in restored and status == "located" \
                 and str(node.get("confidence") or "").upper() == "CONFIRMED":
             try:
@@ -3427,7 +5093,9 @@ def _disclose_citations(finding_entries, entries, case_dir, *, restore: bool,
             unshown.append(label)
         elif status == "own_words":
             own.append(label)
-    return unshown, own
+        elif status == "shown_apart":
+            apart.append(label)
+    return unshown, own, apart
 
 
 def _pre_report_check(*, apply_remedies: bool = False) -> dict:
@@ -3488,7 +5156,8 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
         1 for e in entries
         if e["type"] == "finding" and e.get("confidence", "").upper() == "CONFIRMED"
     )
-    tool_calls = sum(1 for e in entries if e["type"] == "tool_call")
+    from core.execution_log import is_result_record
+    tool_calls = sum(1 for e in entries if e["type"] == "tool_call" and not is_result_record(e))
     total_input_tokens = sum(e.get("input_tokens", 0) for e in entries if e["type"] == "reason_call")
     total_output_tokens = sum(e.get("output_tokens", 0) for e in entries if e["type"] == "reason_call")
 
@@ -3575,22 +5244,16 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
     # Access stage — SoT only (mount_plan / evidence_access). Do not treat
     # prose "access_failed" findings as clearing this gate.
     try:
-        from core.evidence_access import OPEN_STEPS, media_access_summary, media_entries
+        from core.evidence_access import media_access_summary, media_entries, pending_open_line
         _acc_case = log.case_dir()
         if _acc_case:
             _acc = media_access_summary(_acc_case)
             if _acc.get("blocks_exit") and _acc.get("pending_open"):
-                _pend = _acc["pending_open"][:5]
-                _bits = [
-                    f"{p.get('path')} ({p.get('access_stage')}"
-                    f"→{p.get('recommended_tool') or 'tsk.mmls'})"
-                    for p in _pend
-                ]
                 from core.deferred_intents import coverage_honesty_on as _hon
                 (warnings if _hon() else structural_issues).append(
                     "Disk media access stage incomplete — "
-                    + "; ".join(_bits)
-                    + f". Open each: {OPEN_STEPS}; or record access_failed. Do this "
+                    + pending_open_line(_acc_case, limit=5)
+                    + ". Open each as named; or record access_failed. Do this "
                     "before treating filesystem/EVTX sources as examined or absent. "
                     "Cite Access Stage / mount_plan — do not spawn repeated "
                     "UNCONFIRMED limitation findings as a substitute."
@@ -3669,10 +5332,18 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
     if latest_synthesize and _bio():
         # Reviewer blockers are proposed work items: one warning,
         # never an issue; the order's close-out waits for due items instead.
+        # Each open review point is a documented limitation in the
+        # reviewer's words, with the review that raised it.
         try:
             _bw = _blocker_items_warning(entries)
             if _bw:
                 warnings.append(_bw)
+            from core.execution_log import log as _plog
+            from core.work_order import open_points as _open_points
+            documented_limitations.extend(
+                f"Not established (review, call {p['call_id']}): {' '.join(p['text'].split())[:160]}"
+                + (f" [{', '.join(x for x in (p['host'], p['label']) if x)}]" if p["host"] or p["label"] else "")
+                for p in _open_points(_plog, _plog.case_dir()))
         except Exception:  # noqa: BLE001
             pass
     elif latest_synthesize:
@@ -3899,9 +5570,9 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
 
     # Report-readiness grounding gates. Each escalates a record-time
     # advisory the run may have ignored; each is bounded and satisfiable
-    # (record, re-cite, lower a finding; read, or state why not), and each
-    # respects the accepted-limitations hatch so a genuine dead-end never
-    # loops. One env flag disables the three.
+    # (record, re-cite, lower a finding; settle a review; read, or state why
+    # not), and each respects the accepted-limitations hatch so a genuine
+    # dead-end never loops. One env flag disables them all.
     _flagged_lineage: list[int] = []
     _hv_record: dict = {}
     if not _accepted_limits and (os.environ.get("ATLAS_REPORT_READINESS_GATES")
@@ -3912,6 +5583,7 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
         # its members one by one never empties it (core.ioc_pivots).
         try:
             from core.ioc_pivots import (describe_unrecorded_bulk,
+                                         ruling_gap,
                                          unrecorded_demand,
                                          unrecorded_evidence_indicators)
             _demand, _bulk = unrecorded_demand(
@@ -3924,17 +5596,26 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
                 # Named in a fixed order and without their call counts, which
                 # grow with every read: the blocker's text changes only when
                 # the indicators it names change.
-                + "; ".join(f"{d['value']} ({d['kind']})" for d in sorted(
-                    _demand, key=lambda d: (str(d['kind']), str(d['value']))))
+                # A value a disposition names but grounds in no cited call
+                # says so, with a call that shows it (ruling_gap): the same
+                # disposition sent again would not clear it.
+                + "; ".join(f"{d['value']} ({d['kind']}" + (f"; {ruling_gap(d)})" if ruling_gap(d) else ")")
+                            for d in sorted(_demand, key=lambda d: (str(d['kind']), str(d['value']))))
                 # A value that bears on the case goes in a finding; the rest
-                # is ruled out in a disposition, which the scan counts as a
-                # ruling (core.ioc_pivots) and the report's Limitations list
+                # is ruled out in a disposition's rules_out, which the scan
+                # counts as a ruling (core.ioc_pivots: only listed values)
+                # and the report's Limitations list
                 # (ruled_out_without_finding), never in a finding about
-                # nothing.
-                + ". Record a finding for each that bears on the case (one may "
-                "name several). Rule the rest out in one disposition "
-                "(misc.record_agent_message with disposition=True) naming each "
-                "value and why it is no indicator, not in a finding. Or accept "
+                # nothing. rules_out takes the owner's or another party's
+                # side only (tools.misc._rules_out_rows), so an unattributed
+                # value has the finding route alone.
+                + ". Record a finding for each that bears on the case or whose "
+                "owner no source shows (side undetermined; one finding may name "
+                "several). Rule the rest out in one disposition: "
+                "misc.record_agent_message with rules_out listing each value "
+                "and its side (victim for the owner's own, third_party for "
+                "another party's), content saying why it is no indicator, "
+                "citing in input_call_ids the calls that showed or searched it, not in a finding. Or accept "
                 "them in analysis/REPORT_LIMITATIONS_ACCEPTED.md. "
                 "Do not report while high-signal indicators are unrecorded."
             )
@@ -3958,14 +5639,22 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
         from tools._gates.citation_support import _disclosure_on
         _flagged_lineage: list[int] = []
         if _disclosure_on():
-            _unshown, _own = _disclose_citations(finding_entries, entries, _case_dir,
-                                                 restore=apply_remedies, all_findings=all_finding_entries)
+            _unshown, _own, _apart = _disclose_citations(finding_entries, entries, _case_dir,
+                                                         restore=apply_remedies,
+                                                         all_findings=all_finding_entries)
             if _unshown or _own:
                 _names = ", ".join(_unshown + _own)
                 warnings.append(
                     "Findings no tool output shows (the report lists them under Evidence "
                     f"Gaps): {_names}. Not blocking.")
                 documented_limitations.extend(_unshown + _own)
+            if _apart:
+                # Shown, not bound: never worded as missing evidence.
+                warnings.append(
+                    "Findings whose values tool output shows, but in no one row or block Atlas's "
+                    "row check could bind (the report says so under Evidence Gaps): "
+                    f"{', '.join(_apart)}. Not blocking.")
+                documented_limitations.extend(_apart)
             _miscited_all = []
         else:
             _miscited_all = _miscited_finding_entries(finding_entries, entries)
@@ -4010,16 +5699,49 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
         if _still:
             issues.append(_citation_blocker(_still))
             warnings.append(_citation_repair_hint(_still, entries))
-        # (3) High-value artifacts the case lists that nobody read, tried to
-        # read or explained (core.artifact_value.high_value_state, the exit
-        # obligation's own list). A read, a read that failed or a recorded
-        # reason settles one, and the report lists every one not read with
-        # what stands for it. Never a deadlock, and never released by the
-        # gate itself: a run that neither reads nor explains makes no
-        # progress on the report-phase ladder (agent/loop.py, which counts
-        # each artifact settled here as progress), is wrapped up, and the
-        # wrap-up relaxes this issue like every content blocker below; the
-        # report then lists each as not opened with no reason recorded.
+        # (2b) Findings and conclusions under review
+        # (core.dependency_index.reviews_open). The report prints each as
+        # standing with a review mark while the run's own state questions
+        # it, so the status is a state the run leaves, not only a label:
+        # one issue naming each review, what a settling read reads and the
+        # ways out. Only the model settles one (a re-validation, a
+        # re-record that replaces, a withdrawal); the gate writes nothing.
+        # It is no blocker the run declared, so neither the UNRESOLVABLE
+        # hatch nor the repeat backstop reaches it; the wrap-up relaxes it
+        # like every content blocker, and the report keeps the mark.
+        try:
+            from core.dependency_index import reviews_open
+            _rv = reviews_open(_case_dir) if _case_dir else None
+        except Exception:  # noqa: BLE001
+            _rv = None
+        if _rv and _rv["rows"]:
+            issues.append(_review_blocker(_rv["rows"], _rv["followers"]))
+        # (3) High-value artifacts the case lists that are still open
+        # (core.artifact_value.high_value_state defines open: not read
+        # whole, no failed read and no recorded reason; a read in part stays
+        # open. It is the exit obligation's own list). The report lists
+        # every one not read with what stands for it. Two regimes:
+        # - Reviewer blockers as work items (blocker_items_on, the default):
+        #   no statement settles a row, so an issue would leave the model no
+        #   exit but a read or a failed one. The rows are one warning naming
+        #   the index's work items instead. In the conversation loop the
+        #   work order holds them: the highest-ranked open rows become
+        #   proposed index items (core.question_plan.proposal_items, every
+        #   IOC_PIVOT_NUDGE_EVERY turns), the director adopts or keeps them,
+        #   and the close-out waits while an adopted one is due until the
+        #   order counts as neglected (agent/loop.py work_order_settled),
+        #   which keeps this regime free of a deadlock too. The frontier
+        #   loop proposes none (agent/frontier.py _report_gate makes an
+        #   item of blocking issues only), so there the warning and the
+        #   report's Evidence Gaps are all.
+        # - Otherwise one issue names the open rows outside the contents
+        #   index, and a read, a read that failed or a recorded reason
+        #   settles one. Never a deadlock, and never released by the gate
+        #   itself: a run that neither reads nor explains makes no progress
+        #   on the report-phase ladder (agent/loop.py, which counts each
+        #   artifact settled here as progress), is wrapped up, and the
+        #   wrap-up relaxes this issue like every content blocker below; the
+        #   report then lists each as not opened with no reason recorded.
         try:
             from core.artifact_value import group_unread, high_value_state
             _hv = high_value_state(_case_dir) if _case_dir else None
@@ -4035,7 +5757,6 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
                     "recorded reason or a failed read (the report's Evidence Gaps "
                     "section lists each): " + _hv_places(group_unread(_hv_done)[:6]))
             if _hv_open and _bio():
-                # A warning listing the index's proposed items.
                 _idx = [i for i in log.work_items() if i.get("origin") == "index"
                         and i.get("status") in ("proposed", "due", "failed")]
                 warnings.append(
@@ -4106,6 +5827,17 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
                 if (e.get("confidence") or "").upper() in ("CONFIRMED", "LIKELY"))))
     except Exception:  # noqa: BLE001 — advisory only
         pass
+    # Unwritten narratives (advisory, never a blocker): the report assembled
+    # last holds findings or sections the report role did not write. The
+    # line names that deliverable, says the report stands and that no
+    # finding changes for it (core.report_projection.narrative_gap_note).
+    try:
+        from core.report_projection import narrative_gap_note, narrative_record
+        _gap_note = narrative_gap_note(narrative_record(_case_dir)) if _case_dir else ""
+        if _gap_note:
+            warnings.append(_gap_note)
+    except Exception:  # noqa: BLE001 — advisory only
+        pass
     # Indicator completeness (advisory): a finding that describes initial
     # access, persistence, C2, exfiltration or credential access without a
     # typed indicator leaves the indicator list and the plan short.
@@ -4146,28 +5878,15 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
     # Standing duplicates (advisory, never a blocker): a claim that restates
     # or refines an older one on the same host is one finding twice in the
     # report; name the pairs so one can be superseded, or both kept as
-    # different facts.
+    # different facts. Named with them, in its own sentence (no duplicate
+    # by that rule): a record whose supersedes= was not applied (other
+    # words than the finding it named), while both stand.
     try:
         from core.claim_graph import load_graph
-        from tools.misc import standing_duplicate_pairs
-        _pairs = standing_duplicate_pairs(load_graph(_case_dir).get("nodes") or {})
-        if _pairs:
-            _lines = []
-            for _p in _pairs:
-                if _p["relation"] == "restates":
-                    _lines.append(f"{_p['newer']} restates {_p['older']} in other words: "
-                                  f"supersede one by the other")
-                elif _p["relation"] == "elaborates":
-                    _lines.append(f"{_p['newer']} restates {_p['older']} at more length: "
-                                  f"supersede one by the other")
-                else:
-                    _adds = ", ".join(a.split(":", 1)[-1] for a in _p["adds"])
-                    _lines.append(f"{_p['newer']} refines {_p['older']}"
-                                  + (f" (adds {_adds})" if _adds else "")
-                                  + f": supersede {_p['older']} by {_p['newer']} if it replaces it")
-            warnings.append(
-                "Standing duplicates, one finding twice in the report: " + "; ".join(_lines)
-                + " (claim.supersede). Keep both where they are different facts.")
+        from tools.misc import standing_duplicates_warning
+        _dup = standing_duplicates_warning(load_graph(_case_dir).get("nodes") or {})
+        if _dup:
+            warnings.append(_dup)
     except Exception:  # noqa: BLE001 — advisory only
         pass
     # Standing contradictions (advisory, never a blocker): two standing
@@ -4260,9 +5979,10 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
         cids = ", ".join(f"#{f.get('call_id')}" for f in unmapped_attack[:8])
         remedy = (
             "Optional: run correlate.mitre_map / mitre_validate, then record "
-            "each finding again with mitre_techniques= and supersedes=<its "
-            "call id>, which replaces it; without supersedes= the re-record "
-            "stands beside it as a second finding. Or state 'TTPs: not "
+            "each finding again in its words with mitre_techniques= and "
+            "supersedes=<its call id>, which replaces it; without supersedes=, "
+            "or in other words, the re-record stands beside it as a second "
+            "finding. Or state 'TTPs: not "
             "applicable — <reason>' in reason.synthesize. Do not delay the "
             "report for ATT&CK labelling alone.")
         attack_gate_fired = len(unmapped_attack) > TTP_UNMAPPED_BLOCK
@@ -4473,8 +6193,8 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
                     "reason.evaluate_finding on it and cite an act artifact "
                     "(transfer log, sync journal, uploaded-file timestamps) that "
                     "proves data moved through the channel, then record it "
-                    f"again CONFIRMED with supersedes={f.get('call_id')}, which "
-                    "replaces this record."
+                    f"again in its words CONFIRMED with supersedes={f.get('call_id')}, "
+                    "which replaces this record."
                 )
 
     # Cross-host correlation gate (warning, not blocking). When findings span
@@ -5121,7 +6841,16 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
     # A run that withdraws claims between two checks while the blocker set
     # persists is dismantling its findings to pass a gate. Withdrawal stays
     # allowed; the pattern is named, with the repair that keeps the finding.
+    # A finding withdrawn while under review is named too, unless a call
+    # read the evidence its review named between the review and the
+    # withdrawal: that withdrawal is the review's own last exit. One
+    # withdrawn with no such read is named with how a review is settled.
     _shed = _withdrawn_since_last_check(trace, _case_dir)
+    try:
+        _read_first, _unread = _review_withdrawals(_shed, trace, _case_dir)
+    except Exception:  # noqa: BLE001 - a warning's wording never fails the gate
+        _read_first, _unread = [], []
+    _shed = [i for i in _shed if i not in _read_first]
     if _shed and issues:
         warnings.append(
             f"{len(_shed)} claim(s) withdrawn since the previous report check "
@@ -5132,7 +6861,12 @@ def _pre_report_check(*, apply_remedies: bool = False) -> dict:
             "call id> citing the calls that support it instead of withdrawing it "
             "(a citation repair is not a duplicate and carries the hypothesis), "
             "or lower it the same way: recorded again at UNCONFIRMED with "
-            "supersedes=<its call id>, as a limitation.")
+            "supersedes=<its call id>, as a limitation."
+            + (f" {', '.join(_unread[:6])} {'was' if len(_unread) == 1 else 'were'} under "
+               "review, and no call read the evidence the review named between the review "
+               "and the withdrawal: a review is settled by that read first, then "
+               "claim.revalidate when it still shows the finding; a withdrawal is for a "
+               "read that contradicts it." if _unread else ""))
 
     all_issues = structural_issues + issues
     ready = len(all_issues) == 0

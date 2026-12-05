@@ -62,7 +62,8 @@ def _stable_box(monkeypatch, command="run"):
 # ── the cap ──────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("window, cap", [(16_000, 24), (64_000, 64), (128_000, 128),
-                                         (200_000, 128), (1_000_000, 500)])
+                                         (200_000, 128), (262_144, 131), (1_000_000, 500),
+                                         (1_048_576, 524)])
 def test_a_declared_budget_is_bounded_by_the_window(monkeypatch, window, cap):
     """One schema per 2,000 tokens of window above the window's own tier: a
     200K model keeps 128, a 1M model gets 500, a small window keeps its tier."""
@@ -71,8 +72,11 @@ def test_a_declared_budget_is_bounded_by_the_window(monkeypatch, window, cap):
     assert toolbox_mod.hard_tool_cap() == cap
 
 
-@pytest.mark.parametrize("window, cap", [(16_000, 24), (64_000, 64), (1_000_000, 128)])
+@pytest.mark.parametrize("window, cap", [(16_000, 24), (64_000, 64), (262_144, 128),
+                                         (1_000_000, 128), (1_048_576, 128)])
 def test_without_a_declaration_the_cap_is_todays(monkeypatch, window, cap):
+    """From 128k up an undeclared profile keeps the common wire limit,
+    whatever the window."""
     _window(monkeypatch, window)
     assert toolbox_mod.hard_tool_cap() == cap
 

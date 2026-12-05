@@ -431,6 +431,7 @@ def investigation_status(case_dir: str | os.PathLike) -> dict[str, Any]:
         "dirty_evidence": dirty_evidence or dirty_paths,
         "stale_sections": projection.get("stale_sections") or [],
         "missing_sections": projection.get("missing_sections") or [],
+        "incomplete_sections": projection.get("incomplete_sections") or [],
         "last_run": last_id,
         "last_run_meta": last if isinstance(last, dict) else None,
         "run_count": journal.get("run_count"),
@@ -454,6 +455,8 @@ def format_status(result: dict[str, Any]) -> str:
         f"  Dirty evidence: {result.get('dirty_evidence_count', 0)}",
         f"  Stale sections: {', '.join(result.get('stale_sections') or []) or '(none)'}",
         f"  Missing sections: {', '.join(result.get('missing_sections') or []) or '(none)'}",
+        "  Not written in full by the model (asked again on the next write): "
+        f"{', '.join(result.get('incomplete_sections') or []) or '(none)'}",
         f"  Last journal run: {result.get('last_run') or '—'} "
         f"(runs={result.get('run_count') or 0})",
         f"  Last assembled: {result.get('last_assembled_at') or '—'} "

@@ -25,7 +25,7 @@ def _cited_entries(ctx) -> list[dict]:
 def check(ctx) -> Optional[dict]:
     if ctx.tier not in {"CONFIRMED", "LIKELY"}:
         return None
-    from .citation_support import hash_pairs, pair_detail, pair_showing_calls, unshown_pairs
+    from .citation_support import hash_pairs, pair_detail, pair_showing_calls, shown_as_imphash, unshown_pairs
     if not hash_pairs(ctx.description):
         return None
     cited = _cited_entries(ctx)
@@ -36,6 +36,13 @@ def check(ctx) -> Optional[dict]:
     showing = pair_showing_calls(missing, tool_calls, exclude=[e.get("call_id") for e in cited])
     if len(showing) == sum(len(names) for _d, names in missing):
         return None
+    # A value the cited rows print only as an import hash: the statement
+    # called the hash of the import list the file's digest.
+    imphashes = [d for d, _names in missing if shown_as_imphash(d, cited)]
+    imphash_note = (
+        " The cited output prints " + ", ".join(d[:16] for d in imphashes) + " as an import hash (imphash): "
+        "the MD5 of the file's ordered import list, shared by every file built on that list, not the "
+        "file's digest. Write it as that, like 'name.ext has imphash ...'." if imphashes else "")
     return {
         "success": False,
         "error": (
@@ -44,7 +51,7 @@ def check(ctx) -> Optional[dict]:
             + "). A hash in one row and a file name in another do not say the file has that hash. "
             "Cite the call whose row prints the file with its hash (a hash of that file, a manifest "
             "row naming both), write each file with its own digest, like 'name.ext (MD5 ...)', or "
-            "record the finding at SUSPECTED."
+            "record the finding at SUSPECTED." + imphash_note
         ),
         "description": ctx.description,
         "confidence": ctx.confidence,

@@ -49,15 +49,18 @@ _smbd_is_active() {
 }
 
 # Starts smbd if it's not running, or makes a running one pick up the new
-# config. Without systemd, smbd is launched directly (it daemonizes itself
-# by default) and reloaded via SIGHUP — smbd's own documented reload signal.
+# config. `systemctl enable --now` leaves an active unit as it is, so a
+# running smbd is reloaded instead (and only enabled for boot). Without
+# systemd, smbd is launched directly (it daemonizes itself by default) and
+# reloaded via SIGHUP — smbd's own documented reload signal.
 _smbd_apply_config() {
-    if _has_systemd; then
-        systemctl enable --now smbd >/dev/null 2>&1 || systemctl restart smbd
-        return
-    fi
     if _smbd_is_active; then
-        pkill -HUP -x smbd 2>/dev/null || true
+        _smbd_reload_if_running
+        if _has_systemd; then
+            systemctl enable smbd >/dev/null 2>&1 || true
+        fi
+    elif _has_systemd; then
+        systemctl enable --now smbd >/dev/null 2>&1 || systemctl restart smbd
     elif ! smbd 2>/dev/null; then
         err "no systemd on this host and 'smbd' would not start directly — start it manually, e.g.: smbd -D"
     fi
@@ -74,8 +77,31 @@ _smbd_reload_if_running() {
     return 0
 }
 
+# The configured value of one Samba parameter as testparm reads the config
+# files, which is not necessarily what a running smbd holds; empty when
+# testparm cannot answer. Extra arguments (a --section-name) go before the
+# parameter; a global-only parameter is read without one, since testparm
+# refuses a global-only parameter for a share section.
+_configured() {
+    local name="$1"
+    shift
+    testparm -s "$@" --parameter-name="$name" 2>/dev/null | tr -d '[:space:]' || true
+}
+
+# Removes the include file and its include line, reloads a running smbd so
+# it drops the share, and exits 1.
+_revert_enable() {
+    err "$1 — reverting"
+    rm -f "$SHARE_CONF"
+    sed -i "\#${INCLUDE_LINE//#/\\#}#d" "$SMB_CONF"
+    if _smbd_is_active; then
+        _smbd_reload_if_running
+    fi
+    exit 1
+}
+
 cmd_enable() {
-    local cases_root="$1" username="$2"
+    local cases_root="$1" username="$2" encrypt min_protocol
     require_samba
     if [ ! -d "$cases_root" ]; then
         err "cases root does not exist: $cases_root"
@@ -88,14 +114,16 @@ cmd_enable() {
 # \`atlas share disable\` or uninstall.sh --purge-system-packages.
 #
 # The [global] options below are server-wide: included after the host's own
-# smb.conf [global] section, they apply to the whole Samba server (every share
-# it serves), since Samba keeps the last value it reads. A share-level
-# option set in [global] is only a default for shares defined after it, so
-# the Atlas share sets its own encryption itself. This script never parses
-# or rewrites the host's smb.conf.
+# smb.conf [global] section, they apply to the whole Samba server, since
+# Samba keeps the last value it reads. The global encryption value is also
+# the requirement for every session on the server: it refuses unencrypted
+# and SMB2.1-only clients on all of the host's shares, not only this one.
+# The share's own line keeps the Atlas share encrypted even when a setting
+# read after this include changes the global value. This script never
+# parses or rewrites the host's smb.conf.
 [global]
     server min protocol = SMB2
-    smb encrypt = required
+    server smb encrypt = required
     map to guest = never
 
 [${SHARE_NAME}]
@@ -105,7 +133,7 @@ cmd_enable() {
     browseable = yes
     guest ok = no
     hide dot files = yes
-    smb encrypt = required
+    server smb encrypt = required
 EOF
     chmod 0644 "$SHARE_CONF"
 
@@ -118,11 +146,25 @@ EOF
     fi
 
     if ! testparm -s >/dev/null 2>&1; then
-        err "generated Samba config failed testparm -s — reverting"
-        rm -f "$SHARE_CONF"
-        sed -i "\#${INCLUDE_LINE//#/\\#}#d" "$SMB_CONF"
-        exit 1
+        _revert_enable "generated Samba config failed testparm -s"
     fi
+
+    # testparm -s alone does not show these values (it hides a value set
+    # through a synonym and a share value equal to the global default), so
+    # each is read by name. A setting the host reads after the include, or a
+    # config backend that ignores the include, shows up here.
+    encrypt="$(_configured "server smb encrypt" --section-name="$SHARE_NAME")"
+    if [ -z "$encrypt" ]; then
+        _revert_enable "the configured 'server smb encrypt' of [${SHARE_NAME}] could not be read with testparm"
+    elif [ "$encrypt" != "required" ]; then
+        _revert_enable "the configured 'server smb encrypt' of [${SHARE_NAME}] is '${encrypt}', not 'required': a setting the host's Samba config reads after the include overrides it"
+    fi
+    min_protocol="$(_configured "server min protocol")"
+    case "$min_protocol" in
+        SMB2*|SMB3*) ;;
+        "") _revert_enable "the configured 'server min protocol' could not be read with testparm" ;;
+        *) _revert_enable "the configured 'server min protocol' is '${min_protocol}', not SMB2 or later: a setting the host's Samba config reads after the include overrides it" ;;
+    esac
 
     _smbd_apply_config
     echo "enabled: [${SHARE_NAME}] -> ${cases_root} (user: ${username})"
@@ -155,6 +197,7 @@ json_str() {
 cmd_status() {
     local installed="false" enabled="false" service_active="false"
     local share_path="" share_user="" password_set="false"
+    local encryption="" min_protocol=""
 
     if command -v smbpasswd >/dev/null 2>&1 && [ -f "$SMB_CONF" ]; then
         installed="true"
@@ -163,6 +206,8 @@ cmd_status() {
         enabled="true"
         share_path="$(sed -n 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*//p' "$SHARE_CONF" | head -1)"
         share_user="$(sed -n 's/^[[:space:]]*valid users[[:space:]]*=[[:space:]]*//p' "$SHARE_CONF" | head -1)"
+        encryption="$(_configured "server smb encrypt" --section-name="$SHARE_NAME")"
+        min_protocol="$(_configured "server min protocol")"
     fi
     if _smbd_is_active; then
         service_active="true"
@@ -172,9 +217,10 @@ cmd_status() {
         password_set="true"
     fi
 
-    printf '{"installed":%s,"enabled":%s,"service_active":%s,"share_name":"%s","share_path":"%s","share_user":"%s","password_set":%s}\n' \
+    printf '{"installed":%s,"enabled":%s,"service_active":%s,"share_name":"%s","share_path":"%s","share_user":"%s","password_set":%s,"encryption":"%s","min_protocol":"%s"}\n' \
         "$installed" "$enabled" "$service_active" "$(json_str "$SHARE_NAME")" \
-        "$(json_str "$share_path")" "$(json_str "$share_user")" "$password_set"
+        "$(json_str "$share_path")" "$(json_str "$share_user")" "$password_set" \
+        "$(json_str "$encryption")" "$(json_str "$min_protocol")"
 }
 
 cmd_set_password() {
