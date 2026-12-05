@@ -504,7 +504,8 @@ class TestUnopenedVolumes:
         elog.log.record_tool_call(f"mmls {self.ewf1}", True, False, 0, 0,
                                   stdout_excerpt=GPT_FOUR.replace("Microsoft reserved partition", name))
         line = self._lines()[0]
-        assert f"({('Basic \\`data\\| ' + 'x' * 90)[:82]})" in line and "x" * 68 not in line   # 80 of the name
+        shown = ("Basic \\`data\\| " + "x" * 90)[:82]           # the name with its markdown escaped
+        assert f"({shown})" in line and "x" * 68 not in line   # 80 of the name
         assert line.count("`") == 3                           # the image's own code span, one literal backtick
         monkeypatch.setattr(hs, "state", lambda _c: {"class": "csam", "frame": "subject"})
         monkeypatch.setattr(hs, "path_is_media", lambda p: str(p).endswith("disk.E01"))

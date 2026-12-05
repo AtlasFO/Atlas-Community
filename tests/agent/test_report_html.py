@@ -327,11 +327,19 @@ class TestAReportTheParserCannotTake:
         assert not record.exc_info
 
     def test_lists_nested_past_the_parsers_recursion_still_export(self, caplog):
+        """The real parser on a list nested 300 deep. Whether it renders
+        that depth depends on the Markdown release, so both outcomes are
+        held to the export's contract: a page that keeps every item, and a
+        recursion failure logged without its stack. The fallback itself is
+        pinned above with a parser that always fails."""
         md = _nested_list(300)
         with caplog.at_level(logging.WARNING, logger="agent.report"):
             page = render_html(md, title="CASE-A report")
-        assert report._PLAIN_NOTE in page
-        assert f"<pre>{html.escape(md)}</pre>" in page
         assert "Content-Security-Policy" in page
-        [record] = caplog.records
-        assert "RecursionError" in record.getMessage() and not record.exc_info
+        if report._PLAIN_NOTE in page:
+            assert f"<pre>{html.escape(md)}</pre>" in page
+            [record] = caplog.records
+            assert "RecursionError" in record.getMessage() and not record.exc_info
+        else:
+            assert all(f"item {i}<" in page or f"item {i}\n" in page for i in range(300))
+            assert not caplog.records
