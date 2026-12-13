@@ -333,6 +333,16 @@ def _analyst_client(args, *, log=None, warn=None):
     return client
 
 
+def _enter_case(case_dir: Path) -> None:
+    """Enter the session's case: tool modules and the execution log resolve
+    the case from the working directory, and the process is bound to it
+    (core.paths.bind_case), so no tool call of the session reaches another
+    case."""
+    from core.paths import bind_case
+    os.chdir(case_dir)
+    bind_case(case_dir)
+
+
 def _make_agent(args, case_dir: Path | None, command: str = "run", client=None):
     """The investigator for one session. ``client`` is the analyst client a
     caller already checked (_analyst_client); without one it is checked
@@ -344,9 +354,7 @@ def _make_agent(args, case_dir: Path | None, command: str = "run", client=None):
     from agent.tui import UI
 
     if case_dir:
-        # Tool modules and the execution log resolve the case from the
-        # working directory.
-        os.chdir(case_dir)
+        _enter_case(case_dir)
     ui = UI(quiet=getattr(args, "quiet", False),
             skin=getattr(args, "skin", None))
     if client is None:
@@ -2054,6 +2062,10 @@ def cmd_chat(args) -> None:
     from agent.prompts import build_system_prompt
 
     case_dir = _resolve_case(args.case)
+    if case_dir is None:
+        # A chat belongs to one case: a session without one could open any
+        # case's trace and would be bound to none.
+        sys.exit("atlas: a chat works on one case. Start it inside a case directory or with --case DIR.")
     agent = _make_agent(args, case_dir, command="chat")
     agent.chat(build_system_prompt(case_dir, interactive=agent.interactive,
                                    chat=True))

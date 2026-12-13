@@ -266,7 +266,7 @@ SLASH_COMMANDS = {
     "/namespaces": "list all namespaces (loaded and available)",
     "/model": "show the active model and hub",
     "/tokens": "show token usage for this session",
-    "/case": "show the case dir, or /case DIR to switch",
+    "/case": "show the case dir",
     "/report": "render the newest report from reports/",
     "/history": "show recent turns and the transcript path",
     "/save": "save this session to analysis/ (/save NAME)",

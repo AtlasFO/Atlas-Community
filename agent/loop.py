@@ -27,7 +27,8 @@ from pathlib import Path
 
 from agent.llm import (_AGENT_ROLE, LLMHubClient, LLMError, LLMDeadlineError, LLMStatusError,
                        LLMTransportError, WAFBlockedError, ToolCall)
-from agent.toolbox import (Toolbox, declined_by, refusal_gate, result_head,
+from agent.toolbox import (REPORT_ENTRY_TOOLS, Toolbox, declined_by, refusal_gate, result_head,
+                           run_close_refusal,
                            result_object, split_call_syntax)
 from agent.tui import UI
 
@@ -865,10 +866,6 @@ def _ledger_run_tokens(payload: dict) -> dict:
             "input_tokens": t["input_tokens"], "output_tokens": t["output_tokens"],
             "cached_tokens": t["cached_tokens"]}
 
-# The calls that check or write the report: a running estate count is
-# applied before them.
-_REPORT_ENTRY_TOOLS = ("pre_report_check", "write_final_report", "write_projected_final_report",
-                       "export_execution_log")
 
 class Agent:
     def __init__(self, client: LLMHubClient, toolbox: Toolbox,
@@ -3508,6 +3505,11 @@ class Agent:
         question = str(args.get("question") or "").strip()
         context = str(args.get("context") or "").strip()
         options = args.get("options") or []
+        if not self.interactive and self.command == "chat":
+            # A chat without a console (the dashboard's): the analyst reads
+            # the reply, so the question goes there and the turn ends.
+            return ("[the analyst is reading this chat. Put your question in your reply and end the turn: they "
+                    "answer in the chat. Do not assume an answer and do not record one.]")
         if not self.interactive:
             return ("[interactive mode is off — no analyst is at the console. "
                     "Proceed autonomously with your best judgment and record "
@@ -3523,7 +3525,7 @@ class Agent:
         return f"[analyst guidance] {answer}"
 
     def _run_tool(self, tc) -> str:
-        if str(tc.name).endswith(_REPORT_ENTRY_TOOLS):
+        if str(tc.name).endswith(REPORT_ENTRY_TOOLS):
             self._estate_join(getattr(self, "_turn", 0))
         result = self._handle_meta(tc.name, tc.arguments)
         if result is not None:
@@ -6722,9 +6724,11 @@ class Agent:
     # ── slash-command helpers ────────────────────────────────────────────
 
     def _slash_case(self, new_dir: str | None) -> None:
+        if new_dir and self.case_dir and Path(new_dir).expanduser().resolve() == self.case_dir.resolve():
+            new_dir = None                   # the session's own case: show it
         if new_dir is None:
             if not self.case_dir:
-                self.ui.info("no case directory — /case DIR to set one")
+                self.ui.info("no case directory")
                 return
             self.ui.info(f"case: {self.case_dir}")
             for sub in ("evidence", "analysis", "exports", "reports"):
@@ -6733,25 +6737,12 @@ class Agent:
             if self.transcript_path:
                 self.ui.info(f"transcript: {self.transcript_path}")
             return
+        # A session works on the case it was started in: its conversation,
+        # prompt and trace are that case's (core.paths.bind_case). Another
+        # case gets a session of its own.
         case = Path(new_dir).expanduser().resolve()
-        if not case.is_dir():
-            self.ui.warn(f"not a directory: {case}")
-            return
-        os.chdir(case)  # tool modules resolve the case from the cwd
-        self.case_dir = case
-        self.transcript_path = self._transcript_path()
-        # The usage ledger follows the switch: the new case, a run of its own.
-        try:
-            from core import usage_ledger
-            usage_ledger.configure(
-                **usage_ledger.case_fields(case),
-                run_id=self.transcript_path.stem.rsplit("_", 1)[-1]
-                if self.transcript_path else "")
-        except Exception:  # noqa: BLE001 - bookkeeping never stops a session
-            pass
-        self.ui.info(f"switched to case {case}")
-        self.ui.warn("the system prompt still references the previous case — "
-                     "/clear is recommended before continuing")
+        here = f"this session works on case {self.case_dir.name} only. " if self.case_dir else ""
+        self.ui.warn(f"{here}For {case}, start a new session: atlas chat --case {case}")
 
     def _find_latest_report(self) -> Path | None:
         if not self.case_dir:
@@ -6934,7 +6925,9 @@ class Agent:
                 break
             for tc in tool_calls:
                 if tc.name == "atlas_finish":
-                    result = "Noted."
+                    # A chat closes no run: the answer says how the analyst
+                    # continues it (one text, the toolbox's).
+                    result = run_close_refusal(tc.name)
                 else:
                     if on_event:
                         on_event({"type": "tool_call", "name": tc.name,

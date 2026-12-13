@@ -17,6 +17,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from core.paths import case_dir_for_id
+
 CASES_ROOT = Path(os.environ.get("ATLAS_CASES_ROOT") or os.path.expanduser("~/cases"))
 
 # How long an approval token stays valid. Short by design — operators are
@@ -41,15 +43,15 @@ APPROVAL_LOOKBACK_ENTRIES = 30
 
 
 def _approval_path(case_id: str, action_id: str) -> Path:
-    return CASES_ROOT / case_id / "monitoring" / "response" / "approvals" / f"{action_id}.json"
+    return case_dir_for_id(case_id, CASES_ROOT) / "monitoring" / "response" / "approvals" / f"{action_id}.json"
 
 
 def _suggestion_path(case_id: str, action_id: str) -> Path:
-    return CASES_ROOT / case_id / "monitoring" / "response" / "suggestions" / f"{action_id}.json"
+    return case_dir_for_id(case_id, CASES_ROOT) / "monitoring" / "response" / "suggestions" / f"{action_id}.json"
 
 
 def _baseline_dir(case_id: str) -> Path:
-    return CASES_ROOT / case_id / "monitoring" / "baselines"
+    return case_dir_for_id(case_id, CASES_ROOT) / "monitoring" / "baselines"
 
 
 def _refuse(gate: str, error: str, **extra) -> dict:

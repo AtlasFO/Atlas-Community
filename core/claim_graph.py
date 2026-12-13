@@ -1716,11 +1716,19 @@ def resolve_case_dir(case_dir: str | None = None) -> Optional[str]:
     except Exception:
         active = None
 
+    # A bound session has one case (core.paths.bind_case): that is the
+    # active one before its trace is open, and a selector that resolves
+    # outside it is refused like an unknown name.
+    from core.paths import bound_case, is_inside
+    bound = bound_case()
+    active = active or bound
     raw = (str(case_dir).strip() if case_dir else "")
     if not raw:
         return active
     try:
         candidate = Path(raw).expanduser()
+        if bound and candidate.is_dir() and not is_inside(str(candidate), bound):
+            return None
         if candidate.is_dir() and _looks_like_case_root(candidate):
             return str(candidate.resolve())
         if active:

@@ -118,6 +118,28 @@ def _journal_summary(case_dir: str | os.PathLike) -> dict[str, Any]:
     }
 
 
+def _report_readiness(case_dir: Path) -> dict[str, Any]:
+    """The verdict the newest recorded reason.pre_report_check gave, read
+    from the case's trace: whether the run was ready to report, how many
+    blocking issues it named, and the call that says so. Nothing is
+    checked again: a session that does not run the report gate (a chat)
+    still says how far the run got. ``{"checked": False}`` when no check
+    is on record."""
+    try:
+        from core.execution_log import case_trace_document
+        from core.progress_signature import (_ready_to_report_from_trace, newest_report_check,
+                                             report_gate_blockers)
+        doc = case_trace_document(str(case_dir))
+        entries = json.loads(Path(doc).read_text(encoding="utf-8")).get("entries") or [] if doc else []
+        newest = newest_report_check(entries)
+    except (OSError, ValueError, AttributeError):
+        newest = None
+    if newest is None:
+        return {"checked": False}
+    return {"checked": True, "ready_to_report": _ready_to_report_from_trace(entries),
+            "blocking_issues": report_gate_blockers(entries), "call_id": newest.get("call_id")}
+
+
 def build_current_investigation_state(
     case_dir: str | os.PathLike,
     *,
@@ -284,6 +306,7 @@ def build_current_investigation_state(
         },
         "journal": journal,
         "report_projection": projection,
+        "report_readiness": _report_readiness(root),
         "findings_summary": findings,
         "counts": {
             "conclusions": len(claim_snap.get("active_conclusions") or []),

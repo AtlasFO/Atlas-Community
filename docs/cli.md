@@ -190,9 +190,12 @@ An open-ended analyst session: no autonomous phase loop, you drive. Ask question
 run specific tools, explore evidence. Same tool access and safety rails as `run`.
 
 ```bash
-atlas chat --case ~/cases/mycase     # case-aware
-atlas chat                            # no case: general Q&A with the toolbox available
+atlas chat --case ~/cases/mycase     # the case to talk about
+cd ~/cases/mycase && atlas chat       # same, from inside the case directory
 ```
+
+A chat works on one case and stays on it: it reads and writes that case only, and it does not
+start outside a case. For another case, start another chat.
 
 Good for: post-run follow-ups ("show me the prefetch entries for that binary"), poking at a
 single artifact without a full investigation, or learning what a tool does before trusting a

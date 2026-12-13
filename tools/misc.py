@@ -1996,6 +1996,7 @@ def start_execution_log(case_id: str, output_path: str,
     stderr and written to <analysis_dir>/dashboard.url for easy retrieval.
     """
     from core.execution_log import log
+    from core.paths import CaseBoundError
     # Self-test: configure flushes the initial empty trace, and our explicit
     # sentinel write confirms record_* works end-to-end. Either failure
     # surfaces as a clean error return rather than an unhandled exception.
@@ -2006,6 +2007,10 @@ def start_execution_log(case_id: str, output_path: str,
             case_id, output_path,
             save_session=os.environ.get("ATLAS_SESSION_BEACON", "1").strip() != "0")
         log.record_trace_opened(f"trace path {output_path}")
+    except CaseBoundError as e:
+        # Another case's trace: the refusal says where the session works,
+        # and asks for no retry with another path.
+        return {"success": False, "error": str(e)}
     except Exception as e:
         return {
             "success": False,

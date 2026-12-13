@@ -29,6 +29,7 @@ from typing import Any, Optional
 from core.tool_server import ToolServer
 
 from core import output_safe
+from core.paths import case_dir_for_id
 from response import policy as response_policy
 
 mcp = ToolServer("monitor")
@@ -58,7 +59,9 @@ WIN_PERSISTENCE_SNAPSHOT_ARTIFACT = "Custom.Atlas.WinPersistenceSnapshot"
 def _case_dir(case_id: str) -> Path:
     if not case_id or "/" in case_id or ".." in case_id:
         raise ValueError(f"case_id invalid: {case_id!r}")
-    return CASES_ROOT / case_id
+    # One resolver for the selector: a session bound to a case resolves
+    # its own id to its own folder and refuses any other.
+    return case_dir_for_id(case_id, CASES_ROOT)
 
 
 def _monitoring_dir(case_id: str) -> Path:
@@ -987,7 +990,7 @@ def extend_investigation(case_id: str,
 
 def _load_suggestions(case_id: str) -> list[dict]:
     """Read all ACT-*.json containment suggestions for the case, in order."""
-    sug_dir = (CASES_ROOT / case_id / "monitoring" / "response" / "suggestions")
+    sug_dir = (_case_dir(case_id) / "monitoring" / "response" / "suggestions")
     out: list[dict] = []
     if not sug_dir.is_dir():
         return out
@@ -1059,7 +1062,7 @@ def _append_containment_section(case_id: str, report_base: Path) -> int:
 
 def _load_executions(case_id: str) -> list[dict]:
     """Read all ACT-*.json execution records for the case, in order."""
-    ex_dir = (CASES_ROOT / case_id / "monitoring" / "response" / "executions")
+    ex_dir = (_case_dir(case_id) / "monitoring" / "response" / "executions")
     out: list[dict] = []
     if not ex_dir.is_dir():
         return out

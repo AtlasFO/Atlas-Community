@@ -22,6 +22,8 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from core.paths import case_dir_for_id
+
 CASES_ROOT = Path(os.environ.get("ATLAS_CASES_ROOT") or os.path.expanduser("~/cases"))
 
 AUTO = "AUTO"
@@ -45,7 +47,7 @@ def classify(suggestion: dict) -> str:
 
 def _config_path(case_id: str, cases_root: Optional[Path] = None) -> Path:
     root = cases_root or CASES_ROOT
-    return root / case_id / "monitoring" / "config.json"
+    return case_dir_for_id(case_id, root) / "monitoring" / "config.json"
 
 
 def load_config(case_id: str, cases_root: Optional[Path] = None) -> dict:

@@ -222,7 +222,9 @@ Interactive session — you drive; the agent uses the same MCP tools and gates.
 atlas chat [--case DIR] [--model ID] [--all-tools] [--skin NAME]
 ```
 
-`--model`, `--all-tools` and `--skin` work as on `atlas run`.
+`--model`, `--all-tools` and `--skin` work as on `atlas run`. The case is `--case DIR` or the
+current directory; without a case the chat does not start. A chat stays on its case: `/case`
+shows it, and another case gets a chat of its own.
 
 ---
 

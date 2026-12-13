@@ -311,8 +311,13 @@ def isolate_session_file(tmp_path):
         # which outlives its test and a later configure(): dropped here, so
         # each test's log reads its case from its own trace again.
         vars(elog.log).pop("case_dir", None)
+        # A test that enters a case binds the process to it: unbound again
+        # for the next test.
+        from core.paths import unbind_case
+        unbind_case()
         elog.log.configure("PYTEST", fake_trace, save_session=False)
         yield
+        unbind_case()
 
 
 @pytest.fixture

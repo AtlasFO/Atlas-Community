@@ -141,6 +141,41 @@ def _find_solution_arg(value, key: str | None = None) -> str | None:
     return None
 
 
+def _find_other_case_arg(value, key: str | None = None) -> tuple[str, str] | None:
+    """Depth-first scan of a tool-argument tree for a path inside another
+    case than the one the session is bound to (core.paths.other_case_root):
+    ``(the argument's text, that case's root)``. Every text argument is
+    read, whatever its parameter is called, so a path parameter no registry
+    lists and a selector (case_dir, a trace path) are covered alike. Only a
+    whole value that is such a path matches: prose that mentions one does
+    not. Command material is read token by token, and past the first ``=``
+    of a token (``if=<path>``, ``--input=<path>``)."""
+    from core.paths import other_case_root
+    if isinstance(value, str):
+        texts = [value]
+        # A search query is text to find, not a command line: it is read
+        # whole like any argument, never token by token.
+        if key in _COMMAND_KEYS and key != "query":
+            texts += value.split()
+            texts += [t.split("=", 1)[1] for t in list(texts) if "=" in t]
+        for text in texts:
+            root = other_case_root(text)
+            if root:
+                return text, root
+        return None
+    if isinstance(value, dict):
+        for k, v in value.items():
+            hit = _find_other_case_arg(v, key=k if isinstance(k, str) else None)
+            if hit:
+                return hit
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            hit = _find_other_case_arg(v, key=key)
+            if hit:
+                return hit
+    return None
+
+
 # ── Case-relative path resolution ─────────────────────────────────────────────
 # The MCP server's CWD is the repo root, not the case directory, so a relative
 # mount_point / output_dir / output_path passed straight to subprocess/open()
@@ -1218,6 +1253,29 @@ class NarrationMiddleware(Middleware):
             raise
         if resolved_args is not None:
             args = resolved_args
+
+        # 2a0. Bound case: a session that entered a case (core.paths.bind_case)
+        # works on that case only. An argument that names a path inside
+        # another case's folder is refused before any tool sees it; a tool
+        # whose paths are on another machine names none of this one.
+        # Known ceiling: this stops a model that picked up another case's
+        # path, not an adversary: a raw command can still compute a path in
+        # an interpreter. An OS sandbox would close that and breaks the
+        # sudo-wrapped mount tools.
+        from core.paths import bound_case as _bound_case, remote_paths as _remote_paths
+        if _bound_case() and not _remote_paths(tool_name):
+            other = _find_other_case_arg(args)
+            if other:
+                from core.paths import other_case_refusal
+                try:
+                    from core.execution_log import log
+                    log.record_call_abandoned(
+                        tool_name, f"bound-case gate: {other[0][:200]}",
+                        input_call_ids=_parent_cids(),
+                    )
+                except Exception:
+                    pass
+                raise ToolError(f"Tool {tool_name} refused: {other_case_refusal(*other)}")
 
         # 2a'. Case-scope gate — a forensic tool reads the case's material,
         # not the machine it runs on. An absolute input path that exists

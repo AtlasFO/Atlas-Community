@@ -6,6 +6,12 @@ a new or removed tool, a new setting.
 
 ## Unreleased
 
+## 1.1.1 — 2026-12-14
+
+- **Each case stays in its own chat:** A chat, a run or a rerun works on one case only. A request that names another case's folder, trace, case ID or files is refused with a short explanation, and the chat suggests opening a chat on that case instead. Before, a chat asked to resume another case's run could read that case's state and answer from it.
+- **A chat reads and records, it does not finish a run:** In a chat, Atlas answers, runs tools and records findings when you ask, but it does not write the final report, export the trace, run the pre-report check or finish the run; to continue or finish a run, use Resume in the dashboard (Overview page, Run options) or `atlas run --resume`. Asked whether a case is ready to report, the chat answers from the run's last recorded check. When it needs something from you in the dashboard chat, it asks in its reply and waits.
+- **`atlas chat` needs a case:** It starts only inside a case folder or with `--case DIR`. `/case` shows the open case; switching to another case means starting a new chat with `atlas chat --case DIR`.
+
 ## 1.1.0 — 2026-12-05
 
 - **Findings and confidence:** Findings retain the `CONFIRMED` status only when their cited evidence directly supports the stated facts. Claims about hosts or values not present in the cited evidence lower the confidence level. Evaluation, synthesis and scoring now apply consistent confidence criteria. Correct statements such as "not found in this source" are accepted, even when they explicitly name the missing value.

@@ -716,6 +716,37 @@ CALL_SHAPE_REFUSALS = (
 )
 
 
+# The calls that check or write a run's report (the loop applies a running
+# estate count before them), and with the run's finish and the end of a
+# monitoring investigation, the calls that close an investigation. A chat
+# reads the case, runs tools and records when the analyst asks; closing is
+# a run's: a chat's toolbox neither lists these nor runs them
+# (Toolbox.closes_runs), and the refusal says how the analyst continues the
+# run. One declaration, matched on the name's last part in any spelling
+# (misc_write_final_report, misc.write_final_report, the server's doubled
+# form).
+REPORT_ENTRY_TOOLS = ("pre_report_check", "write_final_report", "write_projected_final_report",
+                      "export_execution_log")
+RUN_CLOSE_TOOLS = REPORT_ENTRY_TOOLS + ("atlas_finish", "end_investigation")
+_RUN_CLOSE_RE = re.compile(r"(?:^|[._])(?:" + "|".join(RUN_CLOSE_TOOLS) + r")$")
+
+
+def closes_investigation(name: str) -> bool:
+    """Whether a tool name (any spelling, call syntax included) is one of
+    RUN_CLOSE_TOOLS."""
+    return bool(_RUN_CLOSE_RE.search(str(name or "").split("(", 1)[0].strip()))
+
+
+def run_close_refusal(name: str) -> str:
+    """What a chat answers a closing call with: what stays, how the analyst
+    continues the run, and where the run's state is read. No retry."""
+    return (f"ERROR: '{name}' finishes or closes an investigation, and a chat does not do that. What was "
+            f"recorded in this chat is kept. Tell the analyst how to continue or finish the run: in the "
+            f"dashboard, Overview page, Run options, start mode \"resume\", button \"Resume\"; on the command "
+            f"line, `atlas run --resume`. To say how far the run got, read misc_current_investigation_state. "
+            f"Then answer the analyst's question from the case.")
+
+
 # A viewer's chat turn may read the case, not change it. The dashboard
 # names the role with each message and the chat worker sets `Toolbox.deny`
 # for the turn; a matching name is refused before anything resolves or runs.
@@ -893,9 +924,26 @@ class Toolbox:
         self.load(loaded)
 
     @property
+    def closes_runs(self) -> bool:
+        """Whether this session may finish or close an investigation: every
+        session but a chat (allow_stable names the command), and a toolbox
+        no session entered."""
+        return getattr(self, "session_command", "") != "chat"
+
+    def offers(self, name: str) -> bool:
+        """Whether a tool name is offered to this session (RUN_CLOSE_TOOLS
+        are not offered to a chat)."""
+        return self.closes_runs or not closes_investigation(name)
+
+    @property
+    def meta_tools(self) -> list[dict]:
+        """The meta tools this session lists."""
+        return [m for m in META_TOOLS if self.offers(m["function"]["name"])]
+
+    @property
     def control_names(self) -> frozenset[str]:
         """Listed names that are always callable, whatever is loaded."""
-        return frozenset(i.listed for i in self._control)
+        return frozenset(i.listed for i in self._control if self.offers(i.listed))
 
     # ── discovery / schemas ──────────────────────────────────────────────
 
@@ -955,9 +1003,9 @@ class Toolbox:
         tools. With nothing loaded this is the floor no budget goes under."""
         ns = self.loaded if loaded is None else loaded
         control = self.control_names
-        return len(META_TOOLS) + len(control) + sum(
+        return len(self.meta_tools) + len(control) + sum(
             1 for t in self.tools.values()
-            if t.namespace in ns and t.listed not in control
+            if t.namespace in ns and t.listed not in control and self.offers(t.listed)
         )
 
     def load_with_budget(self, namespaces, *, keep=(), evict: bool = True) -> dict:
@@ -1250,11 +1298,12 @@ class Toolbox:
         self.settle()
         stable = self.stable()
         out = [_STABLE_LOAD_TOOL if stable and m["function"]["name"] == "atlas_load_namespaces"
-               else m for m in META_TOOLS]
+               else m for m in self.meta_tools]
         control = self.control_names
-        infos = list(self._control) + [
+        head = [i for i in self._control if i.listed in control]
+        infos = head + [
             i for i in self.tools.values()
-            if i.namespace in self.loaded and i.listed not in control]
+            if i.namespace in self.loaded and i.listed not in control and self.offers(i.listed)]
         from core.envfile import env_flag
         if env_flag("ATLAS_TOOL_ARRAY_STABLE", True):
             # The array's order follows the loads: a provider renders the
@@ -1263,7 +1312,6 @@ class Toolbox:
             # before it stay the cached prefix.
             self._note_load_order()
             rank = {ns: i for i, ns in enumerate(self._load_order)}
-            head = list(self._control)
             rest = [i for i in infos[len(head):]]
             rest.sort(key=lambda i: rank.get(i.namespace, len(rank)))
             infos = head + rest
@@ -1287,7 +1335,7 @@ class Toolbox:
         # no link back to the real cause.
         # The control plane is never sliced away: a budget below it means
         # nothing optional is sent, not that a run loses its way to start.
-        limit = max(max_openai_tools(), len(META_TOOLS) + len(control))
+        limit = max(max_openai_tools(), len(self.meta_tools) + len(control))
         if len(out) > limit:
             kept = out[:limit]
             dropped_names = [
@@ -1338,7 +1386,7 @@ class Toolbox:
         ]
         for ns in self.namespaces:
             names = sorted(t.alias.split(".", 1)[1]
-                           for t in self.tools.values() if t.namespace == ns)
+                           for t in self.tools.values() if t.namespace == ns and self.offers(t.listed))
             state = "LOADED" if ns in self.loaded else "not loaded"
             lines.append(f"- {ns} ({state}, {len(names)} tools, call as {ns}_<name>): "
                          + ", ".join(names))
@@ -1386,6 +1434,8 @@ class Toolbox:
             return (f"ERROR: '{name}' changes case state and is not available "
                     f"in this chat session (read-only role). Answer from what "
                     f"the evidence and the trace already show.", False)
+        if not self.offers(name):
+            return run_close_refusal(name), False
         resolved = self.resolve(name)
         if resolved is None:
             return (f"ERROR: unknown tool '{name}'. Use atlas_list_namespaces "

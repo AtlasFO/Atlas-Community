@@ -135,19 +135,6 @@ def test_copies_started_in_the_same_second_count_their_own_run_tokens(tmp_path):
     assert _ledger_run_tokens({})["input_tokens"] == 100
 
 
-def test_a_case_switch_records_under_the_new_folder(tmp_path, monkeypatch):
-    import os
-    from agent.loop import Agent
-    monkeypatch.chdir(tmp_path)              # the switch changes the working directory
-    quiet = SimpleNamespace(info=lambda *_a, **_k: None, warn=lambda *_a, **_k: None)
-    a, b = _brief(tmp_path / "copy-a"), _brief(tmp_path / "copy-b")
-    agent = Agent(SimpleNamespace(), SimpleNamespace(), a, ui=quiet, command="chat",
-                  stamp="20310101T000000Z")
-    agent._slash_case(str(b))
-    ctx = usage_ledger.current()
-    assert ctx["case_id"] == "CASE-A" and ctx["case_dir"] == os.path.realpath(b)
-
-
 def test_a_chat_transcript_keeps_its_own_name(tmp_path):
     case = tmp_path / "case"
     case.mkdir()

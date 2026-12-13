@@ -1148,6 +1148,18 @@ class ExecutionLog:
             script never moves it. An entry of another case is replaced
             silently: holding the run started last is the file's purpose.
         """
+        # A bound session (core.paths.bind_case) writes one case's trace:
+        # a path in another case is refused here, where every opener of a
+        # trace passes (the session's start, a tool call, a monitor
+        # investigation), or the process would read and write that case
+        # from then on.
+        from core.paths import CaseBoundError, bound_case, is_inside
+        bound = bound_case()
+        if bound and not is_inside(_case_dir_for_trace(path), bound):
+            opened = f"; its trace is already open at {self._path}" if self._path else ""
+            raise CaseBoundError(
+                f"This session is bound to case {os.path.basename(bound)}{opened}. Another case's trace "
+                f"cannot be opened here: answer from this case, or tell the user to open a chat on that case.")
         with self._lock:
             try:
                 with open(path) as f:

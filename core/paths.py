@@ -638,6 +638,141 @@ def active_case_dir() -> str | None:
     return str(cd) if cd else None
 
 
+# The case a session is bound to. An agent session (chat, run, rerun) binds
+# itself once, where it enters its case directory (agent.cli._enter_case),
+# and from then on the case is a property of the process: the selectors a
+# tool call carries (a case_dir, a case_id, a trace path, any path) reach
+# that directory or are refused. The identity is the real directory, never
+# the case id or the folder name, which several folders of one host share.
+# A process that binds nothing (the dashboard server, a standalone MCP
+# server, a test) resolves selectors as before.
+_BOUND_CASE: str | None = None
+
+
+class CaseBoundError(ValueError):
+    """A selector names another case than the one the session is bound to."""
+
+
+def bind_case(case_dir: str | os.PathLike) -> str:
+    """Bind this process to ``case_dir`` (its real path) and return it."""
+    global _BOUND_CASE
+    _BOUND_CASE = os.path.realpath(str(case_dir))
+    return _BOUND_CASE
+
+
+def unbind_case() -> None:
+    """Drop the binding (a test's teardown; a session never unbinds)."""
+    global _BOUND_CASE
+    _BOUND_CASE = None
+
+
+def bound_case() -> str | None:
+    """The case directory this process is bound to, or None."""
+    return _BOUND_CASE
+
+
+def bound_case_refusal(what: str, same_here: str = "") -> str:
+    """What a refused selector is answered with: where the session works
+    and what to do about a request for another case. It asks for no retry.
+    ``same_here`` is the same relative path inside the bound case, when
+    that exists (a case copied from the other one names its old folder)."""
+    here = f" ({same_here} exists in this case)" if same_here else ""
+    return (f"{what} belongs to another case. This session works only on case "
+            f"{os.path.basename(_BOUND_CASE or '')}: use paths inside {_BOUND_CASE}{here}. If the user asked "
+            f"about another case, say so and suggest opening a chat on that case.")
+
+
+def other_case_refusal(value: str, root: str) -> str:
+    """The refusal for a path argument that lies in the case rooted at
+    ``root`` (other_case_root's answer)."""
+    same = ""
+    try:
+        rel = os.path.relpath(_real_anchor(os.path.join(_BOUND_CASE or "", os.path.expanduser(value.strip()))), root)
+        cand = os.path.join(_BOUND_CASE or "", rel)
+        if rel != "." and not rel.startswith("..") and os.path.exists(cand):
+            same = cand
+    except (OSError, ValueError):
+        pass
+    return bound_case_refusal(value[:200], same)
+
+
+def _marks_case_root(folder: str) -> bool:
+    """Whether a folder is a case's root: it holds a case brief, or a state
+    store or the older brief name beside the case layout (``analysis`` or
+    ``evidence``). A ``.atlas`` folder alone marks none: the home folder
+    keeps Atlas's settings in one. Nor does an ``evidence`` or ``analysis``
+    folder alone: a delivered collection has those."""
+    if os.path.isfile(os.path.join(folder, "CASE.md")):
+        return True
+    return ((os.path.isdir(os.path.join(folder, ".atlas")) or os.path.isfile(os.path.join(folder, "CLAUDE.md")))
+            and (os.path.isdir(os.path.join(folder, "analysis")) or os.path.isdir(os.path.join(folder, "evidence"))))
+
+
+def other_case_root(value: str) -> str | None:
+    """The root of the other case a path lies in, for a bound process; None
+    for a path of the bound case, of its attached evidence, of no case, and
+    for text that is no path. A relative value is read from the bound case.
+
+    A path that is inside the bound case as written is the case's own,
+    wherever a link in it leads: an output-directory run links its brief and
+    its evidence from the case it stands for. Only a path written outside is
+    resolved, and one that does not exist yet (a file about to be written)
+    is judged by its deepest existing folder."""
+    case = _BOUND_CASE
+    text = str(value or "").strip()
+    if not case or not text or len(text) > 4096 or "\n" in text or "\x00" in text:
+        return None
+    lexical = os.path.normpath(os.path.join(case, os.path.expanduser(text)))
+    if lexical == case or lexical.startswith(case + os.sep):
+        return None
+    real = _real_anchor(lexical)
+    if real == case or real.startswith(case + os.sep):
+        return None
+    evidence = os.path.join(case, "evidence")
+    attached = [os.path.realpath(evidence)]
+    try:
+        with os.scandir(evidence) as entries:
+            attached.extend(os.path.realpath(e.path) for e in entries if e.is_symlink())
+    except OSError:
+        pass
+    if any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in attached if r != case):
+        return None
+    folder = real
+    while not os.path.isdir(folder):
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return None
+        folder = parent
+    # A folder the bound case lives in (the cases root, the home folder) is
+    # where cases are kept, and the home folder is the user's: neither is
+    # another case, whatever lies in it.
+    home = os.path.realpath(os.path.expanduser("~"))
+    while True:
+        if folder != home and not case.startswith(folder.rstrip(os.sep) + os.sep) and _marks_case_root(folder):
+            return folder
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return None
+        folder = parent
+
+
+def case_dir_for_id(case_id: str, cases_root: str | os.PathLike) -> Path:
+    """The folder a ``case_id`` selector names. A bound process has one
+    case: its own id (the brief's, or the folder's name) names the bound
+    directory, any other id is refused. Several folders of a host can carry
+    one id, so the id never picks a folder below the cases root there.
+    Unbound, the folder of that name below ``cases_root``."""
+    case = _BOUND_CASE
+    if not case:
+        return Path(cases_root) / case_id
+    own = detect_case_id(case)
+    if case_id and case_id in (os.path.basename(case), own):
+        return Path(case)
+    raise CaseBoundError(
+        f"case_id {case_id!r} names no case of this session. This session's case id is {own!r}: use it. "
+        f"If the user asked about another case, say so and suggest opening a chat on that case.")
+
+
 def _real_anchor(path: str) -> str:
     """``realpath`` of a path that may not exist yet: resolve the deepest
     existing ancestor (so a symlink out of the case is seen) and keep the

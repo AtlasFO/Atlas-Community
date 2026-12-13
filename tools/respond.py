@@ -40,6 +40,7 @@ import yaml
 from core.tool_server import ToolServer
 
 from core import output_safe, ssh_exec
+from core.paths import case_dir_for_id
 from response import gates as response_gates
 from response import policy
 
@@ -57,7 +58,7 @@ _PLACEHOLDER_RE = re.compile(r"<([A-Za-z0-9_]+)>")
 
 
 def _response_dir(case_id: str) -> Path:
-    return CASES_ROOT / case_id / "monitoring" / "response"
+    return case_dir_for_id(case_id, CASES_ROOT) / "monitoring" / "response"
 
 
 def _ensure_layout(case_id: str) -> None:
